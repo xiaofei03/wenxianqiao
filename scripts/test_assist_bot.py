@@ -60,11 +60,12 @@ sys.exit(bot.cli())
     def test_interrupted_detail_drains_worker_and_preserves_resume(self):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
-        from assist_bot import process_candidates, StopRequested
+        from assist_bot import process_candidates, StopRequested, progress, TRACE
         worker_started = threading.Event()
         def detail(ident):
             if ident == 'SECOND':
                 self.assertTrue(worker_started.wait(2))
+                progress('site_request', route='/assist/detail', method='GET')
                 STOP.set()
                 raise StopRequested('stopped')
             return dict(id=ident, state='waiting', doi='10.1234/'+ident,
@@ -88,6 +89,7 @@ sys.exit(bot.cli())
             self.assertEqual(ledger.state('FIRST')[0], 'run_deadline')
             self.assertEqual(ledger.candidates([], True, 10), [{'id':'FIRST'}])
             self.assertEqual(ledger.attempted_today(), 0)
+            self.assertEqual(TRACE, dict(stage='site_request', route='/assist/detail', method='GET'))
             ledger.db.close()
 
     def test_stop_during_post_remains_uncertain(self):
@@ -226,6 +228,21 @@ sys.exit(bot.cli())
         with patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=1, stdout='', stderr='secret-token')):
             with self.assertRaisesRegex(Halt, '^browser_automation_unavailable$'):
                 site.chrome('poll-js')
+
+    def test_browser_numeric_error_retained_without_echoed_credentials(self):
+        from types import SimpleNamespace
+        with patch('assist_bot.sys.platform', 'darwin'):
+            site = BrowserSite()
+        for stderr, expected in [
+                ('execution error: private-csrf (-1743)\n', 'browser_automation_error_code_-1743'),
+                ('execution error: private-csrf (-1728)\n', 'browser_automation_error_code_-1728'),
+                ('private-csrf (-1728) secret suffix', 'browser_automation_unavailable')]:
+            result = SimpleNamespace(returncode=1, stdout='', stderr=stderr)
+            with patch('assist_bot.subprocess.run', return_value=result):
+                with self.assertRaises(Halt) as error:
+                    site.chrome('private-csrf')
+                self.assertEqual(str(error.exception), expected)
+                self.assertNotIn('private-csrf', str(error.exception))
 
     def test_browser_post_timeout_cleans_up_and_never_redispatches(self):
         from unittest.mock import MagicMock

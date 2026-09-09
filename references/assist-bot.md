@@ -83,6 +83,9 @@ on the selected host with private credentials and an authorized upload limit.
 - runtime.jsonl stores safe phase/timing/status records, no passwords/CSRF/tickets.
   Read timeouts retry once; POSTs never auto-retry. PDF work runs in bounded child
   processes which terminate/reap on deadline or stop.
+  Apple Events failures retain only a numeric system-error trailer, never the
+  raw stderr which may echo secrets. The original failure phase survives draining
+  other lookup workers. A healthy later probe cannot establish a past failure's cause.
 - status reads the ledger. reconcile reads existing upload observations without
   reposting. No process lock deletion or new-ledger trick to evade uncertain writes.
 - SIGINT/SIGTERM during read-side work exits cleanly (0), drains lookup children
@@ -133,6 +136,13 @@ yet proven. No daemon/scheduler was installed. Before deployment confirm site
 acceptance of the intended scale, persistent private storage, non-root execution,
 secret injection and public-only network egress. An exit-2 authentication/uncertain
 write must not be blindly restarted by a supervisor.
+
+A later authorized five-hour run on the same day stopped after 358.219 seconds
+with browser_automation_unavailable, after seven additional actual storage-upload
+acknowledgements (median detail-to-ack 23.455 s). It did not complete the five-hour
+test. A subsequent harmless local JavaScript probe succeeded, but the old log lacks
+the underlying error code: cause remains unconfirmed. Error-code/phase preservation
+was fixed afterwards; this is a diagnostics improvement, not proof of stability.
 
 ## Inspiration
 

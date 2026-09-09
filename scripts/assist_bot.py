@@ -378,6 +378,10 @@ end run'''
             raise Halt('browser_command_timeout') from None
         if output.returncode:
             # AppleScript errors can echo JS containing CSRF: never expose stderr.
+            # Preserve only the numeric trailer, not any echoed script or token.
+            code = re.search(r'\((-?\d{1,6})\)\s*$', output.stderr or '')
+            if code:
+                raise Halt('browser_automation_error_code_' + code.group(1))
             raise Halt('browser_automation_unavailable')
         if output.stdout.strip() == '__TAB_NOT_UNIQUE__':
             raise Halt('browser_tab_missing_or_ambiguous')
@@ -789,12 +793,15 @@ def process_candidates(site, ledger, candidates, end, args):
         except BaseException:
             # Stop/reap lookups, checkpoint them, and preserve the original error.
             # No new writes are permitted while draining an interrupted cycle.
+            failed_at = dict(TRACE)
             STOP.set()
             while pending:
                 try:
                     collect(True, allow_writes=False)
                 except Exception:
                     pass
+            TRACE.clear()
+            TRACE.update(failed_at)
             raise
 
 
