@@ -33,10 +33,11 @@ struct LogLine: Identifiable {
 
 func stateLabel(_ value: String) -> String {
     ["booting":"正在启动引擎", "signed_out":"尚未登录", "signing_in":"正在登录",
-     "ready":"已就绪", "running":"正在应助", "recovering":"网络恢复中",
+     "ready":"已就绪", "running":"正在应助", "recovering":"网络恢复中", "checking_uploads":"正在核实上传",
      "stopping":"正在安全停止", "stopped":"已停止", "completed":"本轮已完成",
      "needs_review":"需要处理", "engine_exited":"引擎已退出", "uploaded":"已上传",
      "posting_uncertain":"上传结果待核实", "submitted_unconfirmed":"提交待核实",
+     "superseded_unconfirmed":"他人已应助，本次未确认",
      "rights_not_verified":"未确认分享许可", "file_license_not_confirmed":"文件许可未确认",
      "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
      "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
@@ -54,7 +55,8 @@ func reasonLabel(_ value: String) -> String {
     case "login_or_verification_required", "login_not_confirmed": return "登录未通过。请核对账号；如网站要求验证码，请先手动完成验证。"
     case "browser_verification_required", "challenge_or_oversize_response": return "网站要求验证或响应异常。已停止，不会绕过验证。"
     case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
-        return "存在结果不明的上传。请先在科研通核实，程序不会自动重传。"
+        return "上传结果仍待确认。请点击“核实待确认上传”查询网站，程序不会重传文件。"
+    case "upload_checks_complete": return "上传状态核对完成。没有重传文件，也没有启动新的应助任务。"
     case "logged_in_account_id_not_confirmed": return "无法确认登录账号的公开 ID，已停止。"
     case "another_runner_owns_this_work_directory": return "该账号已有另一个运行实例，请先关闭它。"
     case "network_unavailable_after_bounded_retries": return "网络连续失败，有限重试已用尽。请检查网络后重新启动。"
@@ -104,10 +106,10 @@ final class AppModel: ObservableObject {
         } else { dataRoot = standard }
         if launch { startEngine() }
     }
-    var busy: Bool { ["booting","signing_in","running","recovering","stopping"].contains(state) }
+    var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping"].contains(state) }
     var canStart: Bool { loggedIn && !busy && state != "engine_exited" }
     var canLogin: Bool { !busy && state != "engine_exited" && !username.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty }
-    var runActive: Bool { ["running","recovering","stopping"].contains(state) }
+    var runActive: Bool { ["running","recovering","checking_uploads","stopping"].contains(state) }
     var engineRunning: Bool { process?.isRunning == true }
 
     func startEngine() {
@@ -196,10 +198,12 @@ final class AppModel: ObservableObject {
             let labels=["site_request":"请求网站", "site_response":"网站响应", "pdf_lookup":"查找全文",
                         "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
                         "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
+                        "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
+                        "worker_state":"运行状态",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
-            for key in ["request_id","doi","route","result","seconds","delay_seconds"] {
-                if let value=event[key] { parts.append(key == "result" ? stateLabel("\(value)") : "\(value)") }
+            for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
+                if let value=event[key] { parts.append(["result","status"].contains(key) ? stateLabel("\(value)") : "\(value)") }
             }
             appendLog(parts.joined(separator:" · "))
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
@@ -238,6 +242,11 @@ final class AppModel: ObservableObject {
         send(["action":"shutdown"])
     }
     func configure() { send(["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]) }
+    func reconcile() {
+        guard canStart else { return }
+        state="checking_uploads"; message="只查询网站记录，不上传文件。"
+        send(["action":"reconcile"])
+    }
 }
 
 struct ContentView: View {
@@ -359,6 +368,10 @@ struct ContentView: View {
                     }
                 }
                 Divider()
+                if model.loggedIn {
+                    Button("核实待确认上传",action:model.reconcile).tint(.primary)
+                        .disabled(model.busy).accessibilityIdentifier("reconcile-button")
+                }
                 Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(model.busy || model.state == "engine_exited")
                 Button("打开数据与日志文件夹") { NSWorkspace.shared.open(model.dataRoot) }.tint(.primary)
                 Text("关闭窗口会先安全停止任务。电脑休眠、断网或网站验证可能中断运行。")
@@ -440,6 +453,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Test view updates without a network call or enabling a real session.
             model.receive(["type":"state","state":"needs_review","reason":"site_http_403","logged_in":false])
             checks["localized_error"] = model.message.contains("拒绝")
+            model.receive(["type":"state","state":"checking_uploads","logged_in":true,"account":"DEMO"])
+            checks["readback_disables_start"] = model.busy && !model.canStart
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
@@ -452,6 +467,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.receive(["type":"state","state":scene == "running" ? "running" : "needs_review","logged_in":false])
                 model.message="界面布局自检：以上为模拟记录，未进行真实上传。"
                 model.started=Date()
+            }
+            if scene == "recovery" {
+                model.receive(["type":"state","state":"needs_review","reason":"upload_result_uncertain","logged_in":true,"account":"DEMO"])
+                model.receive(["type":"snapshot","counts":["uploaded":1,"superseded_unconfirmed":1],"jobs":[
+                    ["id":"DEMO1","title":"界面自检：对方已应助，保留本次未知结果","doi":"10.0000/recovery","state":"superseded_unconfirmed","acceptance":"not_verified"]]])
+                model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
             }
             window.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline:.now()+1) { [self] in

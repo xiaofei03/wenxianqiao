@@ -55,6 +55,7 @@ class DesktopWorker:
 
     def status(self, state, reason=None):
         self.state = state
+        self.log(dict(at=time.time(), stage='worker_state', status=state, reason=reason))
         self.emit('state', state=state, reason=reason, account=self.owner,
                   logged_in=self.site is not None, data_dir=str(self.root))
 
@@ -62,7 +63,8 @@ class DesktopWorker:
         # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
-                'delay_seconds', 'inspected', 'reason', 'status')
+                'delay_seconds', 'inspected', 'reason', 'status', 'phase',
+                'http_status', 'response_code', 'response_bytes')
         clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
         self.emit('log', event=clean)
         try:
@@ -73,7 +75,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain'):
             self.snapshot()
 
     def snapshot(self):
@@ -157,11 +159,11 @@ class DesktopWorker:
         hours, cap, live = self.options(command)
         if not self.site or not self.ledger:
             raise bot.Halt('login_required')
-        if live and self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed') LIMIT 1").fetchone():
-            raise bot.Halt('uncertain_upload_requires_manual_review')
         bot.require_pdf_runtime()
         self.run_started = time.monotonic()
         end = self.run_started + hours * 3600
+        if live and self.has_uncertain():
+            self.check_pending()
         # Fixed per-run ceiling survives midnight; count unique lifetime write IDs.
         initial = self.attempts()
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
@@ -209,6 +211,22 @@ class DesktopWorker:
         self.snapshot()
         self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
 
+    def has_uncertain(self):
+        return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed') LIMIT 1").fetchone())
+
+    def check_pending(self):
+        if not self.site or not self.ledger:
+            raise bot.Halt('login_required')
+        self.status('checking_uploads')
+        # One bounded readback pass per user action, with uncertainty prioritized.
+        bot.reconcile(self.site, self.ledger, limit=3, own_id=self.owner, uncertain_only=True)
+        if bot.STOP.is_set():
+            raise bot.StopRequested('stopped')
+        self.snapshot()
+        if self.has_uncertain():
+            raise bot.Halt('uncertain_upload_requires_manual_review')
+        self.status('ready', 'upload_checks_complete')
+
     def attempts(self):
         return self.ledger.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0]
 
@@ -218,6 +236,8 @@ class DesktopWorker:
             self.login(command)
         elif action == 'start':
             self.run(command)
+        elif action == 'reconcile':
+            self.check_pending()
         elif action == 'logout':
             self.close_account()
             self.status('signed_out')

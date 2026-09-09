@@ -131,7 +131,9 @@ class HeadlessFlowTests(unittest.TestCase):
                             bot.log_event = worker.log
                             try:
                                 worker.login(dict(username='fixture-user', password='fixture-password'))
-                                if run and outcome == 'success':
+                                if run:
+                                    if outcome == 'uncertain':
+                                        worker.check_pending()
                                     # Verify restart uses the same durable records, then
                                     # end this second read-only cycle without a 30s wait.
                                     self.assertEqual(worker.ledger.candidates([{'id':'ABC123'}],True,10), [])
@@ -146,8 +148,6 @@ class HeadlessFlowTests(unittest.TestCase):
                         else:
                             code = bot.cli()
                     expected = 2 if outcome == 'challenge' or (outcome == 'uncertain' and run == 0) else 0
-                    if desktop and outcome == 'uncertain':
-                        expected=2  # The desktop circuit remains closed until review.
                     self.assertEqual(code, expected, logs.getvalue())
                     if run or outcome == 'challenge':
                         resolver.assert_not_called()
@@ -161,7 +161,10 @@ class HeadlessFlowTests(unittest.TestCase):
                     if outcome == 'challenge':
                         self.assertEqual(rows, [])
                     else:
-                        self.assertEqual(rows[0][0], 'posting_uncertain' if outcome == 'uncertain' else 'uploaded')
+                        # The second run can confirm the exact account + file by
+                        # GET without posting it again. Unknown acknowledgement
+                        # is not itself failure; a closed page alone is not proof.
+                        self.assertEqual(rows[0][0], 'uploaded')
                         if not desktop:
                             observed = json.loads(rows[0][1])['remote_observation']
                             self.assertEqual(observed['upload_attribution'], 'account_and_filename_confirmed')
@@ -192,7 +195,7 @@ class HeadlessFlowTests(unittest.TestCase):
     def test_desktop_http_session_upload_and_durable_restart(self):
         self.exercise('success', desktop=True)
 
-    def test_desktop_uncertain_ack_latches_circuit(self):
+    def test_desktop_uncertain_ack_resolved_by_readback_without_repost(self):
         self.exercise('uncertain', desktop=True)
 
     def test_desktop_login_challenge_is_not_bypassed(self):

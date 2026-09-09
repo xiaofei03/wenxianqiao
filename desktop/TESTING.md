@@ -55,6 +55,31 @@ The temporary test monitor was restored to the original daily 10:00 sign-in task
 
 ## Remaining acceptance gates
 
+### 0.1.1 upload-race recovery (2026-09-09)
+
+The user's subsequent 15-minute/30-attempt run paused after about 2m57s: one
+acknowledged upload (yOlDRy, 19.805 seconds) and one uncertain storage callback
+(eP6xep). The old logger did not retain the callback code/body, so the exact rejection
+cause cannot be reconstructed. A later GET showed another user's bot upload plus
+the site's explicit prohibition of additional uploads. An upload race is consistent
+with this evidence, not a proven reconstruction of the missing callback.
+
+116 tests pass, including no-POST readback promotion only on matching DOI/account/file,
+competing-upload quarantine only with an explicit upload lock, unresolved/open/wrong
+identity cases remaining blocked, persistent attempt counting and no reupload after
+restart. Storage errors now retain only numeric HTTP/business codes and safe error
+types, never arbitrary response bodies. Native UI includes a separate read-only check
+button. Packaged engine: 10 clean-environment cycles pass, median 0.281s; all six UI
+scenes pass, including the recovery scene (synthetic data, no real login/upload).
+
+After gracefully closing the old app, acquired the actual account ledger lock,
+made a SQLite backup, and used one fresh GET to reconcile eP6xep. Matching DOI plus
+another uploader and explicit upload lock yielded `superseded_unconfirmed`, not
+`uploaded` or failed. Its original unknown outcome and charged attempt remain.
+No new real upload or retransmission was performed during this repair. Installed
+0.1.1 and created the versioned ZIP; deep strict ad-hoc signature verification passes.
+The old app and ledger backup are retained privately under `_work/`.
+
 Actual private login through the installed app passed on 2026-09-09: the user
 confirmed the ready state, and local HTTP diagnostics confirmed login and account
 verification without Chrome (about 9.2 seconds end to end). Credentials and cookies

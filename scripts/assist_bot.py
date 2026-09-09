@@ -220,14 +220,25 @@ def eligible(item, own_id):
 def upload_observation(html, owner, filename):
     """Require both our public account and exact filename in one timeline event."""
     matches = []
+    other_uploads = 0
+    own_upload_seen = False
     for body in Page(html).root.all('div', 'timeline-body'):
         users = [a.attrs.get('data-id') for p in body.all('p', 'timeline-user')
                  for a in p.all('a') if a.attrs.get('data-id')]
         text = ' '.join(body.text().split())
-        if users == [owner] and filename and filename in text and '上传了文件' in text:
+        if users == [owner] and '上传了文件' in text:
+            own_upload_seen = True
+        if len(users) == 1 and owner and users[0] != owner and '上传了文件' in text:
+            other_uploads += 1
+        if (users == [owner] and filename and '上传了文件' in text and
+                re.search(r'(?<![\w.-])' + re.escape(filename) + r'(?![\w.-])', text)):
             matches.append(text)
     if len(matches) != 1:
-        return {'upload_attribution': 'not_verified', 'acceptance': 'not_verified', 'points_earned': None}
+        # This proves the request cannot accept another upload, not that our POST
+        # failed. Keep its outcome unknown and permanently exclude this request.
+        locked = '已经有人上传了文献，该状态下其他人无法上传' in ''.join(Page(html).root.text().split())
+        return {'upload_attribution': 'not_verified', 'acceptance': 'not_verified', 'points_earned': None,
+                'other_upload_blocks_request': bool(locked and other_uploads and not own_upload_seen)}
     return {'upload_attribution': 'account_and_filename_confirmed',
             'acceptance': 'pending' if '待审核' in matches[0] else 'not_verified', 'points_earned': None}
 
@@ -690,25 +701,43 @@ def lookup_child(root, doi, deadline, lookup_seconds=180):
                 child.communicate()
 
 
-def reconcile(site, ledger, limit=10, own_id=None):
+def reconcile_record(site, ledger, ident, state, record, own_id=None):
+    owner = record.get('uploader_id') or own_id
+    # Incomplete legacy records or a different logged-in account cannot be cleared.
+    if not owner or (own_id and owner != own_id) or not record.get('filename'):
+        return {'id': ident, 'local_state': state, 'reason': 'upload_identity_missing'}
+    current = site.detail(ident, owner=owner, filename=record['filename'])
+    expected = record.get('artifact', {}).get('doi')
+    observation = dict(current.get('upload_observation') or {})
+    observation.update(checked_at=time.time(), request_state=current['state'],
+                       doi_matches=bool(expected and current['doi'] == expected))
+    observation.setdefault('acceptance', 'not_verified')
+    observation.setdefault('points_earned', None)
+    if state in ('posting_uncertain', 'submitted_unconfirmed') and observation['doi_matches']:
+        if observation.get('upload_attribution') == 'account_and_filename_confirmed':
+            state = 'uploaded'
+            record['upload_method'] = 'confirmed_by_readback'
+        elif (current['state'] == 'closed_or_uploaded' and
+              observation.get('other_upload_blocks_request') is True):
+            state = 'superseded_unconfirmed'
+    record['remote_observation'] = observation
+    ledger.save(ident, state, record)
+    progress('upload_readback', request_id=ident, result=state)
+    return {'id': ident, 'local_state': state, **observation}
+
+
+def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False):
     """Observe existing writes only. A closed request does not prove our acceptance."""
-    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN "
-                             "('posting_uncertain','uploaded','submitted_unconfirmed') ORDER BY updated LIMIT ?",
+    states = "('posting_uncertain','submitted_unconfirmed')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed')"
+    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states +
+                             " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
                              (limit,)).fetchall()
     result = []
     for ident, state, payload in rows:
         if STOP.is_set():
             break
         record = json.loads(payload)
-        current = site.detail(ident, owner=record.get('uploader_id') or own_id, filename=record.get('filename'))
-        expected = record.get('artifact', {}).get('doi')
-        observation = {'checked_at': time.time(), 'request_state': current['state'],
-                       'doi_matches': bool(expected and current['doi'] == expected),
-                       'acceptance': 'not_verified', 'points_earned': None}
-        observation.update(current.get('upload_observation', {}))
-        record['remote_observation'] = observation
-        ledger.save(ident, state, record)
-        result.append({'id': ident, 'local_state': state, **observation})
+        result.append(reconcile_record(site, ledger, ident, state, record, own_id))
     return result
 
 
@@ -794,7 +823,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     from paper_core import norm, validate_pdf
     ident = item['id']
     previous = ledger.state(ident)
-    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed'):
+    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
     if not eligible(current, own_id) or current['doi'] != artifact['doi']:
@@ -842,11 +871,45 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
         body, content_type = multipart(fields, filename, raw)
         # Separate opener: no website cookies/password/CSRF sent to storage host.
         progress('storage_upload', request_id=ident, host=urlparse.urlsplit(host).hostname)
-        with request.build_opener(NoRedirect()).open(request.Request(host, data=body,
-                headers={'Content-Type': content_type, 'User-Agent': 'ScansciAssist/0.1'}), timeout=60) as response:
-            uploaded = json.loads(response.read(1024 * 1024))
-        if not isinstance(uploaded, dict) or uploaded.get('code') != 0:
-            raise Halt('upload_result_uncertain')
+        started = time.monotonic()
+        diagnostic = {'phase': 'storage_callback'}
+        try:
+            with request.build_opener(NoRedirect()).open(request.Request(host, data=body,
+                    headers={'Content-Type': content_type, 'User-Agent': 'ScansciAssist/0.1'}), timeout=60) as response:
+                status = getattr(response, 'status', None)
+                if type(status) is int:
+                    diagnostic['http_status'] = status
+                reply = response.read(1024 * 1024 + 1)
+                diagnostic['response_bytes'] = len(reply)
+                if len(reply) > 1024 * 1024:
+                    raise Halt('storage_response_oversize')
+                uploaded = json.loads(reply)
+            code = uploaded.get('code') if isinstance(uploaded, dict) else None
+            if type(code) is int:
+                diagnostic['response_code'] = code
+            if type(code) is not int or code != 0:
+                raise Halt('upload_result_uncertain')
+        except Exception as exc:
+            # Never persist raw response bodies, signed tickets or exception URLs.
+            diagnostic['reason'] = str(exc) if isinstance(exc, Halt) else type(exc).__name__
+            if isinstance(exc, urllib.error.HTTPError):
+                diagnostic['http_status'] = exc.code
+            diagnostic['seconds'] = round(time.monotonic() - started, 3)
+            record['upload_diagnostic'] = diagnostic
+            ledger.save(ident, 'posting_uncertain', record)
+            progress('storage_response_uncertain', request_id=ident, **diagnostic)
+            # Observe once, never retransmit. Auth/challenge/stop remain terminal.
+            if isinstance(exc, Halt) and str(exc) in ('unexpected_redirect', 'browser_verification_required'):
+                raise
+            if not STOP.is_set():
+                try:
+                    observed = reconcile_record(site, ledger, ident, 'posting_uncertain', record, own_id)
+                    if observed['local_state'] in ('uploaded', 'superseded_unconfirmed'):
+                        return
+                except Exception as read_error:
+                    progress('upload_readback_failed', request_id=ident,
+                             reason=str(read_error) if isinstance(read_error, Halt) else type(read_error).__name__)
+            raise Halt('upload_result_uncertain') from None
     elif res['code'] != 10:
         raise Halt('upload_rejected_needs_review')
     record['upload_method'] = 'md5_fast_upload' if res['code'] == 10 else 'storage_transfer'

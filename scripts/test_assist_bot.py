@@ -458,7 +458,8 @@ sys.exit(bot.cli())
         from unittest.mock import MagicMock
         with tempfile.TemporaryDirectory() as folder:
             ledger = Ledger(folder)
-            ledger.save('ABC123', 'posting_uncertain', {'artifact': {'doi': '10.1000/test'}})
+            ledger.save('ABC123', 'posting_uncertain', {'artifact': {'doi': '10.1000/test'},
+                                                       'uploader_id': 'ME', 'filename': 'a.pdf'})
             site = MagicMock()
             site.detail.return_value = detail_page(detail_html(state='completed'), 'ABC123')
             observations = reconcile(site, ledger)
