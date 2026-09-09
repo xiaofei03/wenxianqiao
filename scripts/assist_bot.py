@@ -253,6 +253,13 @@ class Site:
             started = time.monotonic()
             try:
                 result = self._call_once(path, fields)
+            except Halt as error:
+                # A lost page slot is safe to repeat only for reads. Never repeat
+                # an upload whose server-side outcome could already be committed.
+                if fields is None and attempt == 1 and str(error) == 'browser_context_lost':
+                    progress('read_context_retry', method=method, route=route)
+                    continue
+                raise
             except (TimeoutError, urllib.error.URLError) as error:
                 timeout = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
                 if timeout and fields is None and attempt == 1:
@@ -449,7 +456,7 @@ finally {clearTimeout(timer); slot.done=true;}
                 try:
                     result = json.loads(raw)
                 except ValueError:
-                    raise Halt('browser_context_lost') from None
+                    raise Halt('browser_response_schema_changed') from None
                 if not result.get('done'):
                     continue
                 if result.get('error') == 'timeout':

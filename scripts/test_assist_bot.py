@@ -165,6 +165,34 @@ sys.exit(bot.cli())
         self.assertEqual(site._call_once.call_count, 2)
         self.assertNotIn('secret-body', str(event.call_args_list))
 
+    def test_read_context_loss_retries_once(self):
+        from unittest.mock import MagicMock
+        site = Site(interval=0)
+        site._call_once = MagicMock(side_effect=[Halt('browser_context_lost'), 'ok'])
+        self.assertEqual(site.call('/assist/detail?id=ABC123'), 'ok')
+        self.assertEqual(site._call_once.call_count, 2)
+
+    def test_read_context_loss_retry_is_bounded(self):
+        from unittest.mock import MagicMock
+        site = Site(interval=0)
+        site._call_once = MagicMock(side_effect=Halt('browser_context_lost'))
+        with self.assertRaisesRegex(Halt, '^browser_context_lost$'):
+            site.call('/assist/detail?id=ABC123')
+        self.assertEqual(site._call_once.call_count, 2)
+
+    def test_context_retry_excludes_posts_and_other_halts(self):
+        from unittest.mock import MagicMock
+        for reason, fields in [('browser_context_lost', {'_csrf': 'private-token'}),
+                               ('browser_response_schema_changed', None),
+                               ('browser_verification_required', None),
+                               ('browser_tab_missing_or_ambiguous', None)]:
+            with self.subTest(reason=reason):
+                site = Site(interval=0)
+                site._call_once = MagicMock(side_effect=Halt(reason))
+                with self.assertRaisesRegex(Halt, '^' + reason + '$'):
+                    site.call('/assist/upload-request' if fields else '/assist/detail', fields)
+                self.assertEqual(site._call_once.call_count, 1)
+
     def test_post_timeout_never_retries_or_prints_fields(self):
         from unittest.mock import MagicMock
         site = Site(interval=0)
