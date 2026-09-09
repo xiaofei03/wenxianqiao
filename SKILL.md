@@ -16,6 +16,8 @@ because the user asks to test. CAPTCHA/login challenges and uncertain writes sto
 For long local tests, the explicit `prepare-browser` setup creates/reuses a separate
 plain-text same-origin tab, preserving the active tab. Pass its returned URL with
 `--browser-tab-url`; do not use a daily browsing tab as a persistent request worker.
+Add `--worker-window` to preparation when the user wants isolation from daily tabs;
+this creates/reuses a separate minimized Chrome window, not a separate profile.
 
 Prioritize direct OA publisher PDF URLs and licensed Elsevier API PDFs before slower
 discovery. Subscription access is not redistribution permission. Preserve effective

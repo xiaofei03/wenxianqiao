@@ -226,6 +226,19 @@ sys.exit(bot.cli())
                 with self.assertRaisesRegex(Halt, '^browser_worker_document_unverified$'):
                     BrowserSite.prepare_worker()
 
+    def test_prepare_browser_separate_window_has_distinct_worker_identity(self):
+        from types import SimpleNamespace
+        url = 'https://www.ablesci.com/robots.txt#ablesci-helper-worker-window'
+        doc = json.dumps(dict(ready='complete', url=url, type='text/plain', scripts=0))
+        with patch('assist_bot.sys.platform', 'darwin'), \
+             patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='91\n92\n')) as run, \
+             patch.object(BrowserSite, 'chrome', return_value=doc), \
+             patch('assist_bot.STOP.wait', return_value=False):
+            result = BrowserSite.prepare_worker(separate_window=True)
+        self.assertEqual(result['browser_tab_url'], url)
+        self.assertEqual(result['window_id'], '91')
+        self.assertEqual(run.call_args.args[0][-2:], [url, 'window'])
+
     def test_prepare_browser_stops_on_missing_or_ambiguous_tabs(self):
         from types import SimpleNamespace
         for output in ('missing', 'ambiguous', 'setup_failed'):

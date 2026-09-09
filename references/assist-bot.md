@@ -41,6 +41,13 @@ subsequent calls stop if that tab navigates elsewhere. Do not interact with the
 worker tab while running. This isolates ordinary browsing, but does not prove
 immunity to Chrome shutdown, discard, authentication changes or other failures.
 
+If the user wants to keep daily browser tabs separate, use
+`prepare-browser --worker-window --work-dir /private/assist-job`. This uses the distinct
+`#ablesci-helper-worker-window` URL in a separate minimized normal Chrome window,
+then the same explicit-URL request adapter. It neither moves nor closes existing
+tabs. The login profile and Chrome application are still shared; quitting Chrome
+or closing that worker window stops the job. This is not a browser-free deployment.
+
 ```sh
 python3 scripts/assist_bot.py run --work-dir /private/assist-job \
   --own-user-id YOUR_PUBLIC_USER_ID --browser-session --allow-upload \

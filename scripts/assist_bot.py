@@ -347,13 +347,15 @@ class BrowserSite(Site):
             raise Halt('browser_session_requires_macos')
 
     @classmethod
-    def prepare_worker(cls):
+    def prepare_worker(cls, separate_window=False):
         """Explicit setup only: a separate plain-text same-origin worker page.
 
         Existing browsing tabs are never navigated or closed. No cookies leave
         Chrome. The normal request adapter still never creates or switches tabs.
         """
         worker_url = BASE + '/robots.txt#ablesci-helper-worker'
+        if separate_window:
+            worker_url += '-window'
         site = cls(worker_url)
         script = '''on run argv
 tell application "Google Chrome"
@@ -372,6 +374,12 @@ if (count of matches) is 1 then
 set pair to item 1 of matches
 return (item 1 of pair as text) & linefeed & (item 2 of pair as text)
 end if
+if (item 2 of argv) is "window" then
+set workerWindow to make new window with properties {mode:"normal"}
+set URL of active tab of workerWindow to (item 1 of argv)
+set minimized of workerWindow to true
+return (id of workerWindow as text) & linefeed & (id of active tab of workerWindow as text)
+end if
 if hostWindow is missing value then return "missing"
 set oldIndex to active tab index of hostWindow
 try
@@ -385,7 +393,8 @@ return (id of hostWindow as text) & linefeed & (id of workerTab as text)
 end tell
 end run'''
         try:
-            result = subprocess.run(['osascript', '-e', script, worker_url],
+            result = subprocess.run(['osascript', '-e', script, worker_url,
+                                     'window' if separate_window else 'tab'],
                                     capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
             raise Halt('browser_worker_setup_timeout') from None
@@ -931,7 +940,11 @@ def main():
     parser.add_argument('--prompt-login', action='store_true')
     parser.add_argument('--browser-session', action='store_true', help='Use existing Chrome login on macOS, no clicks or cookie export')
     parser.add_argument('--browser-tab-url', help='Optional exact existing AbleSci tab URL; otherwise pin the first existing AbleSci tab')
+    parser.add_argument('--worker-window', action='store_true',
+                        help='prepare-browser only: create/reuse a separate minimized Chrome worker window')
     args = parser.parse_args()
+    if args.worker_window and args.mode != 'prepare-browser':
+        parser.error('--worker-window is only valid with prepare-browser')
     if args.browser_session and args.prompt_login:
         parser.error('--browser-session and --prompt-login are mutually exclusive')
     if len(args.publisher) > 3 or any(not re.fullmatch(r'[a-z0-9-]+',x) for x in args.publisher):
@@ -950,7 +963,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: STOP.set())
     if args.mode == 'prepare-browser':
-        print(json.dumps(BrowserSite.prepare_worker()))
+        print(json.dumps(BrowserSite.prepare_worker(args.worker_window)))
         return
     ledger = Ledger(args.work_dir)
     if args.mode in ('run', 'login-check', 'reconcile'):
