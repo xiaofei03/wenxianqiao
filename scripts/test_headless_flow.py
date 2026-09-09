@@ -147,7 +147,7 @@ class HeadlessFlowTests(unittest.TestCase):
                                 bot.log_event = previous_logger
                         else:
                             code = bot.cli()
-                    expected = 2 if outcome == 'challenge' or (outcome == 'uncertain' and run == 0) else 0
+                    expected = 2 if outcome == 'challenge' or (outcome == 'uncertain' and run == 0 and not desktop) else 0
                     self.assertEqual(code, expected, logs.getvalue())
                     if run or outcome == 'challenge':
                         resolver.assert_not_called()

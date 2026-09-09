@@ -713,7 +713,7 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
                        doi_matches=bool(expected and current['doi'] == expected))
     observation.setdefault('acceptance', 'not_verified')
     observation.setdefault('points_earned', None)
-    if state in ('posting_uncertain', 'submitted_unconfirmed') and observation['doi_matches']:
+    if state in ('posting_uncertain', 'submitted_unconfirmed', 'upload_quarantined') and observation['doi_matches']:
         if observation.get('upload_attribution') == 'account_and_filename_confirmed':
             state = 'uploaded'
             record['upload_method'] = 'confirmed_by_readback'
@@ -728,7 +728,7 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
 
 def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False):
     """Observe existing writes only. A closed request does not prove our acceptance."""
-    states = "('posting_uncertain','submitted_unconfirmed')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed')"
+    states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
     rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
                              (limit,)).fetchall()
@@ -823,7 +823,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     from paper_core import norm, validate_pdf
     ident = item['id']
     previous = ledger.state(ident)
-    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed'):
+    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed', 'upload_quarantined'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
     if not eligible(current, own_id) or current['doi'] != artifact['doi']:
@@ -909,6 +909,9 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
                 except Exception as read_error:
                     progress('upload_readback_failed', request_id=ident,
                              reason=str(read_error) if isinstance(read_error, Halt) else type(read_error).__name__)
+                    if isinstance(read_error, Halt) and str(read_error) not in (
+                            'site_timeout', 'site_transport_error', 'site_http_502', 'site_http_503', 'site_http_504'):
+                        raise
             raise Halt('upload_result_uncertain') from None
     elif res['code'] != 10:
         raise Halt('upload_rejected_needs_review')
@@ -924,6 +927,18 @@ def upload_limit_reached(ledger, args):
     ceiling = getattr(args, 'max_total_attempts', None)
     return ceiling is not None and ledger.db.execute(
         "SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0] >= ceiling
+
+
+def quarantine_upload(ledger, ident, reason):
+    """Isolate one reserved write without clearing its history or allowing retry."""
+    row = ledger.db.execute('SELECT state,data FROM jobs WHERE id=?', (ident,)).fetchone()
+    if not row or row[0] not in ('posting_uncertain', 'submitted_unconfirmed'):
+        return False
+    record = json.loads(row[1])
+    record['quarantine_reason'] = reason
+    ledger.save(ident, 'upload_quarantined', record)
+    progress('upload_quarantined', request_id=ident, result='upload_quarantined', reason=reason)
+    return True
 
 
 def process_candidates(site, ledger, candidates, end, args):
@@ -946,7 +961,18 @@ def process_candidates(site, ledger, candidates, end, args):
             progress('pdf_result', request_id=ident, result=artifact['status'])
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
                     and time.monotonic() < end and not upload_limit_reached(ledger, args)):
-                upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
+                try:
+                    upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
+                except Halt as error:
+                    # Desktop opt-in: a single ambiguous write is excluded forever,
+                    # not retried. Auth, permission, schema and safety failures stop.
+                    local_uncertainty = str(error) in (
+                        'upload_result_uncertain', 'upload_rejected_needs_review',
+                        'unexpected_json_response', 'site_timeout', 'site_transport_error',
+                        'site_http_502', 'site_http_503', 'site_http_504')
+                    if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
+                            not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
+                        raise
             progress('item_finished', request_id=ident,
                      seconds=round(time.monotonic()-started, 3),
                      queue_inclusive_seconds=round(time.monotonic()-seen_at, 3),

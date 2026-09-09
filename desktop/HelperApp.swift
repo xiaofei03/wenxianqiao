@@ -29,6 +29,7 @@ struct LogLine: Identifiable {
     let id = UUID()
     let time: Date
     let text: String
+    var detailOnly = false
 }
 
 func stateLabel(_ value: String) -> String {
@@ -37,7 +38,7 @@ func stateLabel(_ value: String) -> String {
      "stopping":"正在安全停止", "stopped":"已停止", "completed":"本轮已完成",
      "needs_review":"需要处理", "engine_exited":"引擎已退出", "uploaded":"已上传",
      "posting_uncertain":"上传结果待核实", "submitted_unconfirmed":"提交待核实",
-     "superseded_unconfirmed":"他人已应助，本次未确认",
+     "upload_quarantined":"已跳过，待核实", "superseded_unconfirmed":"他人已应助",
      "rights_not_verified":"未确认分享许可", "file_license_not_confirmed":"文件许可未确认",
      "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
      "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
@@ -57,6 +58,8 @@ func reasonLabel(_ value: String) -> String {
     case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
         return "上传结果仍待确认。请点击“核实待确认上传”查询网站，程序不会重传文件。"
     case "upload_checks_complete": return "上传状态核对完成。没有重传文件，也没有启动新的应助任务。"
+    case "upload_checks_pending": return "仍有上传结果待确认；已隔离这些论文，不会重传，不影响处理其他论文。"
+    case "hours_must_be_between_zero_and_168", "upload_cap_must_be_1_to_10000": return "请检查时长和上传上限：时长最多 10080 分钟，上传上限为 1–10000 次。"
     case "logged_in_account_id_not_confirmed": return "无法确认登录账号的公开 ID，已停止。"
     case "another_runner_owns_this_work_directory": return "该账号已有另一个运行实例，请先关闭它。"
     case "network_unavailable_after_bounded_retries": return "网络连续失败，有限重试已用尽。请检查网络后重新启动。"
@@ -79,8 +82,9 @@ final class AppModel: ObservableObject {
     @Published var counts: [String:Int] = [:]
     @Published var username = ""
     @Published var password = ""
-    @Published var hours = 1.0
-    @Published var maxUploads = 5
+    @Published var minutesText = "15"
+    @Published var uploadLimitText = "30"
+    @Published var runAttempts = 0
     @Published var allowUpload = false
     @Published var contactEmail = ""
     @Published var openAlex = ""
@@ -107,7 +111,15 @@ final class AppModel: ObservableObject {
         if launch { startEngine() }
     }
     var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping"].contains(state) }
-    var canStart: Bool { loggedIn && !busy && state != "engine_exited" }
+    var inputError: String? {
+        guard let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
+              minutes.isFinite, minutes > 0, minutes <= 10080 else { return "时长请输入大于 0、至多 10080 的分钟数。" }
+        guard let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)),
+              (1...10000).contains(cap) else { return "上传上限请输入 1–10000 的整数。" }
+        return nil
+    }
+    var canReconcile: Bool { loggedIn && !busy && state != "engine_exited" }
+    var canStart: Bool { canReconcile && inputError == nil }
     var canLogin: Bool { !busy && state != "engine_exited" && !username.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty }
     var runActive: Bool { ["running","recovering","checking_uploads","stopping"].contains(state) }
     var engineRunning: Bool { process?.isRunning == true }
@@ -187,6 +199,7 @@ final class AppModel: ObservableObject {
             if next == "ready" { appendLog("账号已确认：\(account)") }
         case "snapshot":
             counts=object["counts"] as? [String:Int] ?? [:]
+            runAttempts=object["run_attempts"] as? Int ?? 0
             jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
                 guard let id=row["id"] as? String else { return nil }
                 return Job(id:id, title:row["title"] as? String ?? "", doi:row["doi"] as? String ?? "",
@@ -199,20 +212,21 @@ final class AppModel: ObservableObject {
                         "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
                         "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
                         "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
+                        "upload_quarantined":"已隔离该篇，继续处理其他论文",
                         "worker_state":"运行状态",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
                 if let value=event[key] { parts.append(["result","status"].contains(key) ? stateLabel("\(value)") : "\(value)") }
             }
-            appendLog(parts.joined(separator:" · "))
+            appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
         case "configured": message="渠道配置已用于当前会话，退出后不会保存密钥。"; openAlex=""; elsevier=""; showSettings=false
         default: break
         }
     }
-    func appendLog(_ text: String) {
-        logs.append(LogLine(time:Date(), text:String(text.prefix(1200))))
+    func appendLog(_ text: String, detailOnly: Bool = false) {
+        logs.append(LogLine(time:Date(), text:String(text.prefix(1200)), detailOnly:detailOnly))
         if logs.count > 300 { logs.removeFirst(logs.count-300) }
     }
     func send(_ object: [String:Any]) {
@@ -228,9 +242,10 @@ final class AppModel: ObservableObject {
         send(["action":"login","username":username,"password":password]); password=""
     }
     func start() {
-        guard canStart else { return }
-        state="running"; started=Date(); stopped=nil; message=""
-        send(["action":"start","hours":hours,"max_uploads":maxUploads,"allow_upload":allowUpload])
+        guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
+              let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
+        state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
+        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":allowUpload])
     }
     func stop() {
         state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
@@ -243,7 +258,7 @@ final class AppModel: ObservableObject {
     }
     func configure() { send(["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]) }
     func reconcile() {
-        guard canStart else { return }
+        guard canReconcile else { return }
         state="checking_uploads"; message="只查询网站记录，不上传文件。"
         send(["action":"reconcile"])
     }
@@ -252,6 +267,14 @@ final class AppModel: ObservableObject {
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var logExpanded=true
+    @State private var showDetails=false
+    @State private var followLogs=true
+    @State private var searchText=""
+    var filteredJobs: [Job] {
+        let query=searchText.trimmingCharacters(in:.whitespacesAndNewlines)
+        return query.isEmpty ? model.jobs : model.jobs.filter { ($0.title+" "+$0.doi+" "+$0.id).localizedCaseInsensitiveContains(query) }
+    }
+    var visibleLogs: [LogLine] { showDetails ? model.logs : model.logs.filter { !$0.detailOnly } }
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:268)
@@ -268,8 +291,11 @@ struct ContentView: View {
                 HStack {
                     Text("处理记录").font(.headline)
                     Spacer()
-                        Text("累计已上传 \(model.counts["uploaded", default:0]) · 最近 100 条").font(.callout).foregroundStyle(Theme.muted)
+                    Text("累计已上传 \(model.counts["uploaded", default:0]) · 本轮尝试 \(model.runAttempts)").font(.callout).foregroundStyle(Theme.muted)
                 }.padding(.horizontal,24).padding(.bottom,12)
+                TextField("搜索最近 100 条记录：题名、DOI 或编号",text:$searchText)
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("record-search")
+                    .padding(.horizontal,24).padding(.bottom,12)
                 if model.jobs.isEmpty {
                     VStack(spacing:12) {
                         Image(systemName:"doc.text.magnifyingglass").font(.system(size:32)).foregroundStyle(.secondary)
@@ -278,14 +304,18 @@ struct ContentView: View {
                             .multilineTextAlignment(.center).foregroundStyle(Theme.muted)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
-                    Table(model.jobs) {
+                    Table(filteredJobs) {
                         TableColumn("论文") { job in
                             VStack(alignment:.leading,spacing:4) {
-                                Text(job.title.isEmpty ? job.id : job.title).lineLimit(2)
-                                Text(job.doi).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
-                            }.padding(.vertical,4)
+                                Text(job.title.isEmpty ? job.id : job.title).font(.system(size:14,weight:.medium)).lineLimit(2)
+                                    .help(job.title)
+                                Text(job.doi.isEmpty ? job.id : job.doi).font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).lineLimit(1)
+                            }.padding(.vertical,6)
                         }.width(min:200,ideal:360)
-                        TableColumn("处理状态") { job in Text(stateLabel(job.state)).font(.callout) }.width(140)
+                        TableColumn("处理状态") { job in
+                            Text(stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
+                                .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" : stateLabel(job.state))
+                        }.width(130)
                         TableColumn("采纳") { job in
                             Text(job.acceptance == "pending" ? "待审核" : "未核实").foregroundStyle(Theme.muted)
                         }.width(60)
@@ -293,18 +323,24 @@ struct ContentView: View {
                 }
                 Divider()
                 DisclosureGroup(isExpanded:$logExpanded) {
+                    HStack(spacing:20) {
+                        Toggle("网络明细",isOn:$showDetails)
+                        Toggle("自动跟随",isOn:$followLogs)
+                        Spacer()
+                        Text("最近 300 条").foregroundStyle(Theme.muted)
+                    }.toggleStyle(.checkbox).font(.system(size:12)).padding(.top,8)
                     ScrollViewReader { reader in
                         ScrollView {
-                            LazyVStack(alignment:.leading,spacing:6) {
-                                ForEach(model.logs) { line in
+                            LazyVStack(alignment:.leading,spacing:10) {
+                                ForEach(visibleLogs) { line in
                                     HStack(alignment:.top,spacing:10) {
-                                        Text(line.time,style:.time).foregroundStyle(Theme.muted).frame(width:70,alignment:.leading)
+                                        Text(line.time,style:.time).font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).frame(width:78,alignment:.leading)
                                         Text(line.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
-                                    }.font(.system(size:11,design:.monospaced)).id(line.id)
+                                    }.font(.system(size:13)).id(line.id)
                                 }
                             }.padding(.vertical,8)
-                        }.frame(height:145)
-                        .onChange(of:model.logs.last?.id) { _, id in if let id { reader.scrollTo(id,anchor:.bottom) } }
+                        }.frame(height:180)
+                        .onChange(of:visibleLogs.last?.id) { _, id in if followLogs, let id { reader.scrollTo(id,anchor:.bottom) } }
                     }
                 } label: { Text("实时日志").font(.headline) }
                 .padding(16).accessibilityIdentifier("runtime-log")
@@ -350,11 +386,22 @@ struct ContentView: View {
                 Divider()
                 VStack(alignment:.leading,spacing:14) {
                     Text("本轮任务").font(.headline)
-                    Picker("运行时长",selection:$model.hours) {
-                        Text("15 分钟").tag(0.25); Text("1 小时").tag(1.0)
-                        Text("5 小时").tag(5.0); Text("8 小时").tag(8.0); Text("24 小时").tag(24.0)
-                    }.disabled(model.busy)
-                    Stepper("最多新增 \(model.maxUploads) 次上传",value:$model.maxUploads,in:1...100).disabled(model.busy)
+                    HStack {
+                        Text("运行时长")
+                        TextField("15",text:$model.minutesText).accessibilityLabel("运行时长，分钟")
+                            .accessibilityIdentifier("duration-input")
+                        Text("分钟").foregroundStyle(Theme.muted)
+                    }.textFieldStyle(.roundedBorder).disabled(model.busy)
+                    HStack {
+                        Text("上传上限")
+                        TextField("30",text:$model.uploadLimitText).accessibilityLabel("最多新增上传次数")
+                            .accessibilityIdentifier("upload-limit-input")
+                        Text("次　").foregroundStyle(Theme.muted)
+                    }.textFieldStyle(.roundedBorder).disabled(model.busy)
+                    if let error=model.inputError {
+                        Label(error,systemImage:"exclamationmark.circle").font(.caption)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
                     Toggle("允许本轮自动上传",isOn:$model.allowUpload).disabled(model.busy)
                         .accessibilityIdentifier("allow-upload")
                     Text(model.allowUpload ? "点击启动即授权上述时长与次数。结果不明的上传也计入限额。" : "当前仅查找和核验，不会上传文件。")
@@ -373,6 +420,7 @@ struct ContentView: View {
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
                 Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(model.busy || model.state == "engine_exited")
+                    .accessibilityIdentifier("configure-button")
                 Button("打开数据与日志文件夹") { NSWorkspace.shared.open(model.dataRoot) }.tint(.primary)
                 Text("关闭窗口会先安全停止任务。电脑休眠、断网或网站验证可能中断运行。")
                     .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
@@ -455,6 +503,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["localized_error"] = model.message.contains("拒绝")
             model.receive(["type":"state","state":"checking_uploads","logged_in":true,"account":"DEMO"])
             checks["readback_disables_start"] = model.busy && !model.canStart
+            model.state="ready"
+            model.minutesText="10080"; model.uploadLimitText="10000"
+            checks["manual_limits_max_valid"] = model.canStart
+            for value in ["", "0", "-1", "nan", "inf", "10081", "word"] {
+                model.minutesText=value
+                checks["invalid_minutes_\(value)"] = !model.canStart && model.canReconcile
+            }
+            model.minutesText="0.5"
+            for value in ["", "0", "-1", "1.5", "10001", "word"] {
+                model.uploadLimitText=value
+                checks["invalid_cap_\(value)"] = !model.canStart
+            }
+            model.minutesText="15"; model.uploadLimitText="30"
+            checks["manual_limits_restored"] = model.canStart
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
@@ -469,9 +531,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.started=Date()
             }
             if scene == "recovery" {
-                model.receive(["type":"state","state":"needs_review","reason":"upload_result_uncertain","logged_in":true,"account":"DEMO"])
-                model.receive(["type":"snapshot","counts":["uploaded":1,"superseded_unconfirmed":1],"jobs":[
-                    ["id":"DEMO1","title":"界面自检：对方已应助，保留本次未知结果","doi":"10.0000/recovery","state":"superseded_unconfirmed","acceptance":"not_verified"]]])
+                model.receive(["type":"state","state":"ready","reason":"upload_checks_pending","logged_in":true,"account":"DEMO"])
+                model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_attempts":2,"jobs":[
+                    ["id":"DEMO1","title":"界面自检：结果未明的上传已跳过，其他论文继续处理","doi":"10.0000/recovery","state":"upload_quarantined","acceptance":"not_verified"]]])
                 model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
             }
             window.contentView?.layoutSubtreeIfNeeded()

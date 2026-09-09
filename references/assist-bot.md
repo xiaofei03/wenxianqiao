@@ -121,6 +121,11 @@ unchanged PDF bytes. Record posting_uncertain before /assist/upload-request:
 its code 10 can complete a server-side MD5 fast upload. Code 0 provides a signed
 storage ticket; a separate no-cookie/no-redirect HTTPS connection sends the file.
 Code 2, challenges, changed ticket schemas and ambiguous acknowledgements stop.
+This is the CLI default. Desktop 0.1.2 instead quarantines individual ambiguous
+acknowledgements as `upload_quarantined`, retaining the original attempt/evidence,
+and continues other eligible papers within the current authorized duration/cap.
+Periodic read-only reconciliation may confirm them; they never re-enter the queue.
+Auth/challenges/schema failures and repeated service-wide read failures still stop.
 The real storage hostname observed on 2026-09-09 is ables1.oss-cn-shanghai.aliyuncs.com;
 --upload-host can pin this exact hostname. Do not send site credentials to storage.
 PMC upload filenames acknowledge NIH/NLM/PMC without changing the paper.

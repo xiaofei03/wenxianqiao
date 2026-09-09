@@ -18,7 +18,9 @@ Use `scripts/assist_bot.py` with a private stable work directory and explicit up
 authorization/cap. Prefer existing `--browser-session` for local macOS self-tests;
 it executes same-origin HTTP without clicks, focus changes or cookie export. Pure
 HTTP mode supports Unix/cloud with secret injection. Do not install a service merely
-because the user asks to test. CAPTCHA/login challenges and uncertain writes stop.
+because the user asks to test. CAPTCHA/login challenges stop. The desktop app
+isolates ambiguous writes per paper and continues unrelated work; CLI stays strict.
+Neither mode retries an ambiguous write or refunds its attempt. See desktop notes.
 For long local tests, the explicit `prepare-browser` setup creates/reuses a separate
 plain-text same-origin tab, preserving the active tab. Pass its returned URL with
 `--browser-tab-url`; do not use a daily browsing tab as a persistent request worker.

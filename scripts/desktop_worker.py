@@ -43,6 +43,7 @@ class DesktopWorker:
         self.commands = queue.Queue(maxsize=1)
         self.state = 'signed_out'
         self.run_started = None
+        self.run_initial_attempts = None
         self.log_path = self.root / 'desktop.log'
 
     def emit(self, kind, **values):
@@ -75,7 +76,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined'):
             self.snapshot()
 
     def snapshot(self):
@@ -91,11 +92,14 @@ class DesktopWorker:
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified')))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
+                  run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
                   elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
 
     def close_account(self):
         self.site = None
         self.owner = None
+        self.run_started = None
+        self.run_initial_attempts = None
         if self.ledger:
             self.ledger.db.close()
             self.ledger = None
@@ -147,10 +151,10 @@ class DesktopWorker:
         hours = command.get('hours', 1)
         cap = command.get('max_uploads', 5)
         live = command.get('allow_upload', False)
-        if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 24:
-            raise bot.Halt('hours_must_be_between_zero_and_24')
-        if type(cap) is not int or not 1 <= cap <= 100:
-            raise bot.Halt('upload_cap_must_be_1_to_100')
+        if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 168:
+            raise bot.Halt('hours_must_be_between_zero_and_168')
+        if type(cap) is not int or not 1 <= cap <= 10000:
+            raise bot.Halt('upload_cap_must_be_1_to_10000')
         if type(live) is not bool:
             raise bot.Halt('invalid_upload_authorization')
         return hours, cap, live
@@ -162,13 +166,18 @@ class DesktopWorker:
         bot.require_pdf_runtime()
         self.run_started = time.monotonic()
         end = self.run_started + hours * 3600
-        if live and self.has_uncertain():
-            self.check_pending()
+        if live:
+            # Legacy unknown records must not prevent unrelated new work. Preserve
+            # them in a non-runnable state; periodic GET reconciliation can resolve.
+            for (ident,) in self.ledger.db.execute("SELECT id FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed')").fetchall():
+                bot.quarantine_upload(self.ledger, ident, 'previous_run_unconfirmed')
         # Fixed per-run ceiling survives midnight; count unique lifetime write IDs.
         initial = self.attempts()
+        self.run_initial_attempts = initial
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
             max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=6,
-            lookup_workers=2, lookup_seconds=25, upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
+            lookup_workers=2, lookup_seconds=25, continue_uncertain=True,
+            upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         self.status('running')
         next_reconcile = 0.0
         failures = 0
@@ -193,7 +202,7 @@ class DesktopWorker:
                 bot.STOP.wait(min(30, max(0, end - time.monotonic())))
             except bot.Halt as exc:
                 # A queue failure sets STOP to drain child lookups. Recovery is
-                # allowed only for a read failure with no uncertain write anywhere.
+                # allowed for read failures with no unisolated in-flight write.
                 transient = str(exc) in ('site_http_502', 'site_http_503', 'site_http_504', 'site_timeout', 'site_transport_error')
                 uncertain = self.ledger.db.execute("SELECT 1 FROM jobs WHERE state='posting_uncertain' LIMIT 1").fetchone()
                 if not transient or uncertain or self.closing.is_set() or self.requested_stop.is_set():
@@ -212,7 +221,7 @@ class DesktopWorker:
         self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
 
     def has_uncertain(self):
-        return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed') LIMIT 1").fetchone())
+        return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed','upload_quarantined') LIMIT 1").fetchone())
 
     def check_pending(self):
         if not self.site or not self.ledger:
@@ -224,8 +233,9 @@ class DesktopWorker:
             raise bot.StopRequested('stopped')
         self.snapshot()
         if self.has_uncertain():
-            raise bot.Halt('uncertain_upload_requires_manual_review')
-        self.status('ready', 'upload_checks_complete')
+            self.status('ready', 'upload_checks_pending')
+        else:
+            self.status('ready', 'upload_checks_complete')
 
     def attempts(self):
         return self.ledger.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0]

@@ -22,13 +22,14 @@ class DesktopTests(unittest.TestCase):
         bot.STOP.clear()
 
     def test_options_reject_nonfinite_boolean_cap_and_implicit_upload(self):
-        for value in (float('nan'), float('inf'), 0, -1, 25, True, '1'):
+        for value in (float('nan'), float('inf'), 0, -1, 169, True, '1'):
             with self.assertRaises(bot.Halt):
                 DesktopWorker.options({'hours': value})
-        for value in (True, 0, 101, '3'):
+        for value in (True, 0, 10001, '3', 3.5):
             with self.assertRaises(bot.Halt):
                 DesktopWorker.options({'max_uploads': value})
         self.assertEqual(DesktopWorker.options({}), (1, 5, False))
+        self.assertEqual(DesktopWorker.options({'hours':168,'max_uploads':10000}), (168,10000,False))
         with self.assertRaises(bot.Halt):
             DesktopWorker.options({'allow_upload': 'true'})
 
@@ -60,16 +61,34 @@ class DesktopTests(unittest.TestCase):
                 a.close_account()
                 b.close_account()
 
-    def test_unknown_upload_blocks_new_live_run_but_not_dry(self):
+    def test_unknown_upload_is_quarantined_and_new_run_continues(self):
         with tempfile.TemporaryDirectory() as folder:
             worker = DesktopWorker(folder, lambda _: None)
             worker.site, worker.owner = MagicMock(), 'ME'
             worker.ledger = bot.Ledger(Path(folder) / 'account')
             worker.ledger.save('ID1', 'posting_uncertain', {})
-            with self.assertRaisesRegex(bot.Halt, 'uncertain_upload_requires_manual_review'):
+            with patch('assist_bot.reconcile_due'), patch('assist_bot.scan_filtered',return_value=[]) as scan, \
+                 patch('assist_bot.process_candidates',side_effect=lambda *a:bot.STOP.set()):
                 worker.run(dict(allow_upload=True))
+            scan.assert_called_once()
+            self.assertEqual(worker.ledger.state('ID1')[0], 'upload_quarantined')
+            self.assertEqual(worker.attempts(),1)
+            self.assertEqual(worker.ledger.candidates([{'id':'ID1'}],True,6),[])
             bot.STOP.set()
             worker.run(dict(allow_upload=False))
+            worker.close_account()
+
+    def test_manual_readback_pending_still_allows_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events=[]
+            worker=DesktopWorker(folder, events.append)
+            worker.site,worker.owner=MagicMock(),'ME'
+            worker.ledger=bot.Ledger(Path(folder)/'account')
+            worker.ledger.save('ID1','upload_quarantined',{})
+            with patch('assist_bot.reconcile'):
+                worker.check_pending()
+            self.assertEqual(events[-1]['state'],'ready')
+            self.assertEqual(events[-1]['reason'],'upload_checks_pending')
             worker.close_account()
 
     def test_protocol_busy_stop_and_no_secret_log(self):
