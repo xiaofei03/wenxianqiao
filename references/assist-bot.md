@@ -53,6 +53,14 @@ injected by a secret manager; the password is removed before child processes run
 Cloud mode needs no browser or desktop. Login-only checks end their in-memory
 session when they exit; they do not authenticate a subsequent process.
 
+`scripts/test_headless_flow.py` exercises the actual CLI controller, HTTP login,
+in-memory cookie handling, account checks, PDF revalidation, MD5 upload acknowledgement,
+ledger and reconciliation against a loopback fixture. It verifies no repost after
+restart (including uncertain acknowledgement), challenge-stop and secret-free logs.
+The external resolver is substituted; socket transport is test-only loopback, not a
+real cloud/TLS test. Live server login and long-running operation still need testing
+on the selected host with private credentials and an authorized upload limit.
+
 ## Fast-path scheduling and diagnostics
 
 - Default lookup ceiling 25 s; public metadata sockets capped at 8 s. The 30 s
