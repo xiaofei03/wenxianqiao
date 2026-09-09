@@ -342,13 +342,18 @@ class BrowserSite(Site):
     def chrome(self, javascript):
         script = '''on run argv
 tell application "Google Chrome"
+if (item 2 of argv) is not "" then
+set w to window id ((item 2 of argv) as integer)
+set t to tab id ((item 3 of argv) as integer) of w
+if URL of t does not start with "https://www.ablesci.com/" then return "__TAB_NOT_UNIQUE__"
+set resultText to execute t javascript (item 4 of argv)
+return (id of w as text) & linefeed & (id of t as text) & linefeed & resultText
+end if
 set matches to {}
 repeat with w in windows
 repeat with t in tabs of w
 if URL of t starts with "https://www.ablesci.com/" then
-if (item 2 of argv) is not "" then
-if (id of w as text) is (item 2 of argv) and (id of t as text) is (item 3 of argv) then set end of matches to {id of w, id of t}
-else if (item 1 of argv) is "" or URL of t is (item 1 of argv) then
+if (item 1 of argv) is "" or URL of t is (item 1 of argv) then
 set end of matches to {id of w, id of t}
 end if
 end if
