@@ -35,8 +35,8 @@ subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-m
     '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='AbleSci Helper', CFBundleDisplayName='科研通助手',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='3',
-    CFBundleShortVersionString='0.1.2', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='4',
+    CFBundleShortVersionString='0.1.3', CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')

@@ -1,5 +1,6 @@
 """Read-only metadata and PDF validation; no Zotero or requester code."""
 import hashlib,json,re,unicodedata,urllib.parse,urllib.request
+import os,time,uuid
 from pathlib import Path
 from pypdf import PdfReader
 MAX_BYTES=60*1024*1024
@@ -38,6 +39,27 @@ def crossref(doi):
                 url=m.get('resource', {}).get('primary', {}).get('URL') or m['URL'],
                 page_range=m.get('page', ''), metadata_source='Crossref',
                 links=m.get('link', []), licenses=m.get('license', []))
+
+def cached_crossref(root, doi, ttl=86400):
+    """Reuse only DOI-matching recent metadata; failed queries are never cached."""
+    folder=Path(root)/'metadata-cache'
+    path=folder/(hashlib.sha256(doi.encode()).hexdigest()+'.json')
+    try:
+        entry=json.loads(path.read_text(encoding='utf-8'))
+        meta=entry['metadata']; age=time.time()-entry['at']
+        if (0 <= age <= ttl and meta['doi']==doi and meta['metadata_source']=='Crossref'
+                and isinstance(meta.get('title'),str) and isinstance(meta.get('licenses'),list)):
+            return meta, True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    meta=crossref(doi)
+    # Process-safe atomic publication; metadata contains no API keys or sessions.
+    folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+    temp=folder/(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    with temp.open('x',encoding='utf-8') as stream:
+        json.dump(dict(at=time.time(),metadata=meta),stream)
+    os.replace(temp,path)
+    return meta, False
 
 def validate_pdf(path, meta):
     result = dict(status='rejected', path=str(path))

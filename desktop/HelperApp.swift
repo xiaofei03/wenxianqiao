@@ -23,6 +23,7 @@ struct Job: Identifiable {
     let doi: String
     let state: String
     let acceptance: String
+    var reason = ""
 }
 
 struct LogLine: Identifiable {
@@ -39,11 +40,43 @@ func stateLabel(_ value: String) -> String {
      "needs_review":"需要处理", "engine_exited":"引擎已退出", "uploaded":"已上传",
      "posting_uncertain":"上传结果待核实", "submitted_unconfirmed":"提交待核实",
      "upload_quarantined":"已跳过，待核实", "superseded_unconfirmed":"他人已应助",
-     "rights_not_verified":"未确认分享许可", "file_license_not_confirmed":"文件许可未确认",
+     "rights_not_verified":"旧记录缺少许可原因", "file_license_not_confirmed":"PDF许可未匹配",
+     "license_metadata_missing":"未找到许可信息", "license_conditional":"许可有附加条件",
+     "license_other_version":"许可版本不符", "license_terms_review":"出版商条款待核对",
+     "license_date_missing":"许可日期不完整", "license_not_effective":"许可尚未生效",
+     "license_metadata_invalid":"许可信息异常", "metadata_lookup_failed":"许可查询失败",
+     "license_metadata_allowed":"元数据许可符合",
      "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
      "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
      "request_no_longer_eligible":"求助已变化", "title_mismatch":"题名不一致",
      "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? value
+}
+
+func licenseReasonLabel(_ value: String) -> String {
+    ["crossref_has_no_license_records":"Crossref没有返回许可记录，不代表该论文没有许可。",
+     "no_explicit_vor_license":"许可记录未明确适用于期刊正式版。",
+     "publisher_or_unrecognized_terms":"仅发现出版商或其他条款，尚未确认适用于本次自动分享。",
+     "unrecognized_cc_terms":"检测到CC条款，但不在当前自动核验支持范围内。",
+     "effective_date_incomplete":"许可生效日期缺失或不完整，不能判定当前生效。",
+     "license_starts_in_future":"记录的许可生效日期尚未到达。",
+     "license_records_invalid":"返回的许可记录格式异常。",
+     "metadata_identity_or_source":"元数据来源或论文标识未通过校验。",
+     "license_url_invalid":"许可链接格式异常。",
+     "pdf_missing_matching_license":"PDF中没有找到与元数据相匹配的许可声明。",
+     "cc_by_nc":"CC BY-NC含非商业使用条件；需核对本次用途。",
+     "cc_by_nd":"CC BY-ND含禁止演绎条件；当前程序未自动审核此条件。",
+     "cc_by_nc_sa":"CC BY-NC-SA含非商业及相同方式共享条件；需核对。",
+     "cc_by_nc_nd":"CC BY-NC-ND含非商业及禁止演绎条件；需核对。"] [value] ?? value
+}
+
+func logValue(_ key: String, _ value: Any) -> String {
+    if ["seconds","delay_seconds","metadata_seconds"].contains(key), let seconds=value as? Double {
+        let label = key == "delay_seconds" ? "等待" : key == "metadata_seconds" ? "元数据" : "耗时"
+        return String(format:"%@ %.2f 秒",label,seconds)
+    }
+    if ["result","status"].contains(key) { return stateLabel("\(value)") }
+    if key == "reason" { return licenseReasonLabel("\(value)") }
+    return "\(value)"
 }
 
 func reasonLabel(_ value: String) -> String {
@@ -203,7 +236,8 @@ final class AppModel: ObservableObject {
             jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
                 guard let id=row["id"] as? String else { return nil }
                 return Job(id:id, title:row["title"] as? String ?? "", doi:row["doi"] as? String ?? "",
-                           state:row["state"] as? String ?? "", acceptance:row["acceptance"] as? String ?? "not_verified")
+                           state:row["state"] as? String ?? "", acceptance:row["acceptance"] as? String ?? "not_verified",
+                           reason:row["reason"] as? String ?? "")
             }
         case "log":
             guard let event=object["event"] as? [String:Any] else { return }
@@ -217,7 +251,7 @@ final class AppModel: ObservableObject {
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
-                if let value=event[key] { parts.append(["result","status"].contains(key) ? stateLabel("\(value)") : "\(value)") }
+                if let value=event[key] { parts.append(logValue(key,value)) }
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
@@ -313,8 +347,9 @@ struct ContentView: View {
                             }.padding(.vertical,6)
                         }.width(min:200,ideal:360)
                         TableColumn("处理状态") { job in
-                            Text(stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
-                                .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" : stateLabel(job.state))
+                            Text(job.state == "ready" ? "可上传（已核验）" : stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
+                                .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" :
+                                      job.reason.isEmpty ? stateLabel(job.state) : licenseReasonLabel(job.reason))
                         }.width(130)
                         TableColumn("采纳") { job in
                             Text(job.acceptance == "pending" ? "待审核" : "未核实").foregroundStyle(Theme.muted)
@@ -517,6 +552,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             model.minutesText="15"; model.uploadLimitText="30"
             checks["manual_limits_restored"] = model.canStart
+            checks["seconds_two_decimal_places"] = logValue("seconds",9.73199999999999) == "耗时 9.73 秒"
+            checks["license_status_distinguishes_missing_conditional"] = stateLabel("license_metadata_missing") != stateLabel("license_conditional")
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
@@ -525,7 +562,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if scene == "running" || scene == "error" {
                 model.receive(["type":"snapshot","counts":["uploaded":1],"jobs":[
                     ["id":"DEMO1","title":"界面测试：一条较长的论文题名，用于检查列表换行与可读性。Research evidence and reproducible methods.","doi":"10.0000/layout-test","state":"uploaded","acceptance":"pending"],
-                    ["id":"DEMO2","title":"界面测试：文件分享许可未能确认","doi":"10.0000/layout-only","state":"rights_not_verified","acceptance":"not_verified"]]])
+                    ["id":"DEMO2","title":"界面测试：CC BY-NC-ND许可含附加条件","doi":"10.0000/layout-only","state":"license_conditional","reason":"cc_by_nc_nd","acceptance":"not_verified"]]])
+                model.receive(["type":"log","event":["stage":"pdf_result","request_id":"DEMO2","result":"license_conditional","reason":"cc_by_nc_nd"]])
+                model.receive(["type":"log","event":["stage":"item_finished","request_id":"DEMO2","result":"license_conditional","seconds":9.73199999999999]])
                 model.receive(["type":"state","state":scene == "running" ? "running" : "needs_review","logged_in":false])
                 model.message="界面布局自检：以上为模拟记录，未进行真实上传。"
                 model.started=Date()

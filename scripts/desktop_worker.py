@@ -65,7 +65,7 @@ class DesktopWorker:
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
                 'delay_seconds', 'inspected', 'reason', 'status', 'phase',
-                'http_status', 'response_code', 'response_bytes')
+                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached')
         clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
         self.emit('log', event=clean)
         try:
@@ -88,8 +88,10 @@ class DesktopWorker:
             record = json.loads(raw)
             item = record.get('item', record)
             observation = record.get('remote_observation', {})
+            artifact = record.get('artifact', {})
             jobs.append(dict(id=ident, state=state, title=str(item.get('title', ''))[:180],
-                             doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified')))
+                             doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
+                             reason=str(artifact.get('reason', ''))[:200]))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
@@ -199,7 +201,11 @@ class DesktopWorker:
                 if live and self.attempts() - initial >= cap:
                     reason = 'upload_cap_reached'
                     break
-                bot.STOP.wait(min(30, max(0, end - time.monotonic())))
+                # Drain candidates already observed before polling slowly again.
+                # Per-site 3s request spacing and bounded PDF workers are unchanged.
+                backlog = any(self.ledger.state(entry['id']) is None for entry in fresh)
+                delay = 3 if backlog else 30
+                bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
             except bot.Halt as exc:
                 # A queue failure sets STOP to drain child lookups. Recovery is
                 # allowed for read failures with no unisolated in-flight write.

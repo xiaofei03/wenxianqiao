@@ -3,9 +3,38 @@ import unittest
 from reportlab.pdfgen import canvas
 from pypdf import PdfReader
 from rights import file_license_evidence
+from rights import license_assessment
 
 
 class RightsTests(unittest.TestCase):
+    def assessment(self, url='https://creativecommons.org/licenses/by/4.0/', version='vor', start=None):
+        return license_assessment(dict(doi='10.1234/test',metadata_source='Crossref',licenses=[
+            {'URL':url,'content-version':version,'start':start or {'date-parts':[[2020,1,1]]}}]))
+
+    def test_license_conditions_are_not_mislabeled_as_absent(self):
+        for kind in ('by-nc','by-nd','by-nc-sa','by-nc-nd'):
+            result=self.assessment('https://creativecommons.org/licenses/'+kind+'/4.0/')
+            self.assertEqual(result['status'],'license_conditional')
+            self.assertEqual(result['reason'],'cc_'+kind.replace('-','_'))
+            self.assertNotIn('proof',result)
+
+    def test_effective_licenses_still_provide_proof(self):
+        for path in ('licenses/by/4.0/','licenses/by-sa/4.0/','publicdomain/zero/1.0/'):
+            self.assertIn('proof',self.assessment('https://creativecommons.org/'+path))
+
+    def test_version_date_future_and_terms_are_distinct(self):
+        self.assertEqual(self.assessment(version='am')['status'],'license_other_version')
+        self.assertEqual(self.assessment(start={'date-parts':[[2020]]})['status'],'license_date_missing')
+        self.assertEqual(self.assessment(start={'date-parts':[[2999,1,1]]})['status'],'license_not_effective')
+        self.assertEqual(self.assessment('https://publisher.example/tdm')['status'],'license_terms_review')
+        self.assertEqual(self.assessment('https://creativecommons.org.evil.example/licenses/by/4.0/')['status'],'license_terms_review')
+
+    def test_missing_and_corrupt_are_distinct(self):
+        meta=dict(doi='10.1234/test',metadata_source='Crossref',licenses=[])
+        self.assertEqual(license_assessment(meta)['status'],'license_metadata_missing')
+        meta['licenses']=[None]
+        self.assertEqual(license_assessment(meta)['status'],'license_metadata_invalid')
+
     def reader(self, url):
         stream = io.BytesIO()
         c = canvas.Canvas(stream)

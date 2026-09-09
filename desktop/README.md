@@ -8,7 +8,7 @@
 4. 在右侧查看处理记录和实时日志。“安全停止”会保存状态并结束后台任务。
 5. 关闭窗口也会安全停止。密码和网站会话不持久保存，重新打开需要重新登录。
 
-这是 Apple Silicon Mac 0.1.2 测试版（最低 macOS 14，本次实测 macOS 26）。自动重试只用于部分临时读取故障；验证码、
+这是 Apple Silicon Mac 0.1.3 测试版（最低 macOS 14，本次实测 macOS 26）。自动重试只用于部分临时读取故障；验证码、
 登录失效、连续服务故障会暂停；单篇上传结果不明则跳过该篇，继续其他论文。不能保证24小时无故障或获得积分。
 数据文件夹和此前命令行测试账本独立；不导入旧测试授权、不自动新增上传。
 旧站点应助记录仍由网站状态复查排除，不应通过切换数据目录重做待核实上传。
@@ -76,6 +76,21 @@ No infinite automatic relaunch. Three failed read cycles stop for user action.
 Local tests include unknown-first/success-next, conservative cap accounting,
 restart isolation, exact-identity readback and a virtual-clock seven-day duration
 boundary. Simulated time is not real unattended uptime or a live-site success rate.
+
+## 许可原因与查找效率（0.1.3）
+
+不再把所有许可查询结果统称“未确认分享许可”。新记录区分：未找到许可信息、
+许可有附加条件（NC/ND等）、仅发现出版商条款待核对、许可版本不符、生效日期
+不完整、尚未生效、信息异常及查询失败。鼠标停留处理状态可查看原因，日志也
+显示具体解释。缺少信息不等于“无许可”，有条件许可也不等于“禁止分享”。
+旧账本缺少原因的记录显示“旧记录缺少许可原因”，不伪造追溯判断。
+已验证有效VOR许可、PDF身份/文件许可与版本后才能上传；非营利动机不替代许可证据。
+
+Crossref元数据按DOI缓存24小时，过期、损坏、DOI不符、未来时间戳重新获取；
+查询失败不缓存，生效日期每次重新判断。当前列表仍有未处理候选时，批次间
+等待3秒而非30秒；无积压仍等30秒，站点请求最小3秒间隔与两路查找并发不变。
+仅当PDF字节哈希不变时复用获取阶段核验结果，上传前仍独立完整复核。
+日志耗时显示两位小数并标注“秒”。本地回归证明逻辑行为，不代表真实下载速度。
 
 The old five-hour test has ended; app launch does not reuse its upload authorization.
 Real account/site end-to-end and long-duration stability must be reported separately

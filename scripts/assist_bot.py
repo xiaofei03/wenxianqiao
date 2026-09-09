@@ -641,7 +641,7 @@ class Ledger:
             return (state in ('run_deadline', 'download_incomplete') or (live and state == 'ready') or
                     (retry_file_license and state == 'file_license_not_confirmed' and
                      (retry_before is None or updated < retry_before)) or
-                    (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed') and
+                    (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed') and
                      ((retry_failed and (retry_before is None or updated < retry_before)) or now - updated >= 21600)))
 
         ordered = [{'id': ident} for ident, _, _ in saved if runnable(ident)] + fresh
@@ -772,16 +772,24 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
 def resolve(root, doi, lookup_seconds=180):
     """Reuse existing free lookup, but require additional redistribution evidence."""
     from free_sources import FreeSources
-    from paper_core import crossref, validate_pdf
-    from rights import license_evidence, file_license_evidence
+    from paper_core import cached_crossref, validate_pdf
+    from rights import license_assessment, file_license_evidence
     from pypdf import PdfReader
+    started = time.monotonic()
     progress('metadata_lookup', doi=doi)
-    meta = crossref(doi)
-    proof = license_evidence(meta)
+    try:
+        meta, cached = cached_crossref(root, doi)
+    except Exception as error:
+        # Do not leak raw URLs, query parameters or response bodies into logs.
+        return dict(status='metadata_lookup_failed', doi=doi, reason=type(error).__name__)
+    decision = license_assessment(meta)
+    proof = decision.get('proof')
+    metadata_seconds = round(time.monotonic()-started, 3)
     if not proof:
-        return dict(status='rights_not_verified', doi=doi)
+        return dict(status=decision['status'], doi=doi, reason=decision['reason'],
+                    metadata_seconds=metadata_seconds, metadata_cached=cached)
     # Original unchanged BY-SA copies may be shared under the same license.
-    engine = FreeSources(root, seconds=max(1, lookup_seconds - 10))
+    engine = FreeSources(root, seconds=max(1, lookup_seconds - metadata_seconds - 3))
     progress('source_lookup', doi=doi)
     found = engine.acquire(meta)
     if found.get('status') != 'verified':
@@ -789,7 +797,12 @@ def resolve(root, doi, lookup_seconds=180):
         resumable = any(e.get('status') == 'parts_checkpoint' and 0 < e.get('completed', 0) < e.get('total', 0) for e in events)
         return dict(status='download_incomplete' if resumable else 'no_verified_pdf', doi=doi, events=events)
     path = Path(found['pdf'])
-    check = validate_pdf(path, meta)
+    # Acquisition just parsed the full PDF. Reuse that proof only while bytes
+    # are unchanged; upload() still performs its independent final validation.
+    check = found.get('validation', {})
+    if (check.get('status') != 'verified' or not check.get('sha256')
+            or hashlib.sha256(path.read_bytes()).hexdigest() != check['sha256']):
+        check = validate_pdf(path, meta)
     if check['status'] != 'verified' or path.stat().st_size > 50 * 1024 * 1024:
         return dict(status='identity_or_size_needs_review', doi=doi, validation=check)
     # Match the license in the actual file too. A bare OA flag, personal subscription
@@ -799,10 +812,11 @@ def resolve(root, doi, lookup_seconds=180):
     texts = '\n'.join(p.extract_text() or '' for p in reader.pages)
     compact = re.sub(r'\s+', '', texts).lower()
     if not file_proof:
-        return dict(status='file_license_not_confirmed', doi=doi)
+        return dict(status='file_license_not_confirmed', doi=doi, reason='pdf_missing_matching_license')
     if any(s in compact for s in ('acceptedmanuscript', 'authoracceptedmanuscript', 'uncorrectedproof')):
         return dict(status='version_needs_review', doi=doi)
     return dict(status='ready', doi=doi, metadata=meta, pdf=str(path), sha256=check['sha256'],
+                metadata_seconds=metadata_seconds, metadata_cached=cached,
                 validation=check, license=proof, file_license=file_proof, source=found.get('source'), source_url=found.get('source_url'),
                 repository_id=found.get('repository_id'), source_attribution=found.get('source_attribution'),
                 attribution='Unmodified PDF; original authors, copyright and license notices retained.')
@@ -958,7 +972,8 @@ def process_candidates(site, ledger, candidates, end, args):
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
-            progress('pdf_result', request_id=ident, result=artifact['status'])
+            progress('pdf_result', request_id=ident, result=artifact['status'], reason=artifact.get('reason'),
+                     metadata_seconds=artifact.get('metadata_seconds'), metadata_cached=artifact.get('metadata_cached'))
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
                     and time.monotonic() < end and not upload_limit_reached(ledger, args)):
                 try:

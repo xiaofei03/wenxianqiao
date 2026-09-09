@@ -60,3 +60,47 @@ def license_evidence(meta):
         return dict(provider='Crossref', doi=meta['doi'], license_url=url,
                     content_version='vor', effective_date=start.date().isoformat())
     return None
+
+
+def license_assessment(meta):
+    """Explain the decision without equating missing evidence to prohibition."""
+    proof = license_evidence(meta)
+    if proof:
+        return dict(status='license_metadata_allowed', reason='effective_vor_license', proof=proof)
+    if meta.get('metadata_source') != 'Crossref' or not meta.get('doi'):
+        return dict(status='license_metadata_invalid', reason='metadata_identity_or_source')
+    entries = meta.get('licenses', [])
+    if not isinstance(entries, list) or any(not isinstance(x, dict) for x in entries):
+        return dict(status='license_metadata_invalid', reason='license_records_invalid')
+    if not entries:
+        return dict(status='license_metadata_missing', reason='crossref_has_no_license_records')
+    current = [x for x in entries if x.get('content-version') == 'vor']
+    if not current:
+        return dict(status='license_other_version', reason='no_explicit_vor_license')
+    findings = []
+    for entry in current:
+        try:
+            p = urlsplit(entry.get('URL', ''))
+        except (ValueError, TypeError):
+            findings.append(('license_metadata_invalid', 'license_url_invalid')); continue
+        if (p.scheme not in ('http', 'https') or p.netloc != 'creativecommons.org'
+                or p.query or p.fragment):
+            findings.append(('license_terms_review', 'publisher_or_unrecognized_terms')); continue
+        if re.fullmatch(r'/licenses/(?:by-nc(?:-sa|-nd)?|by-nd)/(?:1\.0|2\.0|2\.5|3\.0|4\.0)/?', p.path):
+            findings.append(('license_conditional', 'cc_' + p.path.split('/')[2].replace('-', '_'))); continue
+        if not re.fullmatch(r'/(?:licenses/by(?:-sa)?/(?:1\.0|2\.0|2\.5|3\.0|4\.0)|publicdomain/zero/1\.0)/?', p.path):
+            findings.append(('license_terms_review', 'unrecognized_cc_terms')); continue
+        try:
+            parts = entry['start']['date-parts'][0]
+            if len(parts) != 3: raise ValueError()
+            start = datetime(*parts, tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError, IndexError):
+            findings.append(('license_date_missing', 'effective_date_incomplete')); continue
+        if start > datetime.now(timezone.utc):
+            findings.append(('license_not_effective', 'license_starts_in_future'))
+    # Prefer specific explanations over an unrelated generic publisher terms link.
+    priority = ['license_not_effective', 'license_date_missing', 'license_conditional',
+                'license_terms_review', 'license_metadata_invalid']
+    status, reason = min(findings or [('license_metadata_invalid','unclassified_license_record')],
+                         key=lambda pair: priority.index(pair[0]))
+    return dict(status=status, reason=reason)
