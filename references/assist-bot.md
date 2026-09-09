@@ -30,6 +30,17 @@ authenticated AbleSci tab. It never focuses/navigates/clicks, exports cookies or
 changes permissions. The tab must remain open, and existing JavaScript Apple Events
 permission is required. Account verification must match the public profile ID.
 
+For a local long-duration test, first run `prepare-browser --work-dir /private/assist-job`.
+This explicit setup creates or reuses one background tab at
+`https://www.ablesci.com/robots.txt#ablesci-helper-worker`, retaining the previous
+active tab. It verifies a plain-text document with no scripts; HTML challenges,
+redirects and ambiguous tabs fail closed. Existing browsing tabs are not navigated
+or closed, and cookies remain in Chrome. The normal request adapter still never
+opens/navigates tabs. Pass the returned exact URL as `--browser-tab-url` on run;
+subsequent calls stop if that tab navigates elsewhere. Do not interact with the
+worker tab while running. This isolates ordinary browsing, but does not prove
+immunity to Chrome shutdown, discard, authentication changes or other failures.
+
 ```sh
 python3 scripts/assist_bot.py run --work-dir /private/assist-job \
   --own-user-id YOUR_PUBLIC_USER_ID --browser-session --allow-upload \
@@ -81,7 +92,9 @@ on the selected host with private credentials and an authorized upload limit.
   --retry-file-license revalidates old file-license parse failures once, after a
   parser fix. Neither resets an uploaded/uncertain state or the daily cap.
 - runtime.jsonl stores safe phase/timing/status records, no passwords/CSRF/tickets.
-  Read timeouts retry once; POSTs never auto-retry. PDF work runs in bounded child
+  Read timeouts or an exact lost browser page slot retry once; POSTs never auto-retry.
+  Malformed responses, navigation away from a pinned URL, challenges and permissions
+  do not trigger this retry. PDF work runs in bounded child
   processes which terminate/reap on deadline or stop.
   Apple Events failures retain only a numeric system-error trailer, never the
   raw stderr which may echo secrets. The original failure phase survives draining
@@ -143,6 +156,13 @@ acknowledgements (median detail-to-ack 23.455 s). It did not complete the five-h
 test. A subsequent harmless local JavaScript probe succeeded, but the old log lacks
 the underlying error code: cause remains unconfirmed. Error-code/phase preservation
 was fixed afterwards; this is a diagnostics improvement, not proof of stability.
+
+Two subsequent segments in the original authorization window ran 52m36s and 6m;
+the total reached 21 new acknowledged uploads (excluding the initial four), but
+both segments stopped on lost browser request state. The last failure coincided
+with new-document navigation in the shared tab; the navigation trigger is unknown.
+A dedicated plain-document worker setup was added to isolate ordinary browsing.
+Its existence and passing regressions are not a claim of 5-hour stability or earnings.
 
 ## Inspiration
 

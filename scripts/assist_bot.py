@@ -346,6 +346,72 @@ class BrowserSite(Site):
         if sys.platform != 'darwin':
             raise Halt('browser_session_requires_macos')
 
+    @classmethod
+    def prepare_worker(cls):
+        """Explicit setup only: a separate plain-text same-origin worker page.
+
+        Existing browsing tabs are never navigated or closed. No cookies leave
+        Chrome. The normal request adapter still never creates or switches tabs.
+        """
+        worker_url = BASE + '/robots.txt#ablesci-helper-worker'
+        site = cls(worker_url)
+        script = '''on run argv
+tell application "Google Chrome"
+set matches to {}
+set hostWindow to missing value
+repeat with w in windows
+repeat with t in tabs of w
+if URL of t starts with "https://www.ablesci.com/" then
+if hostWindow is missing value then set hostWindow to w
+if URL of t is (item 1 of argv) then set end of matches to {id of w, id of t}
+end if
+end repeat
+end repeat
+if (count of matches) > 1 then return "ambiguous"
+if (count of matches) is 1 then
+set pair to item 1 of matches
+return (item 1 of pair as text) & linefeed & (item 2 of pair as text)
+end if
+if hostWindow is missing value then return "missing"
+set oldIndex to active tab index of hostWindow
+try
+set workerTab to make new tab at end of tabs of hostWindow with properties {URL:(item 1 of argv)}
+set active tab index of hostWindow to oldIndex
+on error
+set active tab index of hostWindow to oldIndex
+return "setup_failed"
+end try
+return (id of hostWindow as text) & linefeed & (id of workerTab as text)
+end tell
+end run'''
+        try:
+            result = subprocess.run(['osascript', '-e', script, worker_url],
+                                    capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            raise Halt('browser_worker_setup_timeout') from None
+        pair = result.stdout.strip().splitlines()
+        if result.returncode or len(pair) != 2 or not all(re.fullmatch(r'\d+', n) for n in pair):
+            raise Halt('browser_worker_setup_failed')
+        site.target = tuple(pair)
+        for _ in range(20):
+            if STOP.wait(0.5):
+                raise StopRequested('stopped')
+            # A challenge/redirect is not a worker document and is never bypassed.
+            raw = site.chrome('JSON.stringify({ready:document.readyState,url:location.href,'
+                              'type:document.contentType,scripts:document.scripts.length})')
+            try:
+                doc = json.loads(raw)
+            except (ValueError, TypeError):
+                raise Halt('browser_worker_document_unverified') from None
+            if not isinstance(doc, dict):
+                raise Halt('browser_worker_document_unverified')
+            if doc.get('ready') == 'complete':
+                if doc.get('url') != worker_url or doc.get('type') != 'text/plain' or doc.get('scripts') != 0:
+                    raise Halt('browser_worker_document_unverified')
+                return {'browser_tab_url': worker_url, 'window_id': site.target[0],
+                        'tab_id': site.target[1], 'verified_plain_document': True}
+        raise Halt('browser_worker_load_timeout')
+
     def chrome(self, javascript):
         script = '''on run argv
 tell application "Google Chrome"
@@ -353,6 +419,7 @@ if (item 2 of argv) is not "" then
 set w to window id ((item 2 of argv) as integer)
 set t to tab id ((item 3 of argv) as integer) of w
 if URL of t does not start with "https://www.ablesci.com/" then return "__TAB_NOT_UNIQUE__"
+if (item 1 of argv) is not "" and URL of t is not (item 1 of argv) then return "__TAB_NOT_UNIQUE__"
 set resultText to execute t javascript (item 4 of argv)
 return (id of w as text) & linefeed & (id of t as text) & linefeed & resultText
 end if
@@ -842,7 +909,7 @@ def require_pdf_runtime():
 def main():
     global TRACE_FILE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['scan', 'run', 'status', 'resolve', 'login-check', 'reconcile'])
+    parser.add_argument('mode', choices=['scan', 'run', 'status', 'resolve', 'login-check', 'reconcile', 'prepare-browser'])
     parser.add_argument('--work-dir', required=True, type=Path)
     parser.add_argument('--doi')
     parser.add_argument('--own-user-id')
@@ -882,6 +949,9 @@ def main():
         return
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: STOP.set())
+    if args.mode == 'prepare-browser':
+        print(json.dumps(BrowserSite.prepare_worker()))
+        return
     ledger = Ledger(args.work_dir)
     if args.mode in ('run', 'login-check', 'reconcile'):
         TRACE_FILE = ledger.root / 'runtime.jsonl'

@@ -13,6 +13,9 @@ authorization/cap. Prefer existing `--browser-session` for local macOS self-test
 it executes same-origin HTTP without clicks, focus changes or cookie export. Pure
 HTTP mode supports Unix/cloud with secret injection. Do not install a service merely
 because the user asks to test. CAPTCHA/login challenges and uncertain writes stop.
+For long local tests, the explicit `prepare-browser` setup creates/reuses a separate
+plain-text same-origin tab, preserving the active tab. Pass its returned URL with
+`--browser-tab-url`; do not use a daily browsing tab as a persistent request worker.
 
 Prioritize direct OA publisher PDF URLs and licensed Elsevier API PDFs before slower
 discovery. Subscription access is not redistribution permission. Preserve effective

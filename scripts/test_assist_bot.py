@@ -203,6 +203,49 @@ sys.exit(bot.cli())
         self.assertEqual(site._call_once.call_count, 1)
         self.assertNotIn('private-token', str(event.call_args_list))
 
+    def test_prepare_browser_verifies_plain_worker_without_login(self):
+        from types import SimpleNamespace
+        url = 'https://www.ablesci.com/robots.txt#ablesci-helper-worker'
+        doc = json.dumps(dict(ready='complete', url=url, type='text/plain', scripts=0))
+        with patch('assist_bot.sys.platform', 'darwin'), \
+             patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='77\n88\n')), \
+             patch.object(BrowserSite, 'chrome', return_value=doc), \
+             patch('assist_bot.STOP.wait', return_value=False):
+            self.assertEqual(BrowserSite.prepare_worker(), dict(browser_tab_url=url,
+                window_id='77', tab_id='88', verified_plain_document=True))
+
+    def test_prepare_browser_rejects_challenge_redirect_or_script(self):
+        from types import SimpleNamespace
+        base = dict(ready='complete', url='https://www.ablesci.com/robots.txt#ablesci-helper-worker',
+                    type='text/plain', scripts=0)
+        for changed in ({'type': 'text/html'}, {'scripts': 1}, {'url': 'https://www.ablesci.com/site/login'}):
+            with self.subTest(changed=changed), patch('assist_bot.sys.platform', 'darwin'), \
+                 patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='77\n88\n')), \
+                 patch.object(BrowserSite, 'chrome', return_value=json.dumps(dict(base, **changed))), \
+                 patch('assist_bot.STOP.wait', return_value=False):
+                with self.assertRaisesRegex(Halt, '^browser_worker_document_unverified$'):
+                    BrowserSite.prepare_worker()
+
+    def test_prepare_browser_stops_on_missing_or_ambiguous_tabs(self):
+        from types import SimpleNamespace
+        for output in ('missing', 'ambiguous', 'setup_failed'):
+            with self.subTest(output=output), patch('assist_bot.sys.platform', 'darwin'), \
+                 patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=output)), \
+                 patch.object(BrowserSite, 'chrome') as call:
+                with self.assertRaisesRegex(Halt, '^browser_worker_setup_failed$'):
+                    BrowserSite.prepare_worker()
+                call.assert_not_called()
+
+    def test_prepare_browser_wait_is_bounded(self):
+        from types import SimpleNamespace
+        with patch('assist_bot.sys.platform', 'darwin'), \
+             patch('assist_bot.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='77\n88\n')), \
+             patch.object(BrowserSite, 'chrome', return_value='{"ready":"loading"}') as call, \
+             patch('assist_bot.STOP.wait', return_value=False):
+            with self.assertRaisesRegex(Halt, '^browser_worker_load_timeout$'):
+                BrowserSite.prepare_worker()
+            self.assertEqual(call.call_count, 20)
+
     def test_browser_route_allowlist(self):
         for path, fields in [('/site/logout', None), ('//evil.example/', None),
                              ('https://www.ablesci.com/my/home', None),
