@@ -713,6 +713,17 @@ def authenticate(site, prompt):
     progress('authenticated', transport='http', session_persisted=False)
 
 
+def reconcile_due(site, ledger, limit, own_id, next_at, interval):
+    """Bound observation overhead without weakening per-upload revalidation."""
+    if time.monotonic() < next_at:
+        return next_at
+    progress('reconcile_started')
+    rows = reconcile(site, ledger, limit, own_id=own_id)
+    progress('reconcile_finished', inspected=len(rows))
+    # Schedule from completion, so a slow observation cannot trigger a tight loop.
+    return time.monotonic() + interval
+
+
 def resolve(root, doi, lookup_seconds=180):
     """Reuse existing free lookup, but require additional redistribution evidence."""
     from free_sources import FreeSources
@@ -926,6 +937,8 @@ def main():
     parser.add_argument('--lookup-seconds', type=finite_positive, default=25,
                         help='Per-paper fast-path ceiling; default 25 seconds, configurable for slower networks')
     parser.add_argument('--poll-seconds', type=finite_positive, default=30)
+    parser.add_argument('--reconcile-seconds', type=finite_positive, default=300,
+                        help='Interval between read-only upload observations; default 300, minimum 30')
     parser.add_argument('--max-daily-uploads', type=int, default=10)
     parser.add_argument('--max-items-per-cycle', type=int, default=10)
     parser.add_argument('--lookup-workers', type=int, choices=(1, 2), default=2)
@@ -950,8 +963,9 @@ def main():
     if len(args.publisher) > 3 or any(not re.fullmatch(r'[a-z0-9-]+',x) for x in args.publisher):
         parser.error('at most three publisher slugs required')
     os.umask(0o077)
-    if args.max_daily_uploads < 1 or args.max_items_per_cycle < 1 or args.poll_seconds < 30:
-        parser.error('positive limits and poll interval >=30 seconds required')
+    if (args.max_daily_uploads < 1 or args.max_items_per_cycle < 1 or
+            args.poll_seconds < 30 or args.reconcile_seconds < 30):
+        parser.error('positive limits and poll/reconcile intervals >=30 seconds required')
     if args.mode in ('run', 'resolve', 'reconcile'):
         runtime = require_pdf_runtime()
         if args.mode == 'run':
@@ -992,9 +1006,11 @@ def main():
         site.confirm_account(args.own_user_id)
     end = time.monotonic() + args.hours * 3600
     retry_before = time.time()
+    next_reconcile_at = 0.0
     while time.monotonic() < end and not STOP.is_set():
         if args.allow_upload:
-            reconcile(site, ledger, args.max_items_per_cycle, own_id=args.own_user_id)
+            next_reconcile_at = reconcile_due(site, ledger, args.max_items_per_cycle,
+                args.own_user_id, next_reconcile_at, args.reconcile_seconds)
         if args.allow_upload and ledger.attempted_today() >= args.max_daily_uploads:
             break
         started = time.monotonic()

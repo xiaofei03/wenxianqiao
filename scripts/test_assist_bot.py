@@ -27,6 +27,30 @@ def detail_html(state='waiting', note='', owner='OTHER', doi='10.1000/test'):
 
 
 class BotTests(unittest.TestCase):
+    def test_reconciliation_is_periodic_not_every_discovery_cycle(self):
+        from assist_bot import reconcile_due
+        next_at = 0.0
+        with patch('assist_bot.reconcile', return_value=[]) as observe:
+            for now in range(0, 451, 30):
+                with patch('assist_bot.time.monotonic', return_value=now):
+                    next_at = reconcile_due('site', 'ledger', 12, 'ME', next_at, 300)
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(next_at, 600)
+        observe.assert_called_with('site', 'ledger', 12, own_id='ME')
+
+    def test_reconciliation_interval_starts_after_slow_read_finishes(self):
+        from assist_bot import reconcile_due
+        with patch('assist_bot.reconcile', return_value=[{}]), \
+             patch('assist_bot.time.monotonic', side_effect=[300, 340]):
+            self.assertEqual(reconcile_due('site', 'ledger', 12, 'ME', 300, 300), 640)
+
+    def test_reconciliation_errors_are_not_hidden_by_schedule(self):
+        from assist_bot import reconcile_due
+        with patch('assist_bot.reconcile', side_effect=Halt('browser_verification_required')), \
+             patch('assist_bot.time.monotonic', return_value=300):
+            with self.assertRaisesRegex(Halt, '^browser_verification_required$'):
+                reconcile_due('site', 'ledger', 12, 'ME', 300, 300)
+
     def test_sigterm_read_stop_exits_cleanly_but_schema_error_does_not(self):
         import signal
         code = '''import signal, sys
