@@ -155,4 +155,3 @@ def download_pdf(engine, candidate, deadline, events):
         events.append(dict(source='pmc_cloud', status='checksum_mismatch'))
         return None
     return data, url
-
