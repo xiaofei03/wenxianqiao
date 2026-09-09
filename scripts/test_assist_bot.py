@@ -485,6 +485,24 @@ sys.exit(bot.cli())
         d = detail_page(detail_html().replace('data-clipboard-text="10.1000/test"', 'data-other="x"'), 'ABC123')
         self.assertFalse(eligible(d, 'ME'))
 
+    def test_identical_repeated_request_doi_is_collapsed(self):
+        doi = '10.1038/s41572-023-00487-6'
+        for raw in (doi + 'doi:' + doi, doi + ' DOI: ' + doi.upper()):
+            with self.subTest(raw=raw):
+                item = detail_page(detail_html(doi=raw), 'ABC123')
+                self.assertEqual(item['doi'], doi)
+                self.assertTrue(item['doi_input_repaired'])
+
+    def test_different_request_dois_are_not_guessed(self):
+        item = detail_page(detail_html(doi='10.1000/test doi:10.1000/other'), 'ABC123')
+        self.assertIsNone(item['doi'])
+        self.assertFalse(eligible(item, 'ME'))
+
+    def test_doi_colon_inside_opaque_suffix_is_preserved(self):
+        item = detail_page(detail_html(doi='10.1000/example-doi:part'), 'ABC123')
+        self.assertEqual(item['doi'], '10.1000/example-doi:part')
+        self.assertFalse(item['doi_input_repaired'])
+
     def test_list_skips_pinned_and_uploaded(self):
         html = ''.join(f'<h2 class="assist-list-title"><a class="{cls}" href="/assist/detail?id={ident}">{ident}</a></h2>'
                        for cls, ident in [('', 'ABC123'), ('stick-assist', 'PIN123'), ('high-point-uploaded', 'DONE12'), ('', 'ABC123')])

@@ -162,8 +162,17 @@ def detail_page(html, expected_id):
     title = one(a for a in title_cell.all('a') if a.attrs.get('title') == '复制标题').attrs['data-clipboard-text'] if title_cell else ''
     doi_cell = cells.get('DOI')
     dois = [n.attrs['data-clipboard-text'] for n in doi_cell.all() if n.attrs.get('data-clipboard-text')] if doi_cell else []
+    doi_input_repaired = False
     try:
-        doi = doi_normalize(dois[0]) if len(dois) == 1 else None
+        doi = None
+        if len(dois) == 1:
+            # The request form sometimes repeats the same DOI after "doi:".
+            # Preserve opaque suffixes; split only before another complete prefix.
+            parts = re.split(r'\s*doi:\s*(?=10\.\d{4,9}/)', dois[0], flags=re.I)
+            normalized = {doi_normalize(part) for part in parts if part.strip()}
+            if len(normalized) == 1:
+                doi = next(iter(normalized))
+                doi_input_repaired = len(parts) > 1
     except ValueError:
         doi = None
     owner_cell = cells.get('求助人')
@@ -176,6 +185,7 @@ def detail_page(html, expected_id):
                               ('补充材料', 'supplement', '应助此贴', '禁止应助')) if title_cell else True
     token = next((n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token'), None)
     return dict(id=expected_id, title=title, doi=doi, owner=owner, state=state,
+                doi_input_repaired=doi_input_repaired,
                 special=special, csrf=token,
                 upload_form='new ss.SimpleUpload' in html and '/assist/upload-request' in html,
                 login_required='need-login-tips' in html)
