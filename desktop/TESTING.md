@@ -55,8 +55,13 @@ The temporary test monitor was restored to the original daily 10:00 sign-in task
 
 ## Remaining acceptance gates
 
-Actual login and upload through the app with the user's private credentials, a
-new explicitly bounded live run, long-duration stability, site permission for
+Actual private login through the installed app passed on 2026-09-09: the user
+confirmed the ready state, and local HTTP diagnostics confirmed login and account
+verification without Chrome (about 9.2 seconds end to end). Credentials and cookies
+were not written to the diagnostic log. This does not verify live uploading.
+
+Actual upload through the app in a new explicitly bounded live run,
+long-duration stability, site permission for
 intended unattended scale, and public distribution signing/notarization are pending.
 No installer claim covers Windows/Intel Mac. VoiceOver/real keyboard walkthrough
 and a second clean Mac are not yet tested. A working native build is not proof of
