@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from build_icon import build_icon
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -27,6 +28,8 @@ contents = app / 'Contents'
 resources = contents / 'Resources'
 (contents / 'MacOS').mkdir(parents=True)
 resources.mkdir()
+build_icon(root / 'desktop' / 'assets' / 'AppIcon.png', build,
+           resources / 'AppIcon.icns')
 shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
 subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macosx14.0',
     '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'),
@@ -34,7 +37,8 @@ subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-m
 info = dict(CFBundleName='AbleSci Helper', CFBundleDisplayName='科研通助手',
     CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='1',
     CFBundleShortVersionString='0.1.0', CFBundleExecutable='AbleSciHelper',
-    CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
+    CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
+    LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')
 with (contents / 'Info.plist').open('wb') as stream:
     plistlib.dump(info, stream)
