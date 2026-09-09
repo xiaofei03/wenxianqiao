@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Private stdin/stdout JSON protocol for the native app. No listener or AI service.
+
+The single engine thread owns session + SQLite. Input thread only requests stop
+or queues commands; authentication secrets live in memory and never enter logs.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import select
+import signal
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit, urljoin, parse_qs
+
+import assist_bot as bot
+
+PROTOCOL = 1
+
+
+class DesktopWorker:
+    def __init__(self, root, emit=None, site_factory=bot.Site):
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.output_lock = threading.Lock()
+        self.emit_callback = emit
+        self.site_factory = site_factory
+        self.site = None
+        self.owner = None
+        self.ledger = None
+        self.lock_file = None
+        self.busy = threading.Event()
+        self.closing = threading.Event()
+        self.requested_stop = threading.Event()
+        self.commands = queue.Queue(maxsize=1)
+        self.state = 'signed_out'
+        self.run_started = None
+        self.log_path = self.root / 'desktop.log'
+
+    def emit(self, kind, **values):
+        event = dict(type=kind, at=time.time(), **values)
+        with self.output_lock:
+            if self.emit_callback:
+                self.emit_callback(event)
+            else:
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    def status(self, state, reason=None):
+        self.state = state
+        self.emit('state', state=state, reason=reason, account=self.owner,
+                  logged_in=self.site is not None, data_dir=str(self.root))
+
+    def log(self, event):
+        # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
+        keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
+                'queue_inclusive_seconds', 'attempt', 'route', 'method',
+                'delay_seconds', 'inspected', 'reason', 'status')
+        clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
+        self.emit('log', event=clean)
+        try:
+            # Bounded local log: active 2 MiB plus one older segment. No secrets.
+            if self.log_path.exists() and self.log_path.stat().st_size > 2 * 1024 * 1024:
+                self.log_path.replace(self.root / 'desktop.previous.log')
+            with self.log_path.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished'):
+            self.snapshot()
+
+    def snapshot(self):
+        if not self.ledger:
+            return
+        rows = self.ledger.db.execute('SELECT id,state,data FROM jobs ORDER BY updated DESC LIMIT 100').fetchall()
+        jobs = []
+        for ident, state, raw in rows:
+            record = json.loads(raw)
+            item = record.get('item', record)
+            observation = record.get('remote_observation', {})
+            jobs.append(dict(id=ident, state=state, title=str(item.get('title', ''))[:180],
+                             doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified')))
+        self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
+                  attempted_today=self.ledger.attempted_today(),
+                  elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
+
+    def close_account(self):
+        self.site = None
+        self.owner = None
+        if self.ledger:
+            self.ledger.db.close()
+            self.ledger = None
+        if self.lock_file:
+            self.lock_file.close()
+            self.lock_file = None
+
+    def login(self, command):
+        self.close_account()
+        self.status('signing_in')
+        username = command.pop('username', '')
+        password = command.pop('password', '')
+        if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
+            raise bot.Halt('credentials_required')
+        if len(username) > 320 or len(password) > 1024:
+            raise bot.Halt('invalid_credentials_length')
+        site = self.site_factory()
+        try:
+            site.login(username.strip(), password)
+        finally:
+            password = None
+        root = bot.Page(site.call('/my/home')).root
+        ids = set()
+        for a in root.all('a'):
+            p = urlsplit(urljoin(bot.BASE, a.attrs.get('href', '')))
+            if p.netloc == 'www.ablesci.com' and p.path == '/user/home':
+                ids.update(parse_qs(p.query).get('id', []))
+        if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
+            raise bot.Halt('logged_in_account_id_not_confirmed')
+        owner = next(iter(ids))
+        folder = self.root / 'accounts' / owner
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock = (folder / 'run.lock').open('a')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise bot.Halt('another_runner_owns_this_work_directory') from None
+        self.lock_file = lock
+        self.ledger = bot.Ledger(folder)
+        self.site, self.owner = site, owner
+        if self.requested_stop.is_set():
+            raise bot.StopRequested('stopped')
+        self.snapshot()
+        self.status('ready')
+
+    @staticmethod
+    def options(command):
+        hours = command.get('hours', 1)
+        cap = command.get('max_uploads', 5)
+        live = command.get('allow_upload', False)
+        if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 24:
+            raise bot.Halt('hours_must_be_between_zero_and_24')
+        if type(cap) is not int or not 1 <= cap <= 100:
+            raise bot.Halt('upload_cap_must_be_1_to_100')
+        if type(live) is not bool:
+            raise bot.Halt('invalid_upload_authorization')
+        return hours, cap, live
+
+    def run(self, command):
+        hours, cap, live = self.options(command)
+        if not self.site or not self.ledger:
+            raise bot.Halt('login_required')
+        if live and self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed') LIMIT 1").fetchone():
+            raise bot.Halt('uncertain_upload_requires_manual_review')
+        bot.require_pdf_runtime()
+        self.run_started = time.monotonic()
+        end = self.run_started + hours * 3600
+        # Fixed per-run ceiling survives midnight; count unique lifetime write IDs.
+        initial = self.attempts()
+        args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
+            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=6,
+            lookup_workers=2, lookup_seconds=25, upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
+        self.status('running')
+        next_reconcile = 0.0
+        failures = 0
+        reason = 'duration_complete'
+        while time.monotonic() < end and not bot.STOP.is_set():
+            remaining = cap - (self.attempts() - initial)
+            if live and remaining <= 0:
+                reason = 'upload_cap_reached'
+                break
+            args.max_daily_uploads = self.ledger.attempted_today() + remaining
+            try:
+                if live:
+                    next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
+                fresh = bot.scan_filtered(self.site, [])
+                candidates = self.ledger.candidates(fresh, live, 6)
+                bot.process_candidates(self.site, self.ledger, candidates, end, args)
+                failures = 0
+                self.snapshot()
+                if live and self.attempts() - initial >= cap:
+                    reason = 'upload_cap_reached'
+                    break
+                bot.STOP.wait(min(30, max(0, end - time.monotonic())))
+            except bot.Halt as exc:
+                # A queue failure sets STOP to drain child lookups. Recovery is
+                # allowed only for a read failure with no uncertain write anywhere.
+                transient = str(exc) in ('site_http_502', 'site_http_503', 'site_http_504', 'site_timeout', 'site_transport_error')
+                uncertain = self.ledger.db.execute("SELECT 1 FROM jobs WHERE state='posting_uncertain' LIMIT 1").fetchone()
+                if not transient or uncertain or self.closing.is_set() or self.requested_stop.is_set():
+                    raise
+                failures += 1
+                if failures >= 3:
+                    raise bot.Halt('network_unavailable_after_bounded_retries') from None
+                bot.STOP.clear()
+                delay = min(15 * 2 ** (failures - 1), max(0, end - time.monotonic()))
+                self.status('recovering', str(exc))
+                self.log(dict(stage='network_backoff', delay_seconds=delay, attempt=failures))
+                bot.STOP.wait(delay)
+                if not bot.STOP.is_set():
+                    self.status('running')
+        self.snapshot()
+        self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
+
+    def attempts(self):
+        return self.ledger.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0]
+
+    def dispatch(self, command):
+        action = command.get('action')
+        if action == 'login':
+            self.login(command)
+        elif action == 'start':
+            self.run(command)
+        elif action == 'logout':
+            self.close_account()
+            self.status('signed_out')
+        elif action == 'configure':
+            email = command.get('SCANSCI_EMAIL', '')
+            if email and (not isinstance(email, str) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email)):
+                raise bot.Halt('invalid_contact_email')
+            for key in ('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'SCANSCI_EMAIL'):
+                value = command.get(key, '')
+                if not isinstance(value, str) or len(value) > 2048 or '\n' in value:
+                    raise bot.Halt('invalid_provider_configuration')
+                if value:
+                    os.environ[key] = value
+                else:
+                    os.environ.pop(key, None)
+            self.emit('configured')
+        else:
+            raise bot.Halt('unknown_command')
+
+    def accept(self, command):
+        if not isinstance(command, dict):
+            self.emit('error', reason='invalid_command')
+            return
+        if command.get('action') in ('stop', 'shutdown'):
+            if command['action'] == 'shutdown':
+                self.closing.set()
+            self.requested_stop.set()
+            if self.busy.is_set():
+                self.status('stopping')
+            bot.STOP.set()
+            return
+        if self.busy.is_set() or self.closing.is_set():
+            self.emit('error', reason='worker_busy')
+            return
+        bot.STOP.clear()
+        self.requested_stop.clear()
+        self.busy.set()
+        self.commands.put_nowait(command)
+
+    def serve(self):
+        bot.log_event = self.log
+        bot.TRACE_FILE = None
+        self.emit('hello', protocol=PROTOCOL, browser_required=False, ai_required=False)
+        self.status('signed_out')
+        try:
+            while not self.closing.is_set():
+                try:
+                    command = self.commands.get(timeout=.2)
+                except queue.Empty:
+                    continue
+                try:
+                    self.dispatch(command)
+                except bot.StopRequested:
+                    self.snapshot()
+                    self.status('stopped', 'requested')
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__
+                    if any(s in reason for s in ('login', 'credentials', 'verification', 'challenge', 'account_id')):
+                        self.close_account()
+                    self.snapshot()
+                    self.status('needs_review', reason)
+                finally:
+                    command.clear()
+                    self.busy.clear()
+        finally:
+            self.close_account()
+            self.emit('bye')
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
+        return bot.cli()
+    if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
+        print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
+        return 2
+    worker = DesktopWorker(sys.argv[2])
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: worker.accept({'action': 'shutdown'}))
+    def read_input():
+        pending = b''
+        try:
+            while not worker.closing.is_set():
+                if not select.select([sys.stdin.fileno()], [], [], .2)[0]:
+                    continue
+                chunk = os.read(sys.stdin.fileno(), 16385)
+                if not chunk:
+                    break
+                pending += chunk
+                if len(pending) > 16384:
+                    worker.emit('error', reason='command_too_large')
+                    break
+                while b'\n' in pending:
+                    line, pending = pending.split(b'\n', 1)
+                    try:
+                        worker.accept(json.loads(line))
+                    except (ValueError, UnicodeError):
+                        worker.emit('error', reason='invalid_command')
+        finally:
+            worker.accept({'action': 'shutdown'})
+    reader = threading.Thread(target=read_input, daemon=True)
+    reader.start()
+    worker.serve()
+    reader.join(timeout=1)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

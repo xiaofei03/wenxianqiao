@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Build a self-contained, ad-hoc signed macOS app without user config or secrets."""
+import argparse
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser()
+parser.add_argument('--python', required=True, type=Path)
+args = parser.parse_args()
+build = root / '_work' / 'desktop-build' / time.strftime('%Y%m%d-%H%M%S')
+build.mkdir(parents=True)
+python = str(args.python.absolute())
+subprocess.run([python, '-m', 'PyInstaller', '--onedir', '--name', 'helper-engine',
+    '--distpath', str(build / 'dist'), '--workpath', str(build / 'work'),
+    '--specpath', str(build), '--paths', str(root / 'scripts'),
+    '--exclude-module', 'PIL',
+    '--collect-all', 'pypdf', '--hidden-import', 'free_sources', '--hidden-import', 'rights',
+    '--hidden-import', 'paper_core', str(root / 'scripts' / 'desktop_worker.py')], check=True)
+app = build / 'AbleSci Helper.app'
+contents = app / 'Contents'
+resources = contents / 'Resources'
+(contents / 'MacOS').mkdir(parents=True)
+resources.mkdir()
+shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
+subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macosx14.0',
+    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'),
+    '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
+info = dict(CFBundleName='AbleSci Helper', CFBundleDisplayName='科研通助手',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='1',
+    CFBundleShortVersionString='0.1.0', CFBundleExecutable='AbleSciHelper',
+    CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
+    NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')
+with (contents / 'Info.plist').open('wb') as stream:
+    plistlib.dump(info, stream)
+shutil.copy2(root / 'desktop' / 'README.md', resources / 'README.md')
+# Carry license notices for the embedded runtime and libraries, never user config.
+notices = resources / 'Licenses'
+notices.mkdir()
+license_paths = json.loads(subprocess.check_output([python, '-c',
+    'import importlib.metadata as m,json,sys;from pathlib import Path;'
+    'out={name+"-"+Path(p).name:str(m.distribution(name).locate_file(p)) '
+    'for name in ("pypdf","pyinstaller") for p in m.distribution(name).files if "/licenses/" in str(p)};'
+    'out["Python-LICENSE.txt"]=str(Path(sys.base_prefix)/("lib/python%d.%d/LICENSE.txt"%sys.version_info[:2]));'
+    'print(json.dumps(out))'], text=True))
+for name, path in license_paths.items():
+    shutil.copy2(path, notices / name)
+subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
+subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+print(app)

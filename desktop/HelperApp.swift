@@ -1,0 +1,492 @@
+import AppKit
+import SwiftUI
+
+enum Theme {
+    // OKLCH seed 290°, restrained accent. Native semantic surfaces support dark mode.
+    static func oklch(_ l: Double, _ c: Double, _ h: Double) -> Color {
+        let a = c * cos(h * .pi / 180), b = c * sin(h * .pi / 180)
+        let x = pow(l + 0.3963377774*a + 0.2158037573*b, 3)
+        let y = pow(l - 0.1055613458*a - 0.0638541728*b, 3)
+        let z = pow(l - 0.0894841775*a - 1.291485548*b, 3)
+        func gamma(_ v: Double) -> Double { v <= 0.0031308 ? 12.92*v : 1.055*pow(v, 1/2.4)-0.055 }
+        return Color(.sRGB, red: gamma(4.0767416621*x-3.3077115913*y+0.2309699292*z),
+                     green: gamma(-1.2684380046*x+2.6097574011*y-0.3413193965*z),
+                     blue: gamma(-0.0041960863*x-0.7034186147*y+1.707614701*z))
+    }
+    static let accent = oklch(0.50, 0.16, 290)
+    static let muted = Color.primary.opacity(0.72)
+}
+
+struct Job: Identifiable {
+    let id: String
+    let title: String
+    let doi: String
+    let state: String
+    let acceptance: String
+}
+
+struct LogLine: Identifiable {
+    let id = UUID()
+    let time: Date
+    let text: String
+}
+
+func stateLabel(_ value: String) -> String {
+    ["booting":"正在启动引擎", "signed_out":"尚未登录", "signing_in":"正在登录",
+     "ready":"已就绪", "running":"正在应助", "recovering":"网络恢复中",
+     "stopping":"正在安全停止", "stopped":"已停止", "completed":"本轮已完成",
+     "needs_review":"需要处理", "engine_exited":"引擎已退出", "uploaded":"已上传",
+     "posting_uncertain":"上传结果待核实", "submitted_unconfirmed":"提交待核实",
+     "rights_not_verified":"未确认分享许可", "file_license_not_confirmed":"文件许可未确认",
+     "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
+     "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
+     "request_no_longer_eligible":"求助已变化", "title_mismatch":"题名不一致",
+     "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? value
+}
+
+func reasonLabel(_ value: String) -> String {
+    switch value {
+    case "requested": return "已按你的要求停止。"
+    case "upload_cap_reached": return "已达到本轮上传次数上限。"
+    case "duration_complete": return "已达到本轮运行时间。"
+    case "worker_busy": return "上一项操作尚未结束，请等待。"
+    case "login_required", "credentials_required": return "请先填写账号和密码并登录。"
+    case "login_or_verification_required", "login_not_confirmed": return "登录未通过。请核对账号；如网站要求验证码，请先手动完成验证。"
+    case "browser_verification_required", "challenge_or_oversize_response": return "网站要求验证或响应异常。已停止，不会绕过验证。"
+    case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
+        return "存在结果不明的上传。请先在科研通核实，程序不会自动重传。"
+    case "logged_in_account_id_not_confirmed": return "无法确认登录账号的公开 ID，已停止。"
+    case "another_runner_owns_this_work_directory": return "该账号已有另一个运行实例，请先关闭它。"
+    case "network_unavailable_after_bounded_retries": return "网络连续失败，有限重试已用尽。请检查网络后重新启动。"
+    case "site_http_503", "site_http_502", "site_http_504": return "科研通服务器暂时不可用，正在按有限退避策略处理。"
+    case "site_http_403": return "网站拒绝当前访问。请确认账号和访问权限，不会自动绕过。"
+    case "site_timeout", "site_transport_error": return "连接超时或网络不可用。请检查网络。"
+    case "engine_missing": return "安装包缺少后台引擎，请重新安装完整应用。"
+    case "protocol_error": return "引擎通信异常，已要求停止。请重启应用。"
+    default: return "操作已暂停（\(value)）。请查看日志并核对网站状态。"
+    }
+}
+
+final class AppModel: ObservableObject {
+    @Published var state = "booting"
+    @Published var account = ""
+    @Published var loggedIn = false
+    @Published var message = ""
+    @Published var jobs: [Job] = []
+    @Published var logs: [LogLine] = []
+    @Published var counts: [String:Int] = [:]
+    @Published var username = ""
+    @Published var password = ""
+    @Published var hours = 1.0
+    @Published var maxUploads = 5
+    @Published var allowUpload = false
+    @Published var contactEmail = ""
+    @Published var openAlex = ""
+    @Published var elsevier = ""
+    @Published var started: Date?
+    @Published var stopped: Date?
+    @Published var showSettings = false
+    @Published var terminating = false
+    private var process: Process?
+    private var input: Pipe?
+    private var output: Pipe?
+    private var errors: Pipe?
+    private let readQueue = DispatchQueue(label: "org.ablescihelper.pipe-reader")
+    private var buffer = Data()
+    private var seenHello = false
+    let dataRoot: URL
+
+    init(launch: Bool = true) {
+        let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AbleSci Helper", isDirectory: true)
+        if CommandLine.arguments.contains("--self-test"), let root = ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
+            dataRoot = URL(fileURLWithPath: root, isDirectory: true)
+        } else { dataRoot = standard }
+        if launch { startEngine() }
+    }
+    var busy: Bool { ["booting","signing_in","running","recovering","stopping"].contains(state) }
+    var canStart: Bool { loggedIn && !busy && state != "engine_exited" }
+    var canLogin: Bool { !busy && state != "engine_exited" && !username.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty }
+    var runActive: Bool { ["running","recovering","stopping"].contains(state) }
+    var engineRunning: Bool { process?.isRunning == true }
+
+    func startEngine() {
+        guard process == nil || process?.isRunning == false else { return }
+        guard let resources = Bundle.main.resourceURL else { state="needs_review"; message=reasonLabel("engine_missing"); return }
+        let executable = resources.appendingPathComponent("engine/helper-engine")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            state="needs_review"; message=reasonLabel("engine_missing"); return
+        }
+        do {
+            try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true,
+                                                   attributes: [.posixPermissions: 0o700])
+            let p = Process(), incoming = Pipe(), outgoing = Pipe(), errorPipe = Pipe()
+            p.executableURL = executable
+            p.arguments = ["--data-dir", dataRoot.path]
+            var env = ProcessInfo.processInfo.environment
+            for key in ["ABLESCI_USERNAME","ABLESCI_PASSWORD","PYTHONPATH","PYTHONHOME"] { env.removeValue(forKey:key) }
+            p.environment = env
+            p.standardInput = incoming; p.standardOutput = outgoing; p.standardError = errorPipe
+            input=incoming; output=outgoing; errors=errorPipe; process=p
+            seenHello=false; buffer=Data(); state="booting"
+            outgoing.fileHandleForReading.readabilityHandler = { [weak self] h in
+                let data=h.availableData
+                if data.isEmpty { h.readabilityHandler=nil; return }
+                self?.readQueue.async { [weak self] in self?.consume(data) }
+            }
+            // Never display raw dependency traceback: it may contain response data.
+            errorPipe.fileHandleForReading.readabilityHandler = { h in if h.availableData.isEmpty { h.readabilityHandler=nil } }
+            p.terminationHandler = { [weak self] p in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.output?.fileHandleForReading.readabilityHandler=nil
+                    self.errors?.fileHandleForReading.readabilityHandler=nil
+                    self.loggedIn=false; self.password=""
+                    self.state="engine_exited"
+                    self.appendLog("后台引擎已退出，退出码 \(p.terminationStatus)")
+                    if self.terminating { NSApp.terminate(nil) }
+                    else { self.message="后台已停止。重启应用可重新登录；未确认上传不会自动重传。" }
+                }
+            }
+            try p.run()
+            DispatchQueue.main.asyncAfter(deadline:.now()+15) { [weak self] in
+                guard let self, !self.seenHello, self.process?.isRunning == true else { return }
+                self.message="引擎启动超时，已要求停止。请重启应用。"
+                self.send(["action":"shutdown"])
+            }
+        } catch { state="needs_review"; message="无法启动引擎，请检查安装包和应用数据目录权限。" }
+    }
+    private func consume(_ data: Data) {
+        guard !data.isEmpty else { return }
+        buffer.append(data)
+        while let newline=buffer.firstIndex(of:10) {
+            let line=buffer[..<newline]; buffer.removeSubrange(...newline)
+            guard line.count <= 262144, let object=try? JSONSerialization.jsonObject(with:Data(line)) as? [String:Any] else {
+                DispatchQueue.main.async { [weak self] in self?.protocolError() }; return
+            }
+            DispatchQueue.main.async { [weak self] in self?.receive(object) }
+        }
+        if buffer.count > 262144 { buffer=Data(); DispatchQueue.main.async { [weak self] in self?.protocolError() } }
+    }
+    private func protocolError() { message=reasonLabel("protocol_error"); stop() }
+    func receive(_ object: [String:Any]) {
+        switch object["type"] as? String {
+        case "hello":
+            if object["protocol"] as? Int != 1 { protocolError(); return }
+            seenHello=true
+            appendLog("本地引擎已连接，无需 AI 或浏览器标签页")
+        case "state":
+            let next=object["state"] as? String ?? "needs_review"
+            state=next; loggedIn=object["logged_in"] as? Bool ?? false
+            account=object["account"] as? String ?? ""
+            if let reason=object["reason"] as? String { message=reasonLabel(reason); appendLog(message) }
+            else if next != "stopping" { message="" }
+            if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
+            if next == "ready" { appendLog("账号已确认：\(account)") }
+        case "snapshot":
+            counts=object["counts"] as? [String:Int] ?? [:]
+            jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
+                guard let id=row["id"] as? String else { return nil }
+                return Job(id:id, title:row["title"] as? String ?? "", doi:row["doi"] as? String ?? "",
+                           state:row["state"] as? String ?? "", acceptance:row["acceptance"] as? String ?? "not_verified")
+            }
+        case "log":
+            guard let event=object["event"] as? [String:Any] else { return }
+            let stage=event["stage"] as? String ?? event["status"] as? String ?? "event"
+            let labels=["site_request":"请求网站", "site_response":"网站响应", "pdf_lookup":"查找全文",
+                        "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
+                        "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
+                        "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
+            var parts=[labels[stage] ?? stage]
+            for key in ["request_id","doi","route","result","seconds","delay_seconds"] {
+                if let value=event[key] { parts.append(key == "result" ? stateLabel("\(value)") : "\(value)") }
+            }
+            appendLog(parts.joined(separator:" · "))
+        case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
+        case "configured": message="渠道配置已用于当前会话，退出后不会保存密钥。"; openAlex=""; elsevier=""; showSettings=false
+        default: break
+        }
+    }
+    func appendLog(_ text: String) {
+        logs.append(LogLine(time:Date(), text:String(text.prefix(1200))))
+        if logs.count > 300 { logs.removeFirst(logs.count-300) }
+    }
+    func send(_ object: [String:Any]) {
+        guard process?.isRunning == true, let input else { return }
+        guard var data=try? JSONSerialization.data(withJSONObject:object) else { return }
+        data.append(10)
+        do { try input.fileHandleForWriting.write(contentsOf:data) }
+        catch { message="引擎通信已断开，请重启应用。"; state="engine_exited"; loggedIn=false }
+    }
+    func login() {
+        guard canLogin else { return }
+        state="signing_in"; message=""
+        send(["action":"login","username":username,"password":password]); password=""
+    }
+    func start() {
+        guard canStart else { return }
+        state="running"; started=Date(); stopped=nil; message=""
+        send(["action":"start","hours":hours,"max_uploads":maxUploads,"allow_upload":allowUpload])
+    }
+    func stop() {
+        state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
+        send(["action":"stop"])
+    }
+    func shutdown() {
+        terminating=true
+        state="stopping"; message="正在安全结束后台，完成后会自动关闭窗口。"
+        send(["action":"shutdown"])
+    }
+    func configure() { send(["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]) }
+}
+
+struct ContentView: View {
+    @ObservedObject var model: AppModel
+    @State private var logExpanded=true
+    var body: some View {
+        HStack(spacing:0) {
+            sidebar.frame(width:268)
+            Divider()
+            VStack(alignment:.leading, spacing:0) {
+                header.padding(24)
+                if !model.message.isEmpty {
+                    Label(model.message, systemImage: model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
+                        .font(.callout).fixedSize(horizontal:false, vertical:true).padding(12)
+                        .frame(maxWidth:.infinity, alignment:.leading)
+                        .background(Color(nsColor:.controlBackgroundColor)).cornerRadius(8)
+                        .padding(.horizontal,24).padding(.bottom,16).accessibilityIdentifier("status-message")
+                }
+                HStack {
+                    Text("处理记录").font(.headline)
+                    Spacer()
+                        Text("累计已上传 \(model.counts["uploaded", default:0]) · 最近 100 条").font(.callout).foregroundStyle(Theme.muted)
+                }.padding(.horizontal,24).padding(.bottom,12)
+                if model.jobs.isEmpty {
+                    VStack(spacing:12) {
+                        Image(systemName:"doc.text.magnifyingglass").font(.system(size:32)).foregroundStyle(.secondary)
+                        Text("还没有处理记录").font(.headline)
+                        Text("登录后启动一轮任务。程序会先核实论文和分享许可，\n再根据你的授权决定是否上传。")
+                            .multilineTextAlignment(.center).foregroundStyle(Theme.muted)
+                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else {
+                    Table(model.jobs) {
+                        TableColumn("论文") { job in
+                            VStack(alignment:.leading,spacing:4) {
+                                Text(job.title.isEmpty ? job.id : job.title).lineLimit(2)
+                                Text(job.doi).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                            }.padding(.vertical,4)
+                        }.width(min:200,ideal:360)
+                        TableColumn("处理状态") { job in Text(stateLabel(job.state)).font(.callout) }.width(140)
+                        TableColumn("采纳") { job in
+                            Text(job.acceptance == "pending" ? "待审核" : "未核实").foregroundStyle(Theme.muted)
+                        }.width(60)
+                    }.accessibilityIdentifier("jobs-table")
+                }
+                Divider()
+                DisclosureGroup(isExpanded:$logExpanded) {
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            LazyVStack(alignment:.leading,spacing:6) {
+                                ForEach(model.logs) { line in
+                                    HStack(alignment:.top,spacing:10) {
+                                        Text(line.time,style:.time).foregroundStyle(Theme.muted).frame(width:70,alignment:.leading)
+                                        Text(line.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                                    }.font(.system(size:11,design:.monospaced)).id(line.id)
+                                }
+                            }.padding(.vertical,8)
+                        }.frame(height:145)
+                        .onChange(of:model.logs.last?.id) { _, id in if let id { reader.scrollTo(id,anchor:.bottom) } }
+                    }
+                } label: { Text("实时日志").font(.headline) }
+                .padding(16).accessibilityIdentifier("runtime-log")
+                Text("上传成功不等于被采纳或获得积分。只处理已核实允许分享的文件。")
+                    .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
+            }.frame(minWidth:550)
+        }
+        .frame(minWidth:880,minHeight:660)
+        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .sheet(isPresented:$model.showSettings) { settings }
+    }
+    var sidebar: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:22) {
+                HStack(spacing:10) {
+                    Image(systemName:"books.vertical").font(.title2).foregroundStyle(Theme.accent)
+                    VStack(alignment:.leading,spacing:2) {
+                        Text("科研通助手").font(.title3.bold())
+                        Text("本地运行 · 无 AI 依赖").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }.padding(.top,6)
+                Divider()
+                VStack(alignment:.leading,spacing:12) {
+                    Text("账号").font(.headline)
+                    if model.loggedIn {
+                        Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
+                        Text("会话仅保留在内存中，退出应用后需重新登录。")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                        Button("退出登录") { model.send(["action":"logout"]) }.tint(.primary).disabled(model.busy)
+                    } else {
+                        TextField("邮箱或用户名",text:$model.username,prompt:Text("邮箱或用户名").foregroundStyle(Theme.muted)).textContentType(.username)
+                            .accessibilityLabel("科研通账号").accessibilityIdentifier("username")
+                        SecureField("密码（不保存）",text:$model.password,prompt:Text("密码（不保存）").foregroundStyle(Theme.muted)).textContentType(.password)
+                            .accessibilityIdentifier("password").onSubmit { model.login() }
+                        Button(action:model.login) {
+                            HStack { if model.state == "signing_in" { ProgressView().controlSize(.small) }; Text("登录科研通") }
+                                .frame(maxWidth:.infinity)
+                        }.buttonStyle(.borderedProminent).disabled(!model.canLogin).accessibilityIdentifier("login-button")
+                        Text("密码不写入磁盘或日志，不读取 Chrome 登录信息。")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }.textFieldStyle(.roundedBorder)
+                Divider()
+                VStack(alignment:.leading,spacing:14) {
+                    Text("本轮任务").font(.headline)
+                    Picker("运行时长",selection:$model.hours) {
+                        Text("15 分钟").tag(0.25); Text("1 小时").tag(1.0)
+                        Text("5 小时").tag(5.0); Text("8 小时").tag(8.0); Text("24 小时").tag(24.0)
+                    }.disabled(model.busy)
+                    Stepper("最多新增 \(model.maxUploads) 次上传",value:$model.maxUploads,in:1...100).disabled(model.busy)
+                    Toggle("允许本轮自动上传",isOn:$model.allowUpload).disabled(model.busy)
+                        .accessibilityIdentifier("allow-upload")
+                    Text(model.allowUpload ? "点击启动即授权上述时长与次数。结果不明的上传也计入限额。" : "当前仅查找和核验，不会上传文件。")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+                    if model.runActive || model.state == "signing_in" {
+                        Button(action:model.stop) { Label("安全停止",systemImage:"stop.fill").frame(maxWidth:.infinity) }
+                            .buttonStyle(.bordered).disabled(model.state == "stopping").accessibilityIdentifier("stop-button")
+                    } else {
+                        Button(action:model.start) { Label(model.allowUpload ? "启动应助" : "启动仅核验",systemImage:"play.fill").frame(maxWidth:.infinity) }
+                            .buttonStyle(.borderedProminent).disabled(!model.canStart).accessibilityIdentifier("start-button")
+                    }
+                }
+                Divider()
+                Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(model.busy || model.state == "engine_exited")
+                Button("打开数据与日志文件夹") { NSWorkspace.shared.open(model.dataRoot) }.tint(.primary)
+                Text("关闭窗口会先安全停止任务。电脑休眠、断网或网站验证可能中断运行。")
+                    .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+            }.padding(20)
+        }.background(Color(nsColor:.controlBackgroundColor))
+    }
+    var header: some View {
+        HStack(alignment:.top) {
+            VStack(alignment:.leading,spacing:8) {
+                Text("应助工作台").font(.system(size:26,weight:.semibold))
+                Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
+                    .font(.callout).accessibilityIdentifier("engine-state")
+            }
+            Spacer()
+            if let start=model.started {
+                TimelineView(.periodic(from:.now,by:1)) { context in
+                    let duration=max(0,Int((model.stopped ?? context.date).timeIntervalSince(start)))
+                    VStack(alignment:.trailing,spacing:5) {
+                        Text(String(format:"%02d:%02d:%02d", duration/3600, duration/60%60, duration%60))
+                            .font(.system(.title3,design:.monospaced))
+                        Text("本轮经过时间").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+        }
+    }
+    var settings: some View {
+        VStack(alignment:.leading,spacing:18) {
+            Text("免费渠道配置").font(.title2.bold())
+            Text("可选。不填写也会尝试公开出版商链接等免费来源。密钥仅用于当前会话，不会保存到磁盘。")
+                .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+            Form {
+                TextField("联系邮箱",text:$model.contactEmail)
+                SecureField("OpenAlex API key",text:$model.openAlex)
+                SecureField("Elsevier API key",text:$model.elsevier)
+            }.textFieldStyle(.roundedBorder)
+            Text("API 访问权限不等于允许分享全文，程序仍会检查文件许可。")
+                .font(.caption).foregroundStyle(Theme.muted)
+            HStack { Spacer(); Button("取消") { model.showSettings=false; model.openAlex=""; model.elsevier="" }
+                Button("应用到当前会话",action:model.configure).buttonStyle(.borderedProminent) }
+        }.padding(28).frame(width:480)
+    }
+}
+
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var model: AppModel!
+    var window: NSWindow!
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model=AppModel()
+        let root=ContentView(model:model)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window.title="科研通助手"
+        window.contentView=NSHostingView(rootView:root)
+        window.minSize=NSSize(width:880,height:680)
+        window.delegate=self
+        window.center(); window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps:true)
+        if CommandLine.arguments.contains("--self-test") { selfTest() }
+    }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        if !model.engineRunning { return .terminateNow }
+        if !model.terminating { model.shutdown() }
+        // Return to the normal event loop; .terminateLater inside a main-queue
+        // callback nests AppKit's loop and can starve the Process completion block.
+        return .terminateCancel
+    }
+    func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil); return false }
+    func selfTest() {
+        DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
+            var checks:[String:Bool]=[:]
+            checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["unauthenticated_start_disabled"] = !model.canStart
+            checks["upload_default_off"] = !model.allowUpload
+            model.password=""
+            checks["blank_login_disabled"] = !model.canLogin
+            for index in 0..<420 { model.appendLog("本地界面测试记录 \(index)") }
+            checks["log_limit_300"] = model.logs.count == 300
+            // Test view updates without a network call or enabling a real session.
+            model.receive(["type":"state","state":"needs_review","reason":"site_http_403","logged_in":false])
+            checks["localized_error"] = model.message.contains("拒绝")
+            model.receive(["type":"state","state":"signed_out","logged_in":false])
+            model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
+            let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene == "compact" { window.setContentSize(NSSize(width:880,height:660)) }
+            if scene == "dark" { window.appearance=NSAppearance(named:.darkAqua) }
+            if scene == "running" || scene == "error" {
+                model.receive(["type":"snapshot","counts":["uploaded":1],"jobs":[
+                    ["id":"DEMO1","title":"界面测试：一条较长的论文题名，用于检查列表换行与可读性。Research evidence and reproducible methods.","doi":"10.0000/layout-test","state":"uploaded","acceptance":"pending"],
+                    ["id":"DEMO2","title":"界面测试：文件分享许可未能确认","doi":"10.0000/layout-only","state":"rights_not_verified","acceptance":"not_verified"]]])
+                model.receive(["type":"state","state":scene == "running" ? "running" : "needs_review","logged_in":false])
+                model.message="界面布局自检：以上为模拟记录，未进行真实上传。"
+                model.started=Date()
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline:.now()+1) { [self] in
+                if let path=ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
+                    let folder=URL(fileURLWithPath:path)
+                    if let view=window.contentView, let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                        view.cacheDisplay(in:view.bounds,to:bitmap)
+                        if let data=bitmap.representation(using:.png,properties:[:]) { try? data.write(to:folder.appendingPathComponent("ui.png")) }
+                    }
+                    if let data=try? JSONSerialization.data(withJSONObject:checks,options:[.prettyPrinted,.sortedKeys]) {
+                        try? data.write(to:folder.appendingPathComponent("ui-checks.json"))
+                    }
+                }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+}
+
+let app=NSApplication.shared
+app.setActivationPolicy(.regular)
+let delegate=Delegate()
+app.delegate=delegate
+let mainMenu=NSMenu()
+let menuItem=NSMenuItem()
+mainMenu.addItem(menuItem)
+let appMenu=NSMenu()
+appMenu.addItem(withTitle:"退出科研通助手",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+menuItem.submenu=appMenu
+let editItem=NSMenuItem()
+mainMenu.addItem(editItem)
+let editMenu=NSMenu(title:"编辑")
+editMenu.addItem(withTitle:"复制",action:#selector(NSText.copy(_:)),keyEquivalent:"c")
+editMenu.addItem(withTitle:"粘贴",action:#selector(NSText.paste(_:)),keyEquivalent:"v")
+editMenu.addItem(withTitle:"全选",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a")
+editItem.submenu=editMenu
+app.mainMenu=mainMenu
+app.run()

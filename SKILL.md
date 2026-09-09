@@ -8,6 +8,12 @@ description: Scripted AbleSci literature helping—find redistributable OA PDFs,
 Independent Python program; no runtime dependency on scansci-pdf or Zotero.
 Read [the operating reference](references/assist-bot.md) before live helping.
 
+For the independent macOS GUI use [desktop/README.md](desktop/README.md).
+The SwiftUI app embeds Python/pypdf and communicates with `desktop_worker.py` through
+private pipes, not an AI service or browser tab. Never substitute Chrome-session
+tests for the app's actual HTTP login tests. Ending an earlier test cancels its
+upload authority; the app defaults to verification-only until the user enables uploads.
+
 Use `scripts/assist_bot.py` with a private stable work directory and explicit upload
 authorization/cap. Prefer existing `--browser-session` for local macOS self-tests;
 it executes same-origin HTTP without clicks, focus changes or cookie export. Pure

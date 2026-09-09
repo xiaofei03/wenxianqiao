@@ -264,6 +264,11 @@ class Site:
             try:
                 result = self._call_once(path, fields)
             except Halt as error:
+                if fields is None and attempt == 1 and str(error) in ('site_http_502', 'site_http_503', 'site_http_504'):
+                    progress('read_server_retry', method=method, route=route, delay_seconds=3)
+                    if STOP.wait(3):
+                        raise StopRequested('stopped') from None
+                    continue
                 # A lost page slot is safe to repeat only for reads. Never repeat
                 # an upload whose server-side outcome could already be committed.
                 if fields is None and attempt == 1 and str(error) == 'browser_context_lost':
@@ -638,7 +643,8 @@ class Ledger:
 
 def lookup_child(root, doi, deadline, lookup_seconds=180):
     """Stop a lookup on SIGTERM promptly; never orphan a long PDF parser process."""
-    command = [sys.executable, str(Path(__file__).resolve()), 'resolve',
+    entry = [] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
+    command = [sys.executable, *entry, 'resolve',
                '--work-dir', str(root), '--doi', doi, '--lookup-seconds', str(lookup_seconds)]
     end = min(deadline, time.monotonic() + lookup_seconds)
     if STOP.is_set():
@@ -849,6 +855,14 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     progress('upload_acknowledged', request_id=ident, acceptance='not_verified')
 
 
+def upload_limit_reached(ledger, args):
+    if ledger.attempted_today() >= args.max_daily_uploads:
+        return True
+    ceiling = getattr(args, 'max_total_attempts', None)
+    return ceiling is not None and ledger.db.execute(
+        "SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0] >= ceiling
+
+
 def process_candidates(site, ledger, candidates, end, args):
     """Bounded parallel reads; the owning thread alone checks state and uploads."""
     pending = {}
@@ -868,7 +882,7 @@ def process_candidates(site, ledger, candidates, end, args):
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
             progress('pdf_result', request_id=ident, result=artifact['status'])
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
-                    and time.monotonic() < end and ledger.attempted_today() < args.max_daily_uploads):
+                    and time.monotonic() < end and not upload_limit_reached(ledger, args)):
                 upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
             progress('item_finished', request_id=ident,
                      seconds=round(time.monotonic()-started, 3),
@@ -882,7 +896,7 @@ def process_candidates(site, ledger, candidates, end, args):
                 while len(pending) >= args.lookup_workers:
                     collect(True)
                 if (STOP.is_set() or time.monotonic() >= end or
-                        (args.allow_upload and ledger.attempted_today() >= args.max_daily_uploads)):
+                        (args.allow_upload and upload_limit_reached(ledger, args))):
                     break
                 started = time.monotonic()
                 item = site.detail(entry['id'])
