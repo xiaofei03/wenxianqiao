@@ -8,7 +8,7 @@
 4. 在右侧查看处理记录和实时日志。“安全停止”会保存状态并结束后台任务。
 5. 关闭窗口也会安全停止。密码和网站会话不持久保存，重新打开需要重新登录。
 
-这是 Apple Silicon Mac 0.1.3 测试版（最低 macOS 14，本次实测 macOS 26）。自动重试只用于部分临时读取故障；验证码、
+这是 Apple Silicon Mac 0.1.4 测试版（最低 macOS 14，本次实测 macOS 26）。自动重试只用于部分临时读取故障；验证码、
 登录失效、连续服务故障会暂停；单篇上传结果不明则跳过该篇，继续其他论文。不能保证24小时无故障或获得积分。
 数据文件夹和此前命令行测试账本独立；不导入旧测试授权、不自动新增上传。
 旧站点应助记录仍由网站状态复查排除，不应通过切换数据目录重做待核实上传。
@@ -26,6 +26,26 @@ Other operating systems, Intel Mac and public distribution are not verified.
 No automatic updater or system background service is installed.
 
 ## Operation
+
+## 按 DOI 下载到本地（0.1.4）
+
+点击左侧“按 DOI 下载…”打开独立窗口，不需要登录科研通。输入一篇论文的 DOI
+或 doi.org 链接，选择保存文件夹，也可输入现有绝对路径，然后点击“检索并下载”。
+成功后显示题名、页数、核验结论、耗时与路径，可直接在 Finder 中定位。
+
+只尝试公开出版商链接、已授权 Elsevier API、Unpaywall、OpenAlex及发现的公开
+仓储全文；不发布求助、不花积分、不上传，也不自动导入 Zotero。个人下载不使用
+应助的再分发许可门槛，仍核验 DOI/题名/作者、PDF 可读性和基本完整性；无法访问
+的全文不会绕过访问控制。不能保证任意 DOI 均成功，Crossref 未识别也可能失败。
+检索子进程最多90秒，可取消；身份核验与保存还有少量后处理耗时。
+
+个人下载与应助使用两个独立后台进程，停止或关闭下载窗口不终止应助。退出整个
+应用会等待两个后台安全停止。渠道配置仅内存共享，任务运行期间不可更改；退出
+后密钥不保留。缓存位于应用数据目录的 Personal Downloads，与应助账本隔离。
+目前一次处理一个 DOI；文件名按 DOI 生成。相同内容复用，不同内容编号另存，
+原子保存不覆盖已有文件。保存失败的独有隐藏 .partial 文件保留供恢复；不会报成功。
+
+## Helping operation
 
 Open the app, enter AbleSci credentials in its secure form, then sign in. Password
 and cookies remain in the backend process memory and expire on app exit. Nothing is

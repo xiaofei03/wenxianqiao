@@ -81,6 +81,15 @@ func logValue(_ key: String, _ value: Any) -> String {
 
 func reasonLabel(_ value: String) -> String {
     switch value {
+    case "invalid_doi": return "请输入有效 DOI，例如 10.1234/example，或粘贴 doi.org 链接。"
+    case "invalid_download_directory": return "保存目录不存在或不可写，请重新选择文件夹。"
+    case "no_verified_pdf": return "当前渠道没有取得可核验的全文；可能需要机构授权，或来源暂不可用。未保存 PDF。"
+    case "lookup_failed": return "检索未完成，可能是元数据或网络请求失败。请检查 DOI 和网络后重试。"
+    case "lookup_timeout": return "本次检索达到 90 秒上限，已停止。可以稍后重试或调整渠道配置。"
+    case "download_cancelled": return "已取消本次下载，不影响应助任务。"
+    case "download_identity_failed": return "文件未通过论文身份或完整性核验，没有保存到目标文件夹。"
+    case "download_filesystem_error", "save_failed_partial_retained": return "保存失败，请检查磁盘空间与目录权限。若产生 .partial 文件，会保留以便恢复；不会覆盖已有 PDF。"
+    case "save_name_conflict": return "目标目录同名文件过多，请选择其他目录。"
     case "requested": return "已按你的要求停止。"
     case "upload_cap_reached": return "已达到本轮上传次数上限。"
     case "duration_complete": return "已达到本轮运行时间。"
@@ -126,6 +135,12 @@ final class AppModel: ObservableObject {
     @Published var stopped: Date?
     @Published var showSettings = false
     @Published var terminating = false
+    @Published var downloadDOI = ""
+    @Published var downloadDirectory = FileManager.default.urls(for:.downloadsDirectory,in:.userDomainMask)[0].path
+    @Published var downloadPath = ""
+    @Published var downloadTitle = ""
+    @Published var downloadPhase = "输入 DOI，选择文件夹，然后开始下载。"
+    weak var providerPeer: AppModel?
     private var process: Process?
     private var input: Pipe?
     private var output: Pipe?
@@ -135,15 +150,17 @@ final class AppModel: ObservableObject {
     private var seenHello = false
     let dataRoot: URL
 
-    init(launch: Bool = true) {
+    init(launch: Bool = true, personal: Bool = false) {
         let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AbleSci Helper", isDirectory: true)
         if CommandLine.arguments.contains("--self-test"), let root = ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
-            dataRoot = URL(fileURLWithPath: root, isDirectory: true)
-        } else { dataRoot = standard }
+            dataRoot = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(personal ? "personal" : "engine")
+        } else { dataRoot = personal ? standard.appendingPathComponent("Personal Downloads",isDirectory:true) : standard }
         if launch { startEngine() }
     }
-    var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping"].contains(state) }
+    var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
+    var canConfigure: Bool { !busy && providerPeer?.busy != true && state != "engine_exited" }
+    var canDownload: Bool { !busy && state != "engine_exited" && !downloadDOI.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && !downloadDirectory.isEmpty }
     var inputError: String? {
         guard let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               minutes.isFinite, minutes > 0, minutes <= 10080 else { return "时长请输入大于 0、至多 10080 的分钟数。" }
@@ -255,6 +272,18 @@ final class AppModel: ObservableObject {
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
+        case "download_progress":
+            let phase=object["phase"] as? String ?? ""
+            downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…"][phase] ?? phase
+        case "personal_result":
+            downloadPath=object["path"] as? String ?? ""
+            downloadTitle=object["title"] as? String ?? ""
+            let reused=object["reused"] as? Bool ?? false
+            let pages=object["pages"] as? Int ?? 0
+            let seconds=object["seconds"] as? Double ?? 0
+            downloadPhase=String(format:"%@ · %d 页 · %.2f 秒", reused ? "已有相同文件，未重复保存" : "已保存并核验",pages,seconds)
+            if object["validation"] as? String == "probably_correct" { downloadPhase += " · 身份较可信，建议复核" }
+            appendLog(downloadPhase)
         case "configured": message="渠道配置已用于当前会话，退出后不会保存密钥。"; openAlex=""; elsevier=""; showSettings=false
         default: break
         }
@@ -290,7 +319,24 @@ final class AppModel: ObservableObject {
         state="stopping"; message="正在安全结束后台，完成后会自动关闭窗口。"
         send(["action":"shutdown"])
     }
-    func configure() { send(["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]) }
+    func configure() {
+        guard canConfigure else { return }
+        let command=["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]
+        send(command)
+        providerPeer?.send(command)
+    }
+    func download() {
+        guard canDownload else { return }
+        downloadPath=""; downloadTitle=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
+        send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory])
+    }
+    func chooseDownloadDirectory() {
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=true; panel.canChooseFiles=false; panel.allowsMultipleSelection=false
+        panel.canCreateDirectories=true; panel.prompt="选择保存目录"
+        panel.directoryURL=URL(fileURLWithPath:downloadDirectory)
+        if panel.runModal() == .OK, let url=panel.url { downloadDirectory=url.path }
+    }
     func reconcile() {
         guard canReconcile else { return }
         state="checking_uploads"; message="只查询网站记录，不上传文件。"
@@ -300,6 +346,7 @@ final class AppModel: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    var openPersonal: () -> Void = {}
     @State private var logExpanded=true
     @State private var showDetails=false
     @State private var followLogs=true
@@ -385,7 +432,7 @@ struct ContentView: View {
         }
         .frame(minWidth:880,minHeight:660)
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
-        .sheet(isPresented:$model.showSettings) { settings }
+        .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
     var sidebar: some View {
         ScrollView {
@@ -454,7 +501,9 @@ struct ContentView: View {
                     Button("核实待确认上传",action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
-                Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(model.busy || model.state == "engine_exited")
+                Button(action:openPersonal) { Label("按 DOI 下载…",systemImage:"arrow.down.doc") }.tint(.primary)
+                    .accessibilityIdentifier("personal-download-button")
+                Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
                 Button("打开数据与日志文件夹") { NSWorkspace.shared.open(model.dataRoot) }.tint(.primary)
                 Text("关闭窗口会先安全停止任务。电脑休眠、断网或网站验证可能中断运行。")
@@ -482,10 +531,14 @@ struct ContentView: View {
             }
         }
     }
-    var settings: some View {
+}
+
+struct ProviderSettingsView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
         VStack(alignment:.leading,spacing:18) {
             Text("免费渠道配置").font(.title2.bold())
-            Text("可选。不填写也会尝试公开出版商链接等免费来源。密钥仅用于当前会话，不会保存到磁盘。")
+            Text("两个工作台共用配置。可选；密钥仅用于当前会话，不写入磁盘。任务运行时暂不更改配置。")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             Form {
                 TextField("联系邮箱",text:$model.contactEmail)
@@ -495,17 +548,81 @@ struct ContentView: View {
             Text("API 访问权限不等于允许分享全文，程序仍会检查文件许可。")
                 .font(.caption).foregroundStyle(Theme.muted)
             HStack { Spacer(); Button("取消") { model.showSettings=false; model.openAlex=""; model.elsevier="" }
-                Button("应用到当前会话",action:model.configure).buttonStyle(.borderedProminent) }
+                Button("应用到当前会话",action:model.configure).buttonStyle(.borderedProminent).disabled(!model.canConfigure) }
         }.padding(28).frame(width:480)
+    }
+}
+
+struct PersonalDownloadView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        VStack(alignment:.leading,spacing:22) {
+            VStack(alignment:.leading,spacing:8) {
+                Text("按 DOI 下载").font(.system(size:26,weight:.semibold))
+                Text("仅保存到本地 · 无需登录科研通 · 不上传、不消耗积分")
+                    .font(.callout).foregroundStyle(Theme.muted)
+            }
+            Divider()
+            VStack(alignment:.leading,spacing:8) {
+                Text("论文 DOI").font(.headline)
+                TextField("10.1234/example 或 https://doi.org/…",text:$model.downloadDOI)
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("personal-doi-input")
+                    .onSubmit { model.download() }.disabled(model.busy)
+            }
+            VStack(alignment:.leading,spacing:8) {
+                Text("保存位置").font(.headline)
+                HStack {
+                    TextField("绝对路径",text:$model.downloadDirectory).textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("personal-directory-input")
+                    Button("选择文件夹…",action:model.chooseDownloadDirectory)
+                }.disabled(model.busy)
+                Text("支持中文路径；已有文件不会被覆盖。")
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
+            HStack {
+                Button("配置免费渠道…") { model.showSettings=true }.disabled(!model.canConfigure)
+                Spacer()
+                if model.busy {
+                    Button("取消下载",action:model.stop).disabled(model.state != "downloading")
+                } else {
+                    Button("检索并下载",action:model.download).buttonStyle(.borderedProminent)
+                        .disabled(!model.canDownload).accessibilityIdentifier("personal-download-start")
+                }
+            }
+            Divider()
+            VStack(alignment:.leading,spacing:10) {
+                HStack(spacing:10) {
+                    if model.busy { ProgressView().controlSize(.small) }
+                    Text(model.message.isEmpty ? model.downloadPhase : model.message)
+                        .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                }
+                if !model.downloadPath.isEmpty {
+                    Text(model.downloadTitle).font(.headline).textSelection(.enabled)
+                    Text(model.downloadPath).font(.callout).foregroundStyle(Theme.muted).textSelection(.enabled)
+                    Button("在 Finder 中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:model.downloadPath)])
+                    }
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Spacer(minLength:0)
+            Text("尝试开放获取与已授权出版商渠道，并核验全文。个人下载不要求再分发许可；无法访问的订阅内容不会被绕过。每次检索最多 90 秒。")
+                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+        }.padding(28).frame(minWidth:620,minHeight:530)
+            .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+            .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
 }
 
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: AppModel!
+    var personalModel: AppModel!
+    var personalWindow: NSWindow?
     var window: NSWindow!
     func applicationDidFinishLaunching(_ notification: Notification) {
         model=AppModel()
-        let root=ContentView(model:model)
+        personalModel=AppModel(personal:true)
+        model.providerPeer=personalModel; personalModel.providerPeer=model
+        let root=ContentView(model:model,openPersonal:{ [weak self] in self?.openPersonal() })
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title="科研通助手"
         window.contentView=NSHostingView(rootView:root)
@@ -516,17 +633,39 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if CommandLine.arguments.contains("--self-test") { selfTest() }
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
-        if !model.engineRunning { return .terminateNow }
-        if !model.terminating { model.shutdown() }
+        if !model.engineRunning && !personalModel.engineRunning { return .terminateNow }
+        if model.engineRunning && !model.terminating { model.shutdown() }
+        if personalModel.engineRunning && !personalModel.terminating { personalModel.shutdown() }
         // Return to the normal event loop; .terminateLater inside a main-queue
         // callback nests AppKit's loop and can starve the Process completion block.
         return .terminateCancel
     }
-    func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil); return false }
+    func openPersonal() {
+        if personalWindow == nil {
+            let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:720,height:570),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+            panel.title="按 DOI 下载 · 科研通助手"; panel.minSize=NSSize(width:620,height:550)
+            panel.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel))
+            panel.isReleasedWhenClosed=false; panel.delegate=self; panel.center(); personalWindow=panel
+        }
+        personalWindow?.makeKeyAndOrderFront(nil)
+    }
+    func windowShouldClose(_ sender:NSWindow)->Bool {
+        if sender === personalWindow {
+            if personalModel.state == "downloading" { personalModel.stop() }
+            return true
+        }
+        NSApp.terminate(nil); return false
+    }
     func selfTest() {
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
             checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["personal_engine_isolated"] = personalModel.state == "signed_out" && personalModel.dataRoot != model.dataRoot
+            personalModel.downloadDOI="10.1234/example"
+            checks["personal_download_without_login"] = personalModel.canDownload && !personalModel.loggedIn
+            model.state="running"
+            checks["personal_during_help"] = personalModel.canDownload
+            model.state="signed_out"
             checks["unauthenticated_start_disabled"] = !model.canStart
             checks["upload_default_off"] = !model.allowUpload
             model.password=""
@@ -557,6 +696,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene == "personal" || scene == "personal-result" {
+                // Render the personal surface in the test window, without real requests.
+                window.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel))
+                window.setContentSize(NSSize(width:720,height:570))
+                if scene == "personal-result" {
+                    personalModel.state="download_complete"
+                    personalModel.receive(["type":"personal_result","path":"/Users/example/Downloads/论文资料/10.1234_example.pdf","title":"Example Research Article — 界面自检数据","pages":12,"seconds":8.25,"validation":"verified"])
+                }
+            }
             if scene == "compact" { window.setContentSize(NSSize(width:880,height:660)) }
             if scene == "dark" { window.appearance=NSAppearance(named:.darkAqua) }
             if scene == "running" || scene == "error" {

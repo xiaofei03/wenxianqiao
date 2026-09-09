@@ -1,5 +1,27 @@
 # Verification record, 2026-09-09
 
+## 0.1.4 personal DOI download (not installed over the running app)
+
+147 local tests pass (4.460s). Fourteen new tests cover a license-less personal
+download, Chinese directory names, repeated identical files, differing existing
+files, symlinks, atomic exclusive rename, invalid DOI/path before network access,
+cancel before/after lookup, wrong identity/error-page rejection, no login/ledger,
+no sharing gate, bounded child cancellation/timeout/reaping and save-failure states.
+
+Packaged smoke tests passed: ten engine protocol/start/stop cycles each also
+resolved a synthetic cached DOI in a real child process, validated the PDF, saved
+it into a selected directory and reused identical files on subsequent attempts.
+This is a local cached-fixture end-to-end check, NOT a new online download test.
+No AbleSci session or assist.sqlite was created by these downloads. No uploads.
+Eight native UI scenes pass, each with 27 checks including isolated personal
+engine startup, download without login and personal control availability while
+the helping model is running. Both personal input/result screenshots were viewed.
+
+The current 0.1.2 app/engine PIDs 52650/52665 remain running; the new build is
+delivered as a separate ZIP, not installed. Shared in-memory provider settings
+cannot be changed while either worker is busy. Closing the personal window stops
+only its download; quitting the app gracefully ends both workers.
+
 ## Scope
 
 Apple Silicon Mac, macOS 26.5.2. Native executable targets macOS 14+. Cross-platform

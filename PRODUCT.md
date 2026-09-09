@@ -15,6 +15,9 @@ Initial target: this user's Apple Silicon Mac. Other OS builds are not yet promi
 An independently executable desktop app around the helping engine, not a Zotero
 downloader and not an AI agent. User controls credentials, upload authority, duration
 and count. Accurate state and safe stopping matter more than promising earnings.
+An independent DOI-download window saves verified PDFs to a user-chosen local
+directory, without an AbleSci login or any upload. Its worker and records are
+isolated from helping; both surfaces share in-memory provider configuration.
 
 ## Brand Personality
 

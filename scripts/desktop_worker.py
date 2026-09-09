@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit, urljoin, parse_qs
 
 import assist_bot as bot
+import personal_download
 
 PROTOCOL = 1
 
@@ -254,6 +255,21 @@ class DesktopWorker:
             self.run(command)
         elif action == 'reconcile':
             self.check_pending()
+        elif action == 'personal_download':
+            # The UI launches a separate engine/data root for this operation.
+            # No account, upload authority, sharing license or ledger is needed.
+            self.status('downloading')
+            try:
+                result = personal_download.download(
+                    self.root / 'downloads', command.get('doi'), command.get('destination'),
+                    self.requested_stop,
+                    progress=lambda phase: self.emit('download_progress', phase=phase))
+                self.status('download_complete')
+                self.emit('personal_result', **result)
+            except personal_download.DownloadError as exc:
+                self.status('download_failed', str(exc))
+            except OSError:
+                self.status('download_failed', 'download_filesystem_error')
         elif action == 'logout':
             self.close_account()
             self.status('signed_out')
@@ -327,6 +343,8 @@ def main():
     os.umask(0o077)
     if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
         return bot.cli()
+    if len(sys.argv) > 1 and sys.argv[1] == 'personal-resolve':
+        return personal_download.cli(sys.argv[2:])
     if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
         print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
         return 2
