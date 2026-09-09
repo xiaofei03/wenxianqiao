@@ -43,6 +43,10 @@ class Halt(RuntimeError):
     """An authentication, schema or uncertain-write condition requiring review."""
 
 
+class StopRequested(Halt):
+    """Intentional read-side interruption, not a failed or uncertain write."""
+
+
 def progress(stage, **facts):
     TRACE.clear()
     TRACE.update(stage=stage, **facts)
@@ -263,7 +267,7 @@ class Site:
         if not path.startswith('/') or path.startswith('//'):
             raise Halt('unexpected_site_path')
         if STOP.wait(max(0, self.interval - (time.monotonic() - self.last))):
-            raise Halt('stopped')
+            raise StopRequested('stopped')
         self.last = time.monotonic()
         data = urlparse.urlencode(fields).encode() if fields is not None else None
         headers = {'User-Agent': 'ScansciAssist/0.1 (research helper)', 'Referer': BASE + '/'}
@@ -395,7 +399,7 @@ end run'''
     def _call_once(self, path, fields=None):
         self.check_path(path, fields)
         if STOP.wait(max(0, self.interval - (time.monotonic() - self.last))):
-            raise Halt('stopped')
+            raise StopRequested('stopped')
         self.last = time.monotonic()
         key = '__scansci_http_' + uuid.uuid4().hex
         config = json.dumps({'key': key, 'path': path, 'fields': fields})
@@ -430,7 +434,7 @@ finally {clearTimeout(timer); slot.done=true;}
         try:
             while time.monotonic() < end:
                 if STOP.wait(0.4):
-                    raise Halt('stopped')
+                    raise StopRequested('stopped')
                 raw = self.chrome('JSON.stringify((() => {const s=window[' + json.dumps(key) +
                                   '];return s ? {done:s.done,error:s.error,text:s.text} : {error:"browser_context_lost",done:true};})())')
                 try:
@@ -536,7 +540,7 @@ def lookup_child(root, doi, deadline, lookup_seconds=180):
                '--work-dir', str(root), '--doi', doi, '--lookup-seconds', str(lookup_seconds)]
     end = min(deadline, time.monotonic() + lookup_seconds)
     if STOP.is_set():
-        raise Halt('stopped')
+        raise StopRequested('stopped')
     if time.monotonic() >= end:
         return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout'}
     child_env = {k: v for k, v in os.environ.items() if k not in ('ABLESCI_PASSWORD', 'ABLESCI_USERNAME')}
@@ -544,7 +548,7 @@ def lookup_child(root, doi, deadline, lookup_seconds=180):
     try:
         while True:
             if STOP.is_set():
-                raise Halt('stopped')
+                raise StopRequested('stopped')
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout'}
@@ -698,9 +702,13 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     # /upload-request itself can complete a deduplicated upload (code 10).
     # Record uncertainty BEFORE any potentially committing request.
     ledger.save(ident, 'posting_uncertain', record)
-    res = site.call('/assist/upload-request?t=' + str(int(time.time() * 1000)),
-                    {'_csrf': current['csrf'], 'assist_id': ident, 'filename': filename,
-                     'file_md5': hashlib.md5(raw).hexdigest(), 'filesize': len(raw)})
+    try:
+        res = site.call('/assist/upload-request?t=' + str(int(time.time() * 1000)),
+                        {'_csrf': current['csrf'], 'assist_id': ident, 'filename': filename,
+                         'file_md5': hashlib.md5(raw).hexdigest(), 'filesize': len(raw)})
+    except StopRequested:
+        # A browser POST may already have reached the server. Never mark it clean.
+        raise Halt('upload_interrupted_needs_review') from None
     if res['code'] == 2:
         raise Halt('upload_verification_required')
     if res['code'] == 0:
@@ -733,7 +741,7 @@ def process_candidates(site, ledger, candidates, end, args):
     pending = {}
     seen_at = time.monotonic()
 
-    def collect(block):
+    def collect(block, allow_writes=True):
         if not pending:
             return
         done, _ = wait(pending, timeout=0.5 if block else 0, return_when=FIRST_COMPLETED)
@@ -741,14 +749,12 @@ def process_candidates(site, ledger, candidates, end, args):
             item, started = pending.pop(future)
             try:
                 artifact = future.result()
-            except Halt:
-                if not STOP.is_set():
-                    raise
+            except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
             progress('pdf_result', request_id=ident, result=artifact['status'])
-            if (artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
+            if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
                     and time.monotonic() < end and ledger.attempted_today() < args.max_daily_uploads):
                 upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
             progress('item_finished', request_id=ident,
@@ -757,28 +763,39 @@ def process_candidates(site, ledger, candidates, end, args):
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
 
     with ThreadPoolExecutor(max_workers=args.lookup_workers) as pool:
-        for entry in candidates:
-            collect(False)
-            while len(pending) >= args.lookup_workers:
+        try:
+            for entry in candidates:
+                collect(False)
+                while len(pending) >= args.lookup_workers:
+                    collect(True)
+                if (STOP.is_set() or time.monotonic() >= end or
+                        (args.allow_upload and ledger.attempted_today() >= args.max_daily_uploads)):
+                    break
+                started = time.monotonic()
+                item = site.detail(entry['id'])
+                if not eligible(item, args.own_user_id):
+                    ledger.save(item['id'], 'skipped', item)
+                    continue
+                if any(other['doi'] == item['doi'] for other, _ in pending.values()):
+                    continue  # Same cache key is never written by two workers at once.
+                if end - time.monotonic() < 5:
+                    ledger.save(item['id'], 'run_deadline', dict(item=item))
+                    break
+                progress('pdf_lookup', request_id=item['id'], doi=item['doi'])
+                future = pool.submit(lookup_child, ledger.root / 'papers', item['doi'], end, args.lookup_seconds)
+                pending[future] = (item, started)
+            while pending:
                 collect(True)
-            if (STOP.is_set() or time.monotonic() >= end or
-                    (args.allow_upload and ledger.attempted_today() >= args.max_daily_uploads)):
-                break
-            started = time.monotonic()
-            item = site.detail(entry['id'])
-            if not eligible(item, args.own_user_id):
-                ledger.save(item['id'], 'skipped', item)
-                continue
-            if any(other['doi'] == item['doi'] for other, _ in pending.values()):
-                continue  # Same cache key is never written by two workers at once.
-            if end - time.monotonic() < 5:
-                ledger.save(item['id'], 'run_deadline', dict(item=item))
-                break
-            progress('pdf_lookup', request_id=item['id'], doi=item['doi'])
-            future = pool.submit(lookup_child, ledger.root / 'papers', item['doi'], end, args.lookup_seconds)
-            pending[future] = (item, started)
-        while pending:
-            collect(True)
+        except BaseException:
+            # Stop/reap lookups, checkpoint them, and preserve the original error.
+            # No new writes are permitted while draining an interrupted cycle.
+            STOP.set()
+            while pending:
+                try:
+                    collect(True, allow_writes=False)
+                except Exception:
+                    pass
+            raise
 
 
 def finite_positive(value):
@@ -891,11 +908,18 @@ def main():
     print(json.dumps({'stopped': True, 'counts': ledger.summary()}))
 
 
-if __name__ == '__main__':
+def cli():
     try:
         main()
+    except StopRequested:
+        log_event({'at': time.time(), 'status': 'stopped', 'reason': 'requested'})
     except Exception as error:
         # Do not print arbitrary response bodies, signed tickets, passwords or URLs.
         log_event({'at': time.time(), 'status': 'needs_review',
                    'reason': str(error) if isinstance(error, Halt) else type(error).__name__, 'context': dict(TRACE)})
-        sys.exit(2)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(cli())

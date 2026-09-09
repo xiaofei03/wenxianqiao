@@ -27,6 +27,72 @@ def detail_html(state='waiting', note='', owner='OTHER', doi='10.1000/test'):
 
 
 class BotTests(unittest.TestCase):
+    def test_sigterm_read_stop_exits_cleanly_but_schema_error_does_not(self):
+        import signal
+        code = '''import signal, sys
+import assist_bot as bot
+def work():
+    signal.signal(signal.SIGTERM, lambda *_: bot.STOP.set())
+    print('ready', flush=True)
+    bot.STOP.wait(5)
+    if sys.argv[1] == 'schema':
+        raise bot.Halt('schema_changed')
+    bot.Site(interval=0).call('/assist/index')
+bot.main = work
+sys.exit(bot.cli())
+'''
+        for mode, expected in [('read', 0), ('schema', 2)]:
+            child = subprocess.Popen([sys.executable, '-c', code, mode],
+                                     cwd=Path(__file__).parent, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(child.stdout.readline().strip(), 'ready')
+                child.send_signal(signal.SIGTERM)
+                _, err = child.communicate(timeout=5)
+                self.assertEqual(child.returncode, expected)
+                self.assertEqual(json.loads(err.splitlines()[-1])['status'],
+                                 'stopped' if mode == 'read' else 'needs_review')
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
+
+    def test_interrupted_detail_drains_worker_and_preserves_resume(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from assist_bot import process_candidates, StopRequested
+        worker_started = threading.Event()
+        def detail(ident):
+            if ident == 'SECOND':
+                self.assertTrue(worker_started.wait(2))
+                STOP.set()
+                raise StopRequested('stopped')
+            return dict(id=ident, state='waiting', doi='10.1234/'+ident,
+                        title=ident, owner='OTHER', special=False)
+        def lookup(*_):
+            worker_started.set()
+            if not STOP.wait(2):
+                raise AssertionError('worker not stopped')
+            raise StopRequested('stopped')
+        args = SimpleNamespace(lookup_workers=2, allow_upload=True, max_daily_uploads=1,
+                               own_user_id='ME', lookup_seconds=2, upload_host=[])
+        with tempfile.TemporaryDirectory() as root:
+            ledger = Ledger(root)
+            site = MagicMock()
+            site.detail.side_effect = detail
+            with patch('assist_bot.lookup_child', side_effect=lookup), patch('assist_bot.upload') as post:
+                with self.assertRaises(StopRequested):
+                    process_candidates(site, ledger, [{'id':'FIRST'}, {'id':'SECOND'}],
+                                       time.monotonic()+10, args)
+                post.assert_not_called()
+            self.assertEqual(ledger.state('FIRST')[0], 'run_deadline')
+            self.assertEqual(ledger.candidates([], True, 10), [{'id':'FIRST'}])
+            self.assertEqual(ledger.attempted_today(), 0)
+            ledger.db.close()
+
+    def test_stop_during_post_remains_uncertain(self):
+        self.run_upload('stop')
+
     def test_filters_only_follow_current_same_site_waiting_links(self):
         from assist_bot import scan_filtered
         from unittest.mock import MagicMock
@@ -353,6 +419,9 @@ class BotTests(unittest.TestCase):
                     raise AssertionError('network started without uncertainty checkpoint')
                 if code == 'timeout':
                     raise TimeoutError()
+                if code == 'stop':
+                    from assist_bot import StopRequested
+                    raise StopRequested('stopped')
                 return {'code': code}
         site = FakeSite()
         with patch('paper_core.validate_pdf', return_value={'status': 'verified'}):
@@ -365,8 +434,12 @@ class BotTests(unittest.TestCase):
                 upload(site, ledger, item, artifact, 'ME', set())
                 self.assertEqual(ledger.state('ABC123')[0], 'uploaded')
             else:
-                with self.assertRaises((Halt, TimeoutError)):
+                with self.assertRaises((Halt, TimeoutError)) as failure:
                     upload(site, ledger, item, artifact, 'ME', set())
+                if code == 'stop':
+                    from assist_bot import StopRequested
+                    self.assertNotIsInstance(failure.exception, StopRequested)
+                    self.assertEqual(str(failure.exception), 'upload_interrupted_needs_review')
                 self.assertEqual(ledger.state('ABC123')[0], 'posting_uncertain')
             with self.assertRaises(Halt):
                 upload(site, ledger, item, artifact, 'ME', set())

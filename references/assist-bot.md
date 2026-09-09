@@ -77,6 +77,11 @@ session when they exit; they do not authenticate a subsequent process.
   processes which terminate/reap on deadline or stop.
 - status reads the ledger. reconcile reads existing upload observations without
   reposting. No process lock deletion or new-ledger trick to evade uncertain writes.
+- SIGINT/SIGTERM during read-side work exits cleanly (0), drains lookup children
+  and checkpoints unfinished work for resume. Interruption after an upload has
+  been reserved remains posting_uncertain and exits 2 for review, never reposting.
+  Schema/authentication errors remain failures even if a stop signal also arrived.
+  These cases have local regression coverage, including a real SIGTERM subprocess.
 
 ## Upload and verification contract
 
