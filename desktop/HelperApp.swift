@@ -583,19 +583,19 @@ struct ContentView: View {
     }
     var sidebar: some View {
         GeometryReader { geometry in
-            VStack(alignment:.leading,spacing:min(12,max(2,(geometry.size.height-630)/15))) {
+            let sectionGap: CGFloat = min(32,max(16,(geometry.size.height-520)/5))
+            VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
                     Image(nsImage:NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? "") ?? NSImage())
                         .resizable().scaledToFit().frame(width:40,height:40).accessibilityHidden(true)
                     Text("文献桥").font(.title3.bold())
                 }.padding(.top,6)
-                Spacer(minLength:0)
-                Divider()
-                VStack(alignment:.leading,spacing:6) {
+                Divider().padding(.vertical,sectionGap / 2)
+                VStack(alignment:.leading,spacing:10) {
                     Text("科研通账号").font(.headline)
                     if model.loggedIn {
                         Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
-                        VStack(spacing:3) {
+                        VStack(spacing:8) {
                             pointsRow("现有积分",value:model.currentPoints,field:"current")
                             if model.pendingPoints != nil && !model.pointsFailures.contains("pending") {
                                 pointsRow("待审核积分",value:model.pendingPoints,field:"pending")
@@ -621,9 +621,8 @@ struct ContentView: View {
                         .help("仅在本机钥匙串保存登录会话，不保存密码。失效后需重新登录。")
                     }
                 }.textFieldStyle(.roundedBorder)
-                Spacer(minLength:0)
-                Divider()
-                VStack(alignment:.leading,spacing:6) {
+                Divider().padding(.vertical,sectionGap / 2)
+                VStack(alignment:.leading,spacing:10) {
                     HStack {
                         Toggle("自动签到",isOn:$model.autoCheckin)
                         .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
@@ -634,7 +633,7 @@ struct ContentView: View {
                                 .foregroundStyle(Theme.muted).accessibilityLabel(model.checkinMessage)
                         }
                     }.help(model.checkinMessage + "。每日北京时间08:00检查；保持运行和登录，唤醒后补查。")
-                    Text("本轮任务").font(.headline)
+                    Text("本轮任务").font(.headline).padding(.top,6)
                     HStack {
                         Text("运行时长")
                         TextField("15",text:$model.minutesText).accessibilityLabel("运行时长，分钟")
@@ -660,29 +659,30 @@ struct ContentView: View {
                             .help("点击即授权按填写的时长和次数自动上传；结果不明也占次数。")
                     }
                 }
-                Spacer(minLength:0)
-                Divider()
+                Divider().padding(.vertical,sectionGap / 2)
+                VStack(alignment:.leading,spacing:10) {
                 if model.loggedIn {
                     Button("核实待确认上传",action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
                 navigationButton("应助工作台",icon:"arrow.up.doc",request:false)
                     .accessibilityIdentifier("help-workbench-button")
-                Spacer(minLength:0)
                 navigationButton("求助工作台",icon:"arrow.down.doc",request:true)
                     .accessibilityIdentifier("personal-download-button")
-                Spacer(minLength:0)
+                }
+                Divider().padding(.vertical,sectionGap / 2)
+                VStack(alignment:.leading,spacing:12) {
                 Button { model.showSettings=true } label: {
                     Label("配置免费渠道…",systemImage:"slider.horizontal.3")
                         .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
                 }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
-                Spacer(minLength:0)
                 Picker("外观",selection:$appearanceMode) {
                     Text("跟随系统").tag("system")
                     Text("浅色").tag("light")
                     Text("深色").tag("dark")
                 }.pickerStyle(.menu).accessibilityIdentifier("appearance-picker")
+                }
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
         .background(Color(nsColor:.controlBackgroundColor))
