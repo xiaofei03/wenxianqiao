@@ -144,7 +144,6 @@ final class AppModel: ObservableObject {
     @Published var minutesText = "15"
     @Published var uploadLimitText = "30"
     @Published var runAttempts = 0
-    @Published var allowUpload = false
     @Published var autoCheckin = true
     @Published var checkinMessage = "登录后检查；每天北京时间 08:00 自动检查"
     @Published var contactEmail = ""
@@ -344,7 +343,8 @@ final class AppModel: ObservableObject {
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
         state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
-        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":allowUpload])
+        // Clicking Start authorizes only this bounded run; login never starts uploads.
+        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true])
     }
     func stop() {
         state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
@@ -479,8 +479,7 @@ struct ContentView: View {
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
     var sidebar: some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:22) {
+            VStack(alignment:.leading,spacing:12) {
                 HStack(spacing:10) {
                     Image(systemName:"books.vertical").font(.title2).foregroundStyle(Theme.accent)
                     VStack(alignment:.leading,spacing:2) {
@@ -489,7 +488,7 @@ struct ContentView: View {
                     }
                 }.padding(.top,6)
                 Divider()
-                VStack(alignment:.leading,spacing:12) {
+                VStack(alignment:.leading,spacing:8) {
                     Text("账号").font(.headline)
                     if model.loggedIn {
                         Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
@@ -510,14 +509,15 @@ struct ContentView: View {
                     }
                 }.textFieldStyle(.roundedBorder)
                 Divider()
-                VStack(alignment:.leading,spacing:14) {
+                VStack(alignment:.leading,spacing:8) {
                     Toggle("自动签到",isOn:$model.autoCheckin)
                         .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
                         .accessibilityIdentifier("auto-checkin")
                     Text(model.checkinMessage).font(.caption).foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal:false,vertical:true)
-                    Text("应用需保持运行且已登录；休眠后恢复时补查。关闭开关不撤回已发出的签到请求。")
-                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+                        .lineLimit(2).help(model.checkinMessage)
+                    Text("保持登录，每日08:00检查；唤醒后补查。")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                        .help("应用需保持运行且已登录。关闭开关不撤回已发出的签到请求。")
                     Text("本轮任务").font(.headline)
                     HStack {
                         Text("运行时长")
@@ -535,15 +535,13 @@ struct ContentView: View {
                         Label(error,systemImage:"exclamationmark.circle").font(.caption)
                             .fixedSize(horizontal:false,vertical:true)
                     }
-                    Toggle("允许本轮自动上传",isOn:$model.allowUpload).disabled(model.busy)
-                        .accessibilityIdentifier("allow-upload")
-                    Text(model.allowUpload ? "点击启动即授权上述时长与次数。结果不明的上传也计入限额。" : "当前仅查找和核验，不会上传文件。")
+                    Text("点击启动即按上述限额自动上传；结果不明也计入次数。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if model.runActive || model.state == "signing_in" {
                         Button(action:model.stop) { Label("安全停止",systemImage:"stop.fill").frame(maxWidth:.infinity) }
                             .buttonStyle(.bordered).disabled(model.state == "stopping").accessibilityIdentifier("stop-button")
                     } else {
-                        Button(action:model.start) { Label(model.allowUpload ? "启动应助" : "启动仅核验",systemImage:"play.fill").frame(maxWidth:.infinity) }
+                        Button(action:model.start) { Label("启动应助",systemImage:"play.fill").frame(maxWidth:.infinity) }
                             .buttonStyle(.borderedProminent).disabled(!model.canStart).accessibilityIdentifier("start-button")
                     }
                 }
@@ -556,11 +554,12 @@ struct ContentView: View {
                     .accessibilityIdentifier("personal-download-button")
                 Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
-                Button("打开数据与日志文件夹") { NSWorkspace.shared.open(model.dataRoot) }.tint(.primary)
-                Text("关闭窗口会先安全停止任务。电脑休眠、断网或网站验证可能中断运行。")
+                Spacer(minLength:0)
+                Text("关闭窗口会安全停止。休眠、断网或验证可能中断任务。")
                     .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-            }.padding(20)
-        }.background(Color(nsColor:.controlBackgroundColor))
+            }.padding(16)
+        .frame(maxHeight:.infinity,alignment:.top)
+        .background(Color(nsColor:.controlBackgroundColor))
     }
     var header: some View {
         HStack(alignment:.top) {
@@ -776,7 +775,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             personalModel.requestCap="50"
             model.state="signed_out"
             checks["unauthenticated_start_disabled"] = !model.canStart
-            checks["upload_default_off"] = !model.allowUpload
+            checks["launch_does_not_start_uploads"] = !model.runActive
             model.password=""
             checks["blank_login_disabled"] = !model.canLogin
             for index in 0..<420 { model.appendLog("本地界面测试记录 \(index)") }
