@@ -1,5 +1,6 @@
 import io
 import unittest
+import unittest.mock
 from reportlab.pdfgen import canvas
 from pypdf import PdfReader
 from rights import file_license_evidence
@@ -34,6 +35,28 @@ class RightsTests(unittest.TestCase):
         self.assertEqual(license_assessment(meta)['status'],'license_metadata_missing')
         meta['licenses']=[None]
         self.assertEqual(license_assessment(meta)['status'],'license_metadata_invalid')
+
+    @unittest.mock.patch('rights.urllib.request.urlopen')
+    def test_supplemental_openalex_only_accepts_explicit_published_cc_license(self, openurl):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+            def read(self,limit): return b'{"doi":"https://doi.org/10.1234/test","primary_location":{"license":"cc-by","version":"publishedVersion"}}'
+        openurl.return_value=Response()
+        from rights import supplemental_license
+        result=supplemental_license({'doi':'10.1234/test'})
+        self.assertEqual(result['content_version'],'vor')
+        self.assertEqual(result['license_url'],'https://creativecommons.org/licenses/by/4.0/')
+
+    @unittest.mock.patch('rights.urllib.request.urlopen')
+    def test_supplemental_author_version_is_not_vor(self, openurl):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+            def read(self,limit): return b'{"doi":"https://doi.org/10.1234/test","primary_location":{"license":"cc-by","version":"acceptedVersion"}}'
+        openurl.return_value=Response()
+        from rights import supplemental_license
+        self.assertEqual(supplemental_license({'doi':'10.1234/test'})['content_version'],'am')
 
     def reader(self, url):
         stream = io.BytesIO()

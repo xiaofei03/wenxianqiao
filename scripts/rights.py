@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import re
 from urllib.parse import urlsplit
+import json, os, urllib.parse, urllib.request
 
 
 def file_license_evidence(reader, proof):
@@ -104,3 +105,51 @@ def license_assessment(meta):
     status, reason = min(findings or [('license_metadata_invalid','unclassified_license_record')],
                          key=lambda pair: priority.index(pair[0]))
     return dict(status=status, reason=reason)
+
+
+def supplemental_license(meta, timeout=8):
+    """Use independent OA metadata as a second check when Crossref is silent.
+
+    This is deliberately conservative: only an explicit CC-BY/CC-BY-SA/CC0
+    license from OpenAlex/Unpaywall, attached to a published/open version, is
+    converted into upload evidence. An OA location alone is not permission.
+    """
+    doi = meta.get('doi')
+    if not doi:
+        return None
+    sources = [('openalex', 'https://api.openalex.org/works/https://doi.org/' + urllib.parse.quote(doi, safe=''))]
+    email = os.environ.get('SCANSCI_EMAIL', '')
+    if email:
+        sources.append(('unpaywall', 'https://api.unpaywall.org/v2/' + urllib.parse.quote(doi, safe='') + '?' + urllib.parse.urlencode({'email': email})))
+    for provider, url in sources:
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent':'AbleSciHelper/0.1 personal research'})
+            if provider == 'openalex' and os.environ.get('OPENALEX_API_KEY'):
+                request.add_header('Authorization', 'Bearer ' + os.environ['OPENALEX_API_KEY'])
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                record = json.loads(response.read(4 * 1024 * 1024))
+            if provider == 'openalex':
+                if str(record.get('doi','')).rstrip('/').lower() != ('https://doi.org/' + doi).lower():
+                    continue
+                candidates = [record.get('primary_location')] + list(record.get('locations') or [])
+                for location in candidates:
+                    license_url = (location or {}).get('license')
+                    version = (location or {}).get('version')
+                    if license_url in ('cc-by','cc-by-sa','cc0') and version in ('publishedVersion','acceptedVersion'):
+                        path = {'cc-by':'licenses/by/4.0/','cc-by-sa':'licenses/by-sa/4.0/','cc0':'../publicdomain/zero/1.0/'}[license_url]
+                        return dict(provider='OpenAlex', doi=doi, license_url='https://creativecommons.org/' + path,
+                                    content_version='vor' if version == 'publishedVersion' else 'am',
+                                    source_version=version)
+            else:
+                if str(record.get('doi','')).lower() != doi.lower():
+                    continue
+                best = record.get('best_oa_location') or {}
+                license_url = best.get('license')
+                version = best.get('version')
+                if license_url in ('cc-by','cc-by-sa','cc0') and version in ('publishedVersion','acceptedVersion'):
+                    path = {'cc-by':'licenses/by/4.0/','cc-by-sa':'licenses/by-sa/4.0/','cc0':'../publicdomain/zero/1.0/'}[license_url]
+                    return dict(provider='Unpaywall', doi=doi, license_url='https://creativecommons.org/' + path,
+                                content_version='vor' if version == 'publishedVersion' else 'am', source_version=version)
+        except Exception:
+            continue
+    return None

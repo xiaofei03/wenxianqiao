@@ -773,7 +773,7 @@ def resolve(root, doi, lookup_seconds=180):
     """Reuse existing free lookup, but require additional redistribution evidence."""
     from free_sources import FreeSources
     from paper_core import cached_crossref, validate_pdf
-    from rights import license_assessment, file_license_evidence
+    from rights import license_assessment, file_license_evidence, supplemental_license
     from pypdf import PdfReader
     started = time.monotonic()
     progress('metadata_lookup', doi=doi)
@@ -786,8 +786,15 @@ def resolve(root, doi, lookup_seconds=180):
     proof = decision.get('proof')
     metadata_seconds = round(time.monotonic()-started, 3)
     if not proof:
-        return dict(status=decision['status'], doi=doi, reason=decision['reason'],
-                    metadata_seconds=metadata_seconds, metadata_cached=cached)
+        # Crossref can omit licenses even when OA registries carry an explicit
+        # license. Perform one bounded supplemental check before giving up.
+        proof = supplemental_license(meta)
+        if proof and proof.get('content_version') == 'vor':
+            decision = dict(status='license_metadata_allowed', reason='supplemental_oa_license', proof=proof)
+        else:
+            return dict(status=decision['status'], doi=doi, reason=decision['reason'],
+                        metadata_seconds=metadata_seconds, metadata_cached=cached,
+                        supplemental_checked=True)
     # Original unchanged BY-SA copies may be shared under the same license.
     engine = FreeSources(root, seconds=max(1, lookup_seconds - metadata_seconds - 3))
     progress('source_lookup', doi=doi)
