@@ -147,6 +147,7 @@ func reasonLabel(_ value: String) -> String {
     case "request_budget_exceeded": return "本篇累计预留积分将超出上限。请明确调整上限，或关闭高速下载后继续。"
     case "request_insufficient_points": return "当前积分不足，未发帖。请检查网站积分余额。"
     case "request_precheck_review": return "网站预检查未通过，可能要求更高悬赏或确认重复求助。未发帖；请到网站查看要求。"
+    case "request_minimum_reward_required": return "网站要求提高悬赏，尚未发帖。请调整积分，或勾选允许按最低要求提高悬赏。"
     case "request_post_uncertain": return "发帖回执未确认。已保留积分预留；再次开始只核对历史，不会自动重发。"
     case "request_token_uncertain": return "下载令牌或扣分回执未确认。请在科研通核实，该文件不会自动再次付费。"
     case "request_closed_without_pdf": return "原帖已结束且没有可下载文件。不会自动重新发帖。"
@@ -234,6 +235,7 @@ final class AppModel: ObservableObject {
     @Published var requestCap = "50"
     @Published var requestWait = "5"
     @Published var requestFast = true
+    @Published var requestAutoReward = false
     @Published var requestID = ""
     @Published var requestReserved = 0
     @Published var requestHandoff = false
@@ -356,6 +358,9 @@ final class AppModel: ObservableObject {
             account=object["account"] as? String ?? ""
             if let reason=object["reason"] as? String { message=reasonLabel(reason); appendLog(message) }
             else if next != "stopping" { message="" }
+            if ["request_minimum_reward_required","request_budget_exceeded","request_insufficient_points"].contains(object["reason"] as? String ?? ""), downloadPhase.hasPrefix("网站最低悬赏") {
+                message=downloadPhase + " " + message
+            }
             if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
             if next == "ready" { appendLog("账号已确认：\(account)") }
             if next == "signed_out", !restoreAttempted, !isPersonal, rememberLogin, !CommandLine.arguments.contains("--self-test") {
@@ -419,6 +424,14 @@ final class AppModel: ObservableObject {
             appendLog(checkinMessage)
         case "download_progress":
             let phase=object["phase"] as? String ?? ""
+            if phase == "minimum_reward_required" {
+                downloadPhase="网站最低悬赏 \(object["minimum"] as? Int ?? 0) 分；含费用累计需要 \(object["required_total"] as? Int ?? 0) 分，上限 \(object["point_cap"] as? Int ?? 0) 分。"
+                appendLog(downloadPhase); return
+            }
+            if phase == "reward_adjusted" {
+                downloadPhase="已按授权将悬赏从 \(object["previous"] as? Int ?? 0) 分调整为 \(object["reward"] as? Int ?? 0) 分，再次预检查通过。"
+                appendLog(downloadPhase); return
+            }
             downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…", "free_sources_exhausted":"免费渠道未取得全文，开始科研通补缺…", "checking_existing_requests":"正在核对已有求助，避免重复发帖…", "posting_request":"正在发布求助…", "waiting_for_file":"正在等待他人应助，每 15 秒检查一次…", "requesting_download":"已发现附件，正在申请下载…", "receiving_pdf":"正在接收 PDF…"][phase] ?? phase
             if let id=object["request_id"] as? String { requestID=id }
             if let reserved=object["reserved"] as? Int { requestReserved=reserved }
@@ -530,7 +543,7 @@ final class AppModel: ObservableObject {
         source.downloadPath=""; source.downloadTitle=""; source.requestID=""; source.requestReserved=0
         source.message=""; source.downloadPhase="等待账号安全交接…"; source.state="downloading"
         send(["action":"queue_request","doi":source.downloadDOI,"destination":source.downloadDirectory,
-              "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"require_contact_email":true])
+              "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward,"require_contact_email":true])
     }
     func chooseDownloadDirectory() {
         let panel=NSOpenPanel()
@@ -907,6 +920,8 @@ struct PersonalDownloadView: View {
                         VStack(alignment:.leading) { Text("等待分钟"); TextField("5",text:$model.requestWait).accessibilityIdentifier("request-wait") }
                     }.textFieldStyle(.roundedBorder).disabled(active.busy)
                     Toggle("优先高速下载（最多额外 2 积分，计入本篇上限）",isOn:$model.requestFast).disabled(active.busy)
+                    Toggle("允许按网站最低要求提高悬赏（不超过本篇累计上限）",isOn:$model.requestAutoReward)
+                        .disabled(active.busy).accessibilityIdentifier("auto-request-reward")
                     Text("点击开始即授权本篇按上述悬赏发帖及下载。默认等待 5 分钟，每 15 秒查询；停止或超时不撤帖，再次开始检查原帖。不自动采纳或驳回附件。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
@@ -1050,6 +1065,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.state="running"
             checks["personal_during_help"] = personalModel.canDownload
             checks["request_default_off"] = !personalModel.enableRequest
+            checks["automatic_reward_default_off"] = !personalModel.requestAutoReward
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
             let configTest=AppModel(launch:false), configPeer=AppModel(launch:false,personal:true)

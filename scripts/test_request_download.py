@@ -169,6 +169,57 @@ class RequestTests(unittest.TestCase):
             self.acquire(dict(SETTINGS, cap=10))
         self.assertFalse(any(path == '/file/request-download-token' for path, _ in self.site.calls))
 
+    def minimum_prompt(self, value=30):
+        return dict(code=2, point=value, content_html=f'积分不符合最低要求提醒：最低需要 <b>{value}</b> 积分')
+
+    def test_minimum_parser_rejects_ambiguous_confirmation(self):
+        self.assertEqual(rd.minimum_reward(self.minimum_prompt()),30)
+        for prompt in (dict(code=2,point=30),dict(self.minimum_prompt(),point=True),
+                       dict(self.minimum_prompt(),point=40),dict(self.minimum_prompt(),code=1),
+                       dict(self.minimum_prompt(),content_html='重复求助。积分不符合最低要求，最低需要30积分')):
+            self.assertIsNone(rd.minimum_reward(prompt))
+
+    def test_auto_reward_requires_optin_and_records_minimum(self):
+        self.site.precheck=self.minimum_prompt()
+        with self.assertRaisesRegex(pd.DownloadError,'minimum_reward_required'):
+            self.acquire()
+        self.assertEqual(self.store.load(DOI)['reserved'],0)
+        self.assertIn(('minimum_reward_required',dict(minimum=30,required_total=32,point_cap=50)),self.events)
+
+    def test_auto_reward_rechecks_before_single_post(self):
+        original=self.site.call
+        def call(path,fields=None):
+            if path=='/assist/check-before-assist-create':
+                self.site.precheck=self.minimum_prompt() if fields['point']=='10' else dict(code=0)
+            return original(path,fields)
+        self.site.call=call
+        self.acquire(dict(SETTINGS,auto_reward=True))
+        posts=[f for p,f in self.site.calls if p=='/assist/create' and f]
+        self.assertEqual(len(posts),1)
+        self.assertEqual(posts[0]['Assist[point]'],'30')
+        self.assertEqual(self.store.load(DOI)['actual_reward'],30)
+        self.assertEqual(self.store.load(DOI)['reserved'],32)
+
+    def test_auto_reward_budget_includes_fast_fee(self):
+        self.site.precheck=self.minimum_prompt(50)
+        with self.assertRaisesRegex(pd.DownloadError,'budget_exceeded'):
+            self.acquire(dict(SETTINGS,auto_reward=True))
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+        self.assertEqual(self.store.load(DOI)['reserved'],0)
+
+    def test_second_confirmation_does_not_post_or_loop(self):
+        self.site.precheck=self.minimum_prompt()
+        with self.assertRaisesRegex(pd.DownloadError,'precheck_review'):
+            self.acquire(dict(SETTINGS,auto_reward=True))
+        self.assertEqual(sum(p=='/assist/check-before-assist-create' for p,f in self.site.calls),2)
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+
+    def test_adjusted_reward_checks_balance(self):
+        self.site.precheck=self.minimum_prompt(700)
+        with self.assertRaisesRegex(pd.DownloadError,'insufficient_points'):
+            self.acquire(dict(SETTINGS,cap=1000,auto_reward=True))
+        self.assertEqual(self.store.load(DOI)['reserved'],0)
+
     def test_corrupt_token_keeps_uncertainty_no_recharge(self):
         call = self.site.call
         self.site.call = lambda path, fields=None: ({'code': 0, 'data': {}} if path == '/file/request-download-token' else call(path, fields))

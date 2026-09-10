@@ -22,9 +22,31 @@ def options(command):
     reward, cap, minutes = (command.get(k) for k in ('reward', 'point_cap', 'wait_minutes'))
     if (type(reward) is not int or type(cap) is not int or not 10 <= reward <= cap <= 10000
             or type(minutes) not in (int, float) or not 0 < minutes <= 1440
-            or type(command.get('fast')) is not bool):
+            or type(command.get('fast')) is not bool
+            or type(command.get('auto_reward', False)) is not bool):
         raise pd.DownloadError('invalid_request_options')
-    return dict(reward=reward, cap=cap, seconds=minutes * 60, fast=command['fast'])
+    return dict(reward=reward, cap=cap, seconds=minutes * 60, fast=command['fast'],
+                auto_reward=command.get('auto_reward', False))
+
+
+def minimum_reward(check):
+    """Only the observed minimum-price confirmation, never generic code=2."""
+    if type(check.get('code')) is not int or check['code'] != 2:
+        return None
+    point = check.get('point')
+    if type(point) is str and re.fullmatch(r'[0-9]{1,5}', point):
+        point = int(point)
+    if type(point) is not int or not 10 <= point <= 10000:
+        return None
+    content = check.get('content_html')
+    if not isinstance(content, str) or len(content) > 20000:
+        return None
+    text = bot.Page(content).root.text()
+    if ('积分不符合最低要求' not in text or
+            re.search(r'重复|已存在|已经发布|已有求助|验证码|先处理', text)):
+        return None
+    amounts = re.findall(r'最低需要\s*([0-9]+)\s*积分', text)
+    return point if len(amounts) == 1 and int(amounts[0]) == point else None
 
 
 def site_path(value, route):
@@ -223,13 +245,32 @@ class Requests:
         check = self.site.call('/assist/check-before-assist-create', {
             '_csrf': fields['_csrf'], 'title': meta['title'], 'doi': meta['doi'],
             'url': fields['Assist[url]'], 'point': str(settings['reward'])})
+        reward = settings['reward']
         if check.get('code') != 0:
-            # Includes price changes, duplicates and other confirmation prompts.
-            raise pd.DownloadError('request_precheck_review')
-        if job['reserved'] + settings['reward'] > settings['cap']:
+            minimum = minimum_reward(check)
+            if minimum is None or minimum <= reward:
+                raise pd.DownloadError('request_precheck_review')
+            required = job['reserved'] + minimum + (2 if settings['fast'] else 0)
+            self.progress('minimum_reward_required', minimum=minimum, required_total=required, point_cap=settings['cap'])
+            if not settings.get('auto_reward', False):
+                raise pd.DownloadError('request_minimum_reward_required')
+            if required > settings['cap']:
+                raise pd.DownloadError('request_budget_exceeded')
+            if minimum > int(balance):
+                raise pd.DownloadError('request_insufficient_points')
+            self.check_stop()
+            reward = minimum
+            fields['Assist[point]'] = str(reward)
+            check = self.site.call('/assist/check-before-assist-create', {
+                '_csrf': fields['_csrf'], 'title': meta['title'], 'doi': meta['doi'],
+                'url': fields['Assist[url]'], 'point': str(reward)})
+            if check.get('code') != 0:
+                raise pd.DownloadError('request_precheck_review')
+            self.progress('reward_adjusted', previous=settings['reward'], reward=reward)
+        if job['reserved'] + reward + (2 if settings['fast'] else 0) > settings['cap']:
             raise pd.DownloadError('request_budget_exceeded')
         self.check_stop()
-        job.update(state='posting_uncertain', reserved=job['reserved'] + settings['reward'])
+        job.update(state='posting_uncertain', reserved=job['reserved'] + reward, actual_reward=reward)
         self.save(job)  # Never replay a post after a crash or an ambiguous receipt.
         self.progress('posting_request', reserved=job['reserved'])
         try:
