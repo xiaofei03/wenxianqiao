@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urljoin, parse_qs
 
 import assist_bot as bot
 import personal_download
+from checkin import DailyCheckin
 
 PROTOCOL = 1
 
@@ -46,6 +47,9 @@ class DesktopWorker:
         self.run_started = None
         self.run_initial_attempts = None
         self.log_path = self.root / 'desktop.log'
+        self.auto_checkin = False  # GUI sends the visible default explicitly.
+        self.checkin = None
+        self.checkin_immediate = threading.Event()
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)
@@ -99,6 +103,8 @@ class DesktopWorker:
                   elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
 
     def close_account(self):
+        self.checkin = None
+        self.checkin_immediate.clear()
         self.site = None
         self.owner = None
         self.run_started = None
@@ -121,6 +127,7 @@ class DesktopWorker:
 
     def login(self, command):
         self.close_account()
+        self.auto_checkin = command.get('auto_checkin') is True
         self.status('signing_in')
         username = command.pop('username', '')
         password = command.pop('password', '')
@@ -153,10 +160,26 @@ class DesktopWorker:
         self.lock_file = lock
         self.ledger = bot.Ledger(folder)
         self.site, self.owner = site, owner
+        self.checkin = DailyCheckin(folder)
+        self.checkin_immediate.set()
         if self.requested_stop.is_set():
             raise bot.StopRequested('stopped')
         self.snapshot()
         self.status('ready')
+
+    def checkin_tick(self):
+        if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
+            return
+        immediate = self.checkin_immediate.is_set()
+        self.checkin_immediate.clear()
+        if not self.checkin.due(immediate):
+            return
+        self.emit('checkin', status='checking')
+        try:
+            result = self.checkin.run(self.site, enabled=lambda: self.auto_checkin and not self.closing.is_set() and not self.requested_stop.is_set())
+        except Exception:
+            result = dict(status='network_or_login_review')
+        self.emit('checkin', **result)
 
     @staticmethod
     def options(command):
@@ -195,6 +218,7 @@ class DesktopWorker:
         failures = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
+            self.checkin_tick()
             remaining = cap - (self.attempts() - initial)
             if live and remaining <= 0:
                 reason = 'upload_cap_reached'
@@ -302,6 +326,15 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
+        if command.get('action') == 'auto_checkin':
+            if type(command.get('enabled')) is not bool:
+                self.emit('error', reason='invalid_command')
+                return
+            self.auto_checkin = command['enabled']
+            if self.auto_checkin:
+                self.checkin_immediate.set()
+            self.emit('checkin', status='enabled' if self.auto_checkin else 'disabled')
+            return
         if command.get('action') in ('stop', 'shutdown'):
             if command['action'] == 'shutdown':
                 self.closing.set()
@@ -328,6 +361,7 @@ class DesktopWorker:
                 try:
                     command = self.commands.get(timeout=.2)
                 except queue.Empty:
+                    self.checkin_tick()
                     continue
                 try:
                     self.dispatch(command)
@@ -341,6 +375,9 @@ class DesktopWorker:
                     self.snapshot()
                     self.status('needs_review', reason)
                 finally:
+                    if command.get('action') == 'start' and self.state == 'stopped' and not self.closing.is_set():
+                        self.requested_stop.clear()
+                        bot.STOP.clear()
                     if command.get('action') == 'start' and self.state in ('ready', 'completed', 'stopped'):
                         self.cleanup_logs_if_safe()
                     command.clear()

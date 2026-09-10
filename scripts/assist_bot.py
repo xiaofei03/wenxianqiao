@@ -304,6 +304,8 @@ class Site:
         self.last = time.monotonic()
         data = urlparse.urlencode(fields).encode() if fields is not None else None
         headers = {'User-Agent': 'ScansciAssist/0.1 (research helper)', 'Referer': BASE + '/'}
+        if path == '/user/sign':
+            headers['X-Requested-With'] = 'XMLHttpRequest'
         if fields is not None:
             headers.update({'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest'})
         try:

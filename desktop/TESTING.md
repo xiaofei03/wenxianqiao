@@ -1,5 +1,22 @@
 # Verification record, 2026-09-09
 
+## 0.1.7 automatic check-in (2026-09-10, staged only)
+
+Read the existing project daily-checkin script, then inspected only the existing
+homepage's sign-in panel/script in Chrome. Observed `.btn-sign`, GET `/user/sign`,
+and code=0 with data.signpoint/signcount. No actual sign-in was submitted in this
+development run. Runtime uses the app's own HTTP login, never Chrome.
+
+160 local tests pass, including 11 new scheduler/state tests. They cover Beijing
+08:00, immediate login before 08:00, next day, wake after deadline, already done,
+disabled/logout, absent panel, uncertain response persisted before mutation,
+no replay after restart, corrupt state and malformed response. Tests use fixtures,
+not actual overnight running or a live authenticated sign-in success claim.
+Eight native UI scenes and ten packaged-engine cycles passed before a final
+login-switch race correction; final package is rebuilt and signature checked.
+Impeccable informed the native checkbox and concise inline state, with compact
+layout visually inspected. Existing installed process remains unchanged.
+
 ## 0.1.4 personal DOI download (not installed over the running app)
 
 147 local tests pass (4.460s). Fourteen new tests cover a license-less personal

@@ -128,6 +128,8 @@ final class AppModel: ObservableObject {
     @Published var uploadLimitText = "30"
     @Published var runAttempts = 0
     @Published var allowUpload = false
+    @Published var autoCheckin = true
+    @Published var checkinMessage = "登录后检查；每天北京时间 08:00 自动检查"
     @Published var contactEmail = ""
     @Published var openAlex = ""
     @Published var elsevier = ""
@@ -272,6 +274,11 @@ final class AppModel: ObservableObject {
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
+        case "checkin":
+            let status=object["status"] as? String ?? ""
+            checkinMessage=["checking":"正在检查今日签到…", "checked_in":"今日签到成功", "already_checked_in":"今日已签到，无需重复", "enabled":"已开启，等待检查签到", "disabled":"自动签到已关闭", "uncertain":"签到回执未确认，今日不会重复提交", "page_review":"无法确认签到页面，请手动检查", "state_review":"签到记录异常，请检查后再操作", "network_or_login_review":"签到检查失败，请检查登录或网络", "day_changed":"检查时日期已变化，下次调度重新检查"][status] ?? status
+            if let points=object["points"] as? Int { checkinMessage += "，获得 \(points) 积分" }
+            appendLog(checkinMessage)
         case "download_progress":
             let phase=object["phase"] as? String ?? ""
             downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…"][phase] ?? phase
@@ -302,7 +309,7 @@ final class AppModel: ObservableObject {
     func login() {
         guard canLogin else { return }
         state="signing_in"; message=""
-        send(["action":"login","username":username,"password":password]); password=""
+        send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin]); password=""
     }
     func start() {
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
@@ -467,6 +474,13 @@ struct ContentView: View {
                 }.textFieldStyle(.roundedBorder)
                 Divider()
                 VStack(alignment:.leading,spacing:14) {
+                    Toggle("自动签到",isOn:$model.autoCheckin)
+                        .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
+                        .accessibilityIdentifier("auto-checkin")
+                    Text(model.checkinMessage).font(.caption).foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal:false,vertical:true)
+                    Text("应用需保持运行且已登录；休眠后恢复时补查。关闭开关不撤回已发出的签到请求。")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     Text("本轮任务").font(.headline)
                     HStack {
                         Text("运行时长")
@@ -660,6 +674,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
             checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["auto_checkin_default_enabled"] = model.autoCheckin
+            model.receive(["type":"checkin","status":"checked_in","points":10])
+            checks["checkin_receipt_visible"] = model.checkinMessage.contains("10")
             checks["personal_engine_isolated"] = personalModel.state == "signed_out" && personalModel.dataRoot != model.dataRoot
             personalModel.downloadDOI="10.1234/example"
             checks["personal_download_without_login"] = personalModel.canDownload && !personalModel.loggedIn
