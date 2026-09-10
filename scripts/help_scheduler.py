@@ -4,6 +4,7 @@ Polling progresses while PDF subprocesses work, not during an atomic site write.
 No daemon, additional cookie jar, inferred pagination URL or increased concurrency.
 """
 from collections import OrderedDict
+from pathlib import Path
 import time
 from urllib.parse import urlsplit, urljoin, parse_qs
 
@@ -31,6 +32,33 @@ class Scheduler:
         self.turn = 0
         self.negative = OrderedDict()
         self.active_ids = set()
+        self.partial = OrderedDict()
+
+    def prune_partials(self):
+        for ident, (folder, expiry, size) in list(self.partial.items()):
+            if expiry <= self.clock():
+                self.partial.pop(ident)[0].cleanup()
+        while sum(x[2] for x in self.partial.values()) > 200 * 1024 * 1024 or len(self.partial) > 20:
+            _, value = self.partial.popitem(last=False)
+            value[0].cleanup()
+
+    def take_partial(self, ident):
+        self.prune_partials()
+        value = self.partial.pop(ident, None)
+        return value[0] if value else None
+
+    def keep_partial(self, ident, folder):
+        old = self.partial.pop(ident, None)
+        if old:
+            old[0].cleanup()
+        size = sum(p.stat().st_size for p in Path(folder.name).rglob('*') if p.is_file())
+        self.partial[ident] = (folder, self.clock() + 1800, size)
+        self.prune_partials()
+
+    def close(self):
+        while self.partial:
+            _, value = self.partial.popitem()
+            value[0].cleanup()
 
     def add(self, rows, lane):
         target = self.new if lane == 'new' else self.old
@@ -49,6 +77,7 @@ class Scheduler:
                 target.popitem(last=False)
 
     def tick(self, history=False):
+        self.prune_partials()
         if bot.STOP.is_set():
             return
         now = self.clock()
@@ -86,6 +115,9 @@ class Scheduler:
         """A detail-confirmed rejection removes both queued copies immediately."""
         self.new.pop(ident, None)
         self.old.pop(ident, None)
+        value = self.partial.pop(ident, None)
+        if value:
+            value[0].cleanup()
 
     def cached_failure(self, doi):
         key = doi.lower()

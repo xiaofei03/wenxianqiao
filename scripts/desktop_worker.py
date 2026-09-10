@@ -267,6 +267,7 @@ class DesktopWorker:
             unverified_sharing=command.get('unverified_sharing') is True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         scheduler = Scheduler(self.site, self.ledger, live)
+        self.run_scheduler = scheduler
         args.scheduler = scheduler
         args.ephemeral_papers = True
         args.continuous = True
@@ -322,6 +323,7 @@ class DesktopWorker:
                 if not bot.STOP.is_set():
                     self.status('running')
         self.snapshot()
+        scheduler.close()
         self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
 
     def has_uncertain(self):
@@ -354,7 +356,13 @@ class DesktopWorker:
         elif action == 'save_session':
             self.export_session()
         elif action == 'start':
-            self.run(command)
+            try:
+                self.run(command)
+            finally:
+                scheduler = getattr(self, 'run_scheduler', None)
+                if scheduler:
+                    scheduler.close()
+                    self.run_scheduler = None
         elif action == 'reconcile':
             self.check_pending()
         elif action == 'personal_download':

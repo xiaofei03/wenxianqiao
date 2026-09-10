@@ -689,7 +689,8 @@ class Ledger:
         if previous is None:
             return True
         state, updated = previous
-        return (state in ('run_deadline', 'download_incomplete') or (live and state == 'ready') or
+        return (state == 'run_deadline' or
+                (state == 'download_incomplete' and (time.time() if now is None else now)-updated >= 120) or (live and state == 'ready') or
                 (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed')
                  and (time.time() if now is None else now) - updated >= 21600))
 
@@ -702,7 +703,8 @@ class Ledger:
             "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') "
             "ORDER BY updated,id")
         from itertools import islice
-        saved = list(islice((row for row in saved if (row[1] in ('run_deadline','download_incomplete') or
+        saved = list(islice((row for row in saved if (row[1] == 'run_deadline' or
+            (row[1] == 'download_incomplete' and now-row[2] >= 120) or
             (live and row[1] == 'ready') or
             (retry_file_license and row[1] == 'file_license_not_confirmed' and (retry_before is None or row[2] < retry_before)) or
             (row[1] in ('no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') and
@@ -714,7 +716,7 @@ class Ledger:
             if previous is None:
                 return True
             state, updated = previous
-            return (state in ('run_deadline', 'download_incomplete') or (live and state == 'ready') or
+            return (state == 'run_deadline' or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
                     (retry_file_license and state == 'file_license_not_confirmed' and
                      (retry_before is None or updated < retry_before)) or
                     (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed') and
@@ -881,7 +883,9 @@ def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):
     if found.get('status') != 'verified':
         events = found.get('events', [])
         resumable = any(e.get('status') == 'parts_checkpoint' and 0 < e.get('completed', 0) < e.get('total', 0) for e in events)
-        return dict(status='download_incomplete' if resumable else 'no_verified_pdf', doi=doi, events=events)
+        checkpoint = next((e for e in reversed(events) if e.get('status') == 'parts_checkpoint'), {})
+        return dict(status='download_incomplete' if resumable else 'no_verified_pdf', doi=doi, events=events,
+                    completed_parts=checkpoint.get('completed', 0), total_parts=checkpoint.get('total', 0))
     path = Path(found['pdf'])
     # Acquisition just parsed the full PDF. Reuse that proof only while bytes
     # are unchanged; upload() still performs its independent final validation.
@@ -1116,7 +1120,8 @@ def process_candidates(site, ledger, candidates, end, args):
             root = ledger.root / 'papers'
             temporary = None
             if getattr(args, 'ephemeral_papers', False):
-                temporary = TemporaryDirectory(prefix='help-run-', dir=ledger.root)
+                temporary = scheduler.take_partial(item['id']) if scheduler else None
+                temporary = temporary or TemporaryDirectory(prefix='help-run-', dir=ledger.root)
                 root = Path(temporary.name)
             try:
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
@@ -1144,6 +1149,14 @@ def process_candidates(site, ledger, candidates, end, args):
             except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
+            if artifact['status'] == 'download_incomplete':
+                row = ledger.db.execute('SELECT data FROM jobs WHERE id=?', (ident,)).fetchone()
+                prior = json.loads(row[0]).get('artifact', {}) if row else {}
+                artifact['download_attempts'] = prior.get('download_attempts', 0) + 1
+                if artifact['download_attempts'] >= 3:
+                    artifact['status'] = 'download_retry_exhausted'
+                artifact['reason'] = ('分片 %s/%s；已尝试 %s/3 次' % (
+                    artifact.get('completed_parts', 0), artifact.get('total_parts', 0), artifact['download_attempts']))
             if scheduler:
                 scheduler.remember(item['doi'], artifact)
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
@@ -1171,7 +1184,10 @@ def process_candidates(site, ledger, candidates, end, args):
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
             temporary = scratch.pop(future, None)
             if temporary:
-                temporary.cleanup()
+                if scheduler and artifact['status'] == 'download_incomplete' and not STOP.is_set():
+                    scheduler.keep_partial(ident, temporary)
+                else:
+                    temporary.cleanup()
             active_dois.discard(item['doi'].lower())
             if scheduler:
                 scheduler.active_ids.discard(ident)
@@ -1204,6 +1220,8 @@ def process_candidates(site, ledger, candidates, end, args):
                 temporary.cleanup()
             if scheduler:
                 scheduler.active_ids.clear()
+                if STOP.is_set():
+                    scheduler.close()
 
 
 def finite_positive(value):
