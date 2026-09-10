@@ -1005,11 +1005,71 @@ def quarantine_upload(ledger, ident, reason):
 def process_candidates(site, ledger, candidates, end, args):
     """Bounded parallel reads; the owning thread alone checks state and uploads."""
     pending = {}
+    scratch = {}
+    active_dois = set()
+    from collections import deque
+    entries = deque(candidates)
+    continuous = getattr(args, 'continuous', False)
     seen_at = time.monotonic()
     scheduler = getattr(args, 'scheduler', None)
     def discover():
         if scheduler and time.monotonic() < end and not STOP.is_set():
-            scheduler.tick()
+            scheduler.tick(history=continuous)
+            maintenance = getattr(args, 'maintenance', None)
+            if maintenance:
+                maintenance()
+
+    def can_work():
+        return (not STOP.is_set() and time.monotonic() < end and
+                not (args.allow_upload and upload_limit_reached(ledger, args)))
+
+    def fill_slots():
+        """Refill before uploading a completed result; never wait for its peers."""
+        from tempfile import TemporaryDirectory
+        while len(pending) < args.lookup_workers and can_work():
+            if not entries and continuous and scheduler:
+                entries.extend(scheduler.take(1))
+            if not entries:
+                return
+            entry = entries.popleft()
+            started = time.monotonic()
+            item = site.detail(entry['id'])
+            if not eligible(item, args.own_user_id):
+                ledger.save(item['id'], 'skipped', item)
+                continue
+            doi_key = item['doi'].lower()
+            if doi_key in active_dois:
+                continue
+            if end - time.monotonic() < 5:
+                ledger.save(item['id'], 'run_deadline', dict(item=item))
+                return
+            if scheduler:
+                cached = scheduler.cached_failure(item['doi'])
+                if cached:
+                    ledger.save(item['id'], cached['status'], dict(item=item, artifact=cached))
+                    progress('lookup_cache_hit', request_id=item['id'], doi=item['doi'])
+                    continue
+                progress('candidate_started', request_id=item['id'],
+                         queue_inclusive_seconds=round(started-entry.get('discovered_at', started), 3),
+                         reason=entry.get('lane', 'saved'))
+            root = ledger.root / 'papers'
+            temporary = None
+            if getattr(args, 'ephemeral_papers', False):
+                temporary = TemporaryDirectory(prefix='help-run-', dir=ledger.root)
+                root = Path(temporary.name)
+            try:
+                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds)
+            except BaseException:
+                if temporary:
+                    temporary.cleanup()
+                raise
+            if temporary:
+                scratch[future] = temporary
+            pending[future] = (item, started)
+            active_dois.add(doi_key)
+            if scheduler:
+                scheduler.active_ids.add(item['id'])
+            progress('pdf_lookup', request_id=item['id'], doi=item['doi'])
 
     def collect(block, allow_writes=True):
         if not pending:
@@ -1027,6 +1087,8 @@ def process_candidates(site, ledger, candidates, end, args):
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
             progress('pdf_result', request_id=ident, result=artifact['status'], reason=artifact.get('reason'),
                      metadata_seconds=artifact.get('metadata_seconds'), metadata_cached=artifact.get('metadata_cached'))
+            if continuous and allow_writes:
+                fill_slots()
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
                     and time.monotonic() < end and not upload_limit_reached(ledger, args)):
                 try:
@@ -1045,47 +1107,22 @@ def process_candidates(site, ledger, candidates, end, args):
                      seconds=round(time.monotonic()-started, 3),
                      queue_inclusive_seconds=round(time.monotonic()-seen_at, 3),
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
+            temporary = scratch.pop(future, None)
+            if temporary:
+                temporary.cleanup()
+            active_dois.discard(item['doi'].lower())
+            if scheduler:
+                scheduler.active_ids.discard(ident)
         if allow_writes:
             discover()
 
-    from contextlib import ExitStack
-    from tempfile import TemporaryDirectory
-    with ExitStack() as scratch, ThreadPoolExecutor(max_workers=args.lookup_workers) as pool:
+    with ThreadPoolExecutor(max_workers=args.lookup_workers) as pool:
         try:
-            for entry in candidates:
-                collect(False)
-                while len(pending) >= args.lookup_workers:
-                    collect(True)
-                if (STOP.is_set() or time.monotonic() >= end or
-                        (args.allow_upload and upload_limit_reached(ledger, args))):
+            while True:
+                fill_slots()
+                if not pending:
                     break
-                started = time.monotonic()
-                item = site.detail(entry['id'])
-                if not eligible(item, args.own_user_id):
-                    ledger.save(item['id'], 'skipped', item)
-                    continue
-                if any(other['doi'] == item['doi'] for other, _ in pending.values()):
-                    continue  # Same cache key is never written by two workers at once.
-                if end - time.monotonic() < 5:
-                    ledger.save(item['id'], 'run_deadline', dict(item=item))
-                    break
-                progress('pdf_lookup', request_id=item['id'], doi=item['doi'])
-                if scheduler:
-                    cached = scheduler.cached_failure(item['doi'])
-                    if cached:
-                        ledger.save(item['id'], cached['status'], dict(item=item, artifact=cached))
-                        progress('lookup_cache_hit', request_id=item['id'], doi=item['doi'])
-                        continue
-                    progress('candidate_started', request_id=item['id'],
-                             queue_inclusive_seconds=round(started-entry.get('discovered_at', started), 3),
-                             reason=entry.get('lane', 'saved'))
-                root = ledger.root / 'papers'
-                if getattr(args, 'ephemeral_papers', False):
-                    root = Path(scratch.enter_context(TemporaryDirectory(prefix='help-run-', dir=ledger.root)))
-                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds)
-                pending[future] = (item, started)
-            while pending:
-                collect(True)
+                collect(True, allow_writes=can_work())
         except BaseException:
             # Stop/reap lookups, checkpoint them, and preserve the original error.
             # No new writes are permitted while draining an interrupted cycle.
@@ -1099,6 +1136,12 @@ def process_candidates(site, ledger, candidates, end, args):
             TRACE.clear()
             TRACE.update(failed_at)
             raise
+        finally:
+            # All children have finished/reaped before removing their private files.
+            for temporary in scratch.values():
+                temporary.cleanup()
+            if scheduler:
+                scheduler.active_ids.clear()
 
 
 def finite_positive(value):

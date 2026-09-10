@@ -30,12 +30,13 @@ class Scheduler:
         self.cursor, self.page = None, 1
         self.turn = 0
         self.negative = OrderedDict()
+        self.active_ids = set()
 
     def add(self, rows, lane):
         target = self.new if lane == 'new' else self.old
         for row in rows:
             ident = row['id']
-            if not self.ledger.runnable(ident, self.live):
+            if ident in self.active_ids or not self.ledger.runnable(ident, self.live):
                 continue
             if lane == 'old' and ident in self.new:
                 continue
@@ -76,7 +77,7 @@ class Scheduler:
             if not lane:
                 lane = self.new if self.new else self.old
             _, entry = lane.popitem(last=False)
-            if self.ledger.runnable(entry['id'], self.live):
+            if entry['id'] not in self.active_ids and self.ledger.runnable(entry['id'], self.live):
                 chosen.append(entry)
                 self.turn += 1
         return chosen

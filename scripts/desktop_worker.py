@@ -213,14 +213,22 @@ class DesktopWorker:
         initial = self.attempts()
         self.run_initial_attempts = initial
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
-            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=2,
-            lookup_workers=2, lookup_seconds=25, continue_uncertain=True,
+            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
+            lookup_workers=3, lookup_seconds=25, continue_uncertain=True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         scheduler = Scheduler(self.site, self.ledger, live)
         args.scheduler = scheduler
         args.ephemeral_papers = True
+        args.continuous = True
         self.status('running')
         next_reconcile = 0.0
+        def maintenance():
+            nonlocal next_reconcile
+            self.checkin_tick()
+            if live:
+                next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
+            args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
+        args.maintenance = maintenance
         failures = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
@@ -234,7 +242,7 @@ class DesktopWorker:
                 if live:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
                 scheduler.tick(history=True)
-                candidates = scheduler.take(2)
+                candidates = scheduler.take(3)
                 bot.process_candidates(self.site, self.ledger, candidates, end, args)
                 failures = 0
                 self.snapshot()
