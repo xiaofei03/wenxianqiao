@@ -23,7 +23,7 @@ subprocess.run([python, '-m', 'PyInstaller', '--onedir', '--name', 'helper-engin
     '--exclude-module', 'PIL',
     '--collect-all', 'pypdf', '--hidden-import', 'free_sources', '--hidden-import', 'rights',
     '--hidden-import', 'paper_core', str(root / 'scripts' / 'desktop_worker.py')], check=True)
-app = build / 'AbleSci Helper.app'
+app = build / '文献桥.app'
 contents = app / 'Contents'
 resources = contents / 'Resources'
 (contents / 'MacOS').mkdir(parents=True)
