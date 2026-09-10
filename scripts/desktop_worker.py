@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import time
+import http.cookiejar
 from types import SimpleNamespace
 from urllib.parse import urlsplit, urljoin, parse_qs
 
@@ -26,6 +27,7 @@ import personal_download
 import request_download
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
+from account_points import AccountPoints
 
 PROTOCOL = 1
 
@@ -52,6 +54,8 @@ class DesktopWorker:
         self.auto_checkin = False  # GUI sends the visible default explicitly.
         self.checkin = None
         self.checkin_immediate = threading.Event()
+        self.points = AccountPoints()
+        self.session_expired = False
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)
@@ -105,6 +109,8 @@ class DesktopWorker:
                   elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
 
     def close_account(self):
+        self.session_expired = False
+        self.points = AccountPoints()
         self.checkin = None
         self.checkin_immediate.clear()
         self.site = None
@@ -131,15 +137,26 @@ class DesktopWorker:
         self.close_account()
         self.auto_checkin = command.get('auto_checkin') is True
         self.status('signing_in')
+        saved = command.pop('session', None)
         username = command.pop('username', '')
         password = command.pop('password', '')
-        if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
+        if saved is None and (not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password):
             raise bot.Halt('credentials_required')
         if len(username) > 320 or len(password) > 1024:
             raise bot.Halt('invalid_credentials_length')
         site = self.site_factory()
         try:
-            site.login(username.strip(), password)
+            if saved is None:
+                site.login(username.strip(), password)
+            else:
+                if not isinstance(saved, list) or not 0 < len(saved) <= 100:
+                    raise bot.Halt('saved_login_expired')
+                for record in saved:
+                    if not isinstance(record, dict) or record.get('domain', '').lstrip('.') not in ('ablesci.com', 'www.ablesci.com'):
+                        raise bot.Halt('saved_login_expired')
+                    cookie = http.cookiejar.Cookie(**record)
+                    if not cookie.is_expired():
+                        site.jar.set_cookie(cookie)
         finally:
             password = None
         root = bot.Page(site.call('/my/home')).root
@@ -169,6 +186,38 @@ class DesktopWorker:
             raise bot.StopRequested('stopped')
         self.snapshot()
         self.status('ready')
+
+        if command.get('remember_login') is True:
+            self.export_session()
+
+    def export_session(self):
+        if not self.site or not self.owner:
+            raise bot.Halt('login_required')
+        keys = ('version', 'name', 'value', 'port', 'port_specified', 'domain', 'domain_specified',
+                'domain_initial_dot', 'path', 'path_specified', 'secure', 'expires', 'discard',
+                'comment', 'comment_url', 'rfc2109')
+        records = []
+        for cookie in self.site.jar:
+            if cookie.domain.lstrip('.') in ('ablesci.com', 'www.ablesci.com') and not cookie.is_expired():
+                record = {key: getattr(cookie, key) for key in keys}
+                record['rest'] = cookie._rest
+                records.append(record)
+        self.emit('saved_session', session=records)  # private pipe only, never log()
+
+    def maintenance_tick(self):
+        if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
+            try:
+                self.points.tick(self.site, self.emit)
+            except bot.Halt:
+                self.session_expired = True
+                self.emit('session_expired')
+                if self.busy.is_set():
+                    self.requested_stop.set()
+                    bot.STOP.set()
+                else:
+                    self.close_account()
+                    self.status('signed_out', 'login_required')
+        self.checkin_tick()
 
     def checkin_tick(self):
         if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
@@ -224,7 +273,7 @@ class DesktopWorker:
         next_reconcile = 0.0
         def maintenance():
             nonlocal next_reconcile
-            self.checkin_tick()
+            self.maintenance_tick()
             if live:
                 next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
             args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
@@ -232,7 +281,7 @@ class DesktopWorker:
         failures = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
-            self.checkin_tick()
+            self.maintenance_tick()
             remaining = cap - (self.attempts() - initial)
             if live and remaining <= 0:
                 reason = 'upload_cap_reached'
@@ -296,8 +345,13 @@ class DesktopWorker:
 
     def dispatch(self, command):
         action = command.get('action')
+        if action in ('start', 'personal_download') and command.get('require_contact_email') is True:
+            if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL', '')):
+                raise bot.Halt('contact_email_required')
         if action == 'login':
             self.login(command)
+        elif action == 'save_session':
+            self.export_session()
         elif action == 'start':
             self.run(command)
         elif action == 'reconcile':
@@ -381,7 +435,7 @@ class DesktopWorker:
                 try:
                     command = self.commands.get(timeout=.2)
                 except queue.Empty:
-                    self.checkin_tick()
+                    self.maintenance_tick()
                     continue
                 try:
                     self.dispatch(command)
@@ -402,6 +456,9 @@ class DesktopWorker:
                         self.cleanup_logs_if_safe()
                     command.clear()
                     self.busy.clear()
+                    if self.session_expired:
+                        self.close_account()
+                        self.status('signed_out', 'login_required')
         finally:
             self.close_account()
             self.emit('bye')

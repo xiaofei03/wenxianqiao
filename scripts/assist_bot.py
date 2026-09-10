@@ -316,6 +316,9 @@ class Site:
                 if r.headers.get('cf-mitigated') == 'challenge' or len(raw) > 4 * 1024 * 1024:
                     raise Halt('challenge_or_oversize_response')
         except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and urlparse.urlsplit(
+                    urlparse.urljoin(BASE, e.headers.get('Location', ''))).path == '/site/login':
+                raise Halt('login_required') from None
             raise Halt('site_http_' + str(e.code)) from None
         text = raw.decode('utf-8')
         if '<title>Just a moment' in text or 'cf-chl-' in text:

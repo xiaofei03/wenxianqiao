@@ -1,5 +1,25 @@
 import AppKit
 import SwiftUI
+import Security
+
+enum SessionVault {
+    static var query: [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.ablescihelper.session",kSecAttrAccount as String:"active"] }
+    static func load() -> Data? {
+        var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+        var result: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary,&result) == errSecSuccess ? result as? Data : nil
+    }
+    static func save(_ data:Data) -> Bool {
+        let attrs=[kSecValueData as String:data]
+        let status=SecItemUpdate(query as CFDictionary,attrs as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var q=query; q[kSecValueData as String]=data
+        q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(q as CFDictionary,nil) == errSecSuccess
+    }
+    static func clear() { SecItemDelete(query as CFDictionary) }
+}
 
 enum Theme {
     // OKLCH seed 290°, restrained accent. Native semantic surfaces support dark mode.
@@ -13,7 +33,12 @@ enum Theme {
                      green: gamma(-1.2684380046*x+2.6097574011*y-0.3413193965*z),
                      blue: gamma(-0.0041960863*x-0.7034186147*y+1.707614701*z))
     }
-    static let accent = oklch(0.50, 0.16, 290)
+    static let accent = Color(nsColor:NSColor(name:"HelperAccent") { appearance in
+        if appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua {
+            return NSColor(srgbRed:0.73,green:0.64,blue:1,alpha:1)
+        }
+        return NSColor(srgbRed:0.39,green:0.28,blue:0.70,alpha:1)
+    })
     static let muted = Color.primary.opacity(0.72)
 }
 
@@ -119,7 +144,8 @@ func reasonLabel(_ value: String) -> String {
     case "upload_checks_complete": return "上传状态核对完成。没有重传文件，也没有启动新的应助任务。"
     case "upload_checks_pending": return "仍有上传结果待确认；已隔离这些论文，不会重传，不影响处理其他论文。"
     case "hours_must_be_between_zero_and_168", "upload_cap_must_be_1_to_10000": return "请检查时长和上传上限：时长最多 10080 分钟，上传上限为 1–10000 次。"
-    case "logged_in_account_id_not_confirmed": return "无法确认登录账号的公开 ID，已停止。"
+    case "saved_login_expired", "logged_in_account_id_not_confirmed": return "登录已失效或无法验证，请重新登录科研通。"
+    case "contact_email_required": return "无法启动：请先填写并应用联系邮箱，两个 API key 可选填。"
     case "another_runner_owns_this_work_directory": return "该账号已有另一个运行实例，请先关闭它。"
     case "network_unavailable_after_bounded_retries": return "网络连续失败，有限重试已用尽。请检查网络后重新启动。"
     case "site_http_503", "site_http_502", "site_http_504": return "科研通服务器暂时不可用，正在按有限退避策略处理。"
@@ -135,6 +161,13 @@ final class AppModel: ObservableObject {
     @Published var state = "booting"
     @Published var account = ""
     @Published var loggedIn = false
+    @Published var currentPoints: Int? = nil
+    @Published var pendingPoints: Int? = nil
+    @Published var pointsTimes: [String:Date] = [:]
+    @Published var pointsFailures: Set<String> = []
+    @Published var rememberLogin = false
+    private var restoreAttempted = false
+    private var isPersonal = false
     @Published var message = ""
     @Published var jobs: [Job] = []
     @Published var logs: [LogLine] = []
@@ -144,6 +177,7 @@ final class AppModel: ObservableObject {
     @Published var minutesText = "15"
     @Published var uploadLimitText = "30"
     @Published var runAttempts = 0
+    @Published var showingRequest = false
     @Published var autoCheckin = true
     @Published var checkinMessage = "登录后检查；每天北京时间 08:00 自动检查"
     @Published var contactEmail = ""
@@ -176,6 +210,8 @@ final class AppModel: ObservableObject {
     let dataRoot: URL
 
     init(launch: Bool = true, personal: Bool = false) {
+        isPersonal=personal
+        if !CommandLine.arguments.contains("--self-test") { rememberLogin=UserDefaults.standard.bool(forKey:"rememberLogin") }
         let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AbleSci Helper", isDirectory: true)
         if CommandLine.arguments.contains("--self-test"), let root = ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
@@ -185,6 +221,7 @@ final class AppModel: ObservableObject {
     }
     var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
     var canConfigure: Bool { !busy && providerPeer?.busy != true && state != "engine_exited" }
+    var emailValid: Bool { contactEmail.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil }
     var canDownload: Bool { !busy && state != "engine_exited" && !downloadDOI.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && !downloadDirectory.isEmpty }
     var inputError: String? {
         guard let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
@@ -266,12 +303,37 @@ final class AppModel: ObservableObject {
             appendLog("本地引擎已连接，无需 AI 或浏览器标签页")
         case "state":
             let next=object["state"] as? String ?? "needs_review"
+            if object["account"] as? String != account || object["logged_in"] as? Bool != true {
+                currentPoints=nil; pendingPoints=nil; pointsTimes=[:]; pointsFailures=[]
+            }
             state=next; loggedIn=object["logged_in"] as? Bool ?? false
             account=object["account"] as? String ?? ""
             if let reason=object["reason"] as? String { message=reasonLabel(reason); appendLog(message) }
             else if next != "stopping" { message="" }
             if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
             if next == "ready" { appendLog("账号已确认：\(account)") }
+            if next == "signed_out", !restoreAttempted, !isPersonal, rememberLogin, !CommandLine.arguments.contains("--self-test") {
+                restoreAttempted=true
+                if let data=SessionVault.load(), let session=try? JSONSerialization.jsonObject(with:data) {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.3) {
+                        self.send(["action":"login","session":session,"remember_login":true,"auto_checkin":self.autoCheckin])
+                    }
+                } else { message="未能读取保存的登录，请重新登录。" }
+            }
+        case "session_expired":
+            message="科研通登录已失效，请重新登录。"; appendLog(message)
+            loggedIn=false; currentPoints=nil; pendingPoints=nil
+        case "saved_session":
+            if rememberLogin, !isPersonal, !CommandLine.arguments.contains("--self-test"),
+               let session=object["session"], let data=try? JSONSerialization.data(withJSONObject:session) {
+                if !SessionVault.save(data) { message="钥匙串保存失败；本次仍可使用，下次需重新登录。" }
+            }
+        case "points":
+            guard loggedIn, let field=object["field"] as? String, ["current","pending"].contains(field) else { return }
+            if object["ok"] as? Bool == true, let value=object["value"] as? Int, value >= 0 {
+                if field == "current" { currentPoints=value } else { pendingPoints=value }
+                pointsTimes[field]=Date(); pointsFailures.remove(field)
+            } else { pointsFailures.insert(field) }
         case "snapshot":
             counts=object["counts"] as? [String:Int] ?? [:]
             runAttempts=object["run_attempts"] as? Int ?? 0
@@ -337,14 +399,15 @@ final class AppModel: ObservableObject {
     func login() {
         guard canLogin else { return }
         state="signing_in"; message=""
-        send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin]); password=""
+        send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin,"remember_login":rememberLogin]); password=""
     }
     func start() {
+        guard requireEmail() else { return }
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
         state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
-        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true])
+        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true])
     }
     func stop() {
         state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
@@ -357,22 +420,27 @@ final class AppModel: ObservableObject {
     }
     func configure() {
         guard canConfigure else { return }
+        guard emailValid else { message="请先填写有效的联系邮箱，API key 可不填。"; return }
+        contactEmail=contactEmail.trimmingCharacters(in:.whitespacesAndNewlines)
+        providerPeer?.contactEmail=contactEmail
         let command=["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]
         send(command)
         providerPeer?.send(command)
     }
     func download() {
+        guard requireEmail() else { return }
         guard canDownload else { return }
         downloadPath=""; downloadTitle=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
-        send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory])
+        send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory,"require_contact_email":true])
     }
     func requestDownload(from source: AppModel) {
+        guard requireEmail() else { return }
         guard !busy, loggedIn, let reward=Int(source.requestReward),
               let cap=Int(source.requestCap), let wait=Double(source.requestWait) else { return }
         downloadPath=""; downloadTitle=""; requestID=""; requestReserved=0
         message=""; downloadPhase="正在准备检索…"; state="downloading"
         send(["action":"personal_download","doi":source.downloadDOI,"destination":source.downloadDirectory,
-              "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast])
+              "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"require_contact_email":true])
     }
     func chooseDownloadDirectory() {
         let panel=NSOpenPanel()
@@ -386,11 +454,31 @@ final class AppModel: ObservableObject {
         state="checking_uploads"; message="只查询网站记录，不上传文件。"
         send(["action":"reconcile"])
     }
+    func requireEmail() -> Bool {
+        if emailValid { return true }
+        message="无法启动：请先配置联系邮箱，两个 API key 可选填。"
+        showSettings=true; return false
+    }
+    func rememberChanged() {
+        if CommandLine.arguments.contains("--self-test") { return }
+        UserDefaults.standard.set(rememberLogin,forKey:"rememberLogin")
+        if rememberLogin && loggedIn { send(["action":"save_session"]) }
+        if !rememberLogin { SessionVault.clear() }
+    }
+    func logout() {
+        restoreAttempted=true; rememberLogin=false; rememberChanged()
+        send(["action":"logout"])
+    }
 }
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
-    var openPersonal: () -> Void = {}
+    @ObservedObject var personalModel: AppModel
+    @AppStorage("appearanceMode") private var appearanceMode="system"
+    var appearance: ColorScheme? {
+        let value=ProcessInfo.processInfo.environment["HELPER_TEST_THEME"] ?? appearanceMode
+        return value == "dark" ? .dark : value == "light" ? .light : nil
+    }
     @State private var logExpanded=true
     @State private var showDetails=false
     @State private var followLogs=true
@@ -404,6 +492,10 @@ struct ContentView: View {
         HStack(spacing:0) {
             sidebar.frame(width:268)
             Divider()
+            if model.showingRequest {
+                PersonalDownloadView(model:personalModel,accountModel:model,embedded:true)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
             VStack(alignment:.leading, spacing:0) {
                 header.padding(24)
                 if !model.message.isEmpty {
@@ -473,28 +565,44 @@ struct ContentView: View {
                 Text("上传成功不等于被采纳或获得积分。只处理已核实允许分享的文件。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
+            }
         }
         .frame(minWidth:880,minHeight:660)
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
+    func pointsRow(_ title:String,value:Int?,field:String) -> some View {
+        HStack {
+            Text(title); Spacer()
+            Text(value.map(String.init) ?? "暂未获取").monospacedDigit()
+            if model.pointsFailures.contains(field) { Image(systemName:"exclamationmark.circle").help("更新失败；已有数字为上次读取值。") }
+        }.help(model.pointsTimes[field].map { "上次更新：" + $0.formatted(date:.omitted,time:.standard) } ?? "等待网站数据；无法核实不会填0。")
+    }
     var sidebar: some View {
-            VStack(alignment:.leading,spacing:12) {
+        GeometryReader { geometry in
+            VStack(alignment:.leading,spacing:min(12,max(2,(geometry.size.height-630)/15))) {
                 HStack(spacing:10) {
                     Image(systemName:"books.vertical").font(.title2).foregroundStyle(Theme.accent)
                     VStack(alignment:.leading,spacing:2) {
-                        Text("科研通助手").font(.title3.bold())
+                        Text("文献桥").font(.title3.bold())
                         Text("本地运行 · 无 AI 依赖").font(.caption).foregroundStyle(Theme.muted)
                     }
                 }.padding(.top,6)
+                Spacer(minLength:0)
                 Divider()
-                VStack(alignment:.leading,spacing:8) {
-                    Text("账号").font(.headline)
+                VStack(alignment:.leading,spacing:6) {
+                    Text("科研通账号").font(.headline)
                     if model.loggedIn {
                         Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
-                        Text("会话仅保留在内存中，退出应用后需重新登录。")
-                            .font(.caption).foregroundStyle(Theme.muted)
-                        Button("退出登录") { model.send(["action":"logout"]) }.tint(.primary).disabled(model.busy)
+                        VStack(spacing:3) {
+                            pointsRow("现有积分",value:model.currentPoints,field:"current")
+                            pointsRow("待审核积分",value:model.pendingPoints,field:"pending")
+                            HStack { Text("预计总积分"); Spacer(); Text(model.currentPoints.flatMap { a in model.pendingPoints.map { String(a+$0) } } ?? "暂未获取").monospacedDigit() }
+                        }.font(.caption)
+                        Text("待审核不保证到账；更新时刻见悬停提示。")
+                            .font(.caption2).foregroundStyle(Theme.muted)
+                        Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy)
                     } else {
                         TextField("邮箱或用户名",text:$model.username,prompt:Text("邮箱或用户名").foregroundStyle(Theme.muted)).textContentType(.username)
                             .accessibilityLabel("科研通账号").accessibilityIdentifier("username")
@@ -504,12 +612,16 @@ struct ContentView: View {
                             HStack { if model.state == "signing_in" { ProgressView().controlSize(.small) }; Text("登录科研通") }
                                 .frame(maxWidth:.infinity)
                         }.buttonStyle(.borderedProminent).disabled(!model.canLogin).accessibilityIdentifier("login-button")
-                        Text("密码不写入磁盘或日志，不读取 Chrome 登录信息。")
+                        Text("密码不保存；可选用钥匙串记住会话。")
                             .font(.caption).foregroundStyle(Theme.muted)
                     }
+                    Toggle("记住登录",isOn:$model.rememberLogin).disabled(model.busy)
+                        .onChange(of:model.rememberLogin) { _,_ in model.rememberChanged() }
+                        .help("仅在本机钥匙串保存登录会话，不保存密码。失效后需重新登录。")
                 }.textFieldStyle(.roundedBorder)
+                Spacer(minLength:0)
                 Divider()
-                VStack(alignment:.leading,spacing:8) {
+                VStack(alignment:.leading,spacing:6) {
                     Toggle("自动签到",isOn:$model.autoCheckin)
                         .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
                         .accessibilityIdentifier("auto-checkin")
@@ -545,21 +657,50 @@ struct ContentView: View {
                             .buttonStyle(.borderedProminent).disabled(!model.canStart).accessibilityIdentifier("start-button")
                     }
                 }
+                Spacer(minLength:0)
                 Divider()
                 if model.loggedIn {
                     Button("核实待确认上传",action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
-                Button(action:openPersonal) { Label("求助工作台…",systemImage:"arrow.down.doc") }.tint(.primary)
+                navigationButton("应助工作台",icon:"arrow.up.doc",request:false)
+                    .accessibilityIdentifier("help-workbench-button")
+                Spacer(minLength:0)
+                navigationButton("求助工作台",icon:"arrow.down.doc",request:true)
                     .accessibilityIdentifier("personal-download-button")
-                Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(!model.canConfigure)
+                Spacer(minLength:0)
+                Button { model.showSettings=true } label: {
+                    Label("配置免费渠道…",systemImage:"slider.horizontal.3")
+                        .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
+                }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
                 Spacer(minLength:0)
+                Picker("外观",selection:$appearanceMode) {
+                    Text("跟随系统").tag("system")
+                    Text("浅色").tag("light")
+                    Text("深色").tag("dark")
+                }.pickerStyle(.menu).accessibilityIdentifier("appearance-picker")
                 Text("关闭窗口会安全停止。休眠、断网或验证可能中断任务。")
                     .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
         .background(Color(nsColor:.controlBackgroundColor))
+        }
+    }
+    func navigationButton(_ title:String, icon:String, request:Bool) -> some View {
+        Button { model.showingRequest=request } label: {
+            HStack {
+                Label(title,systemImage:icon)
+                Spacer()
+                if model.showingRequest == request { Image(systemName:"checkmark").font(.caption.bold()) }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,10).padding(.vertical,8)
+                .background(model.showingRequest == request ? Theme.accent.opacity(0.12) : Color.clear)
+                .cornerRadius(6)
+        }.buttonStyle(.plain)
+            .foregroundStyle(Color.primary)
+            .fontWeight(model.showingRequest == request ? .semibold : .regular)
+            .accessibilityValue(model.showingRequest == request ? "当前工作台" : "")
+            .keyboardShortcut(request ? "2" : "1",modifiers:.command)
     }
     var header: some View {
         HStack(alignment:.top) {
@@ -588,15 +729,17 @@ struct ProviderSettingsView: View {
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             Text("免费渠道配置").font(.title2.bold())
-            Text("两个工作台共用配置。可选；密钥仅用于当前会话，不写入磁盘。任务运行时暂不更改配置。")
+            Text("联系邮箱必填，两个 API key 选填。配置在两个工作台共用，密钥仅用于本次会话。")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             Form {
-                TextField("联系邮箱",text:$model.contactEmail)
-                SecureField("OpenAlex API key",text:$model.openAlex)
-                SecureField("Elsevier API key",text:$model.elsevier)
+                TextField("联系邮箱（必填）",text:$model.contactEmail)
+                SecureField("OpenAlex API key（选填）",text:$model.openAlex)
+                SecureField("Elsevier API key（选填）",text:$model.elsevier)
             }.textFieldStyle(.roundedBorder)
             Text("API 访问权限不等于允许分享全文，程序仍会检查文件许可。")
                 .font(.caption).foregroundStyle(Theme.muted)
+            if !model.emailValid { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
+                .font(.caption).foregroundStyle(.red) }
             HStack { Spacer(); Button("取消") { model.showSettings=false; model.openAlex=""; model.elsevier="" }
                 Button("应用到当前会话",action:model.configure).buttonStyle(.borderedProminent).disabled(!model.canConfigure) }
         }.padding(28).frame(width:480)
@@ -606,6 +749,7 @@ struct ProviderSettingsView: View {
 struct PersonalDownloadView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
+    var embedded = false
     var active: AppModel { model.enableRequest ? accountModel : model }
     var requestValid: Bool {
         guard let reward=Int(model.requestReward), let cap=Int(model.requestCap),
@@ -663,7 +807,9 @@ struct PersonalDownloadView: View {
                 }
             }
             HStack {
-                Button("配置免费渠道…") { model.showSettings=true }.disabled(!model.canConfigure)
+                if !embedded {
+                    Button("配置免费渠道…") { model.showSettings=true }.disabled(!model.canConfigure)
+                }
                 Spacer()
                 if active.state == "downloading" || active.state == "stopping" {
                     Button("停止本次任务",action:active.stop).disabled(active.state != "downloading")
@@ -703,7 +849,7 @@ struct PersonalDownloadView: View {
             Spacer(minLength:0)
             Text("免费检索最多 90 秒，科研通等待另计。仅保存可核验的 PDF，不自动导入 Zotero；不会绕过访问控制。应用关闭后不继续轮询。")
                 .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-        }.padding(28).frame(minWidth:620,minHeight:530)
+        }.padding(24).frame(minWidth:embedded ? 550 : 620,minHeight:530)
         }
             .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
             .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
@@ -713,15 +859,14 @@ struct PersonalDownloadView: View {
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: AppModel!
     var personalModel: AppModel!
-    var personalWindow: NSWindow?
     var window: NSWindow!
     func applicationDidFinishLaunching(_ notification: Notification) {
         model=AppModel()
         personalModel=AppModel(personal:true)
         model.providerPeer=personalModel; personalModel.providerPeer=model
-        let root=ContentView(model:model,openPersonal:{ [weak self] in self?.openPersonal() })
+        let root=ContentView(model:model,personalModel:personalModel)
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        window.title="科研通助手"
+        window.title="文献桥"
         window.contentView=NSHostingView(rootView:root)
         window.minSize=NSSize(width:880,height:680)
         window.delegate=self
@@ -737,22 +882,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // callback nests AppKit's loop and can starve the Process completion block.
         return .terminateCancel
     }
-    func openPersonal() {
-        if personalWindow == nil {
-            let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:720,height:570),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-            panel.title="求助工作台 · 科研通助手"; panel.minSize=NSSize(width:660,height:640)
-            panel.setContentSize(NSSize(width:740,height:760))
-            panel.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel,accountModel:model))
-            panel.isReleasedWhenClosed=false; panel.delegate=self; panel.center(); personalWindow=panel
-        }
-        personalWindow?.makeKeyAndOrderFront(nil)
-    }
     func windowShouldClose(_ sender:NSWindow)->Bool {
-        if sender === personalWindow {
-            if personalModel.state == "downloading" { personalModel.stop() }
-            if model.state == "downloading" { model.stop() }
-            return true
-        }
         NSApp.terminate(nil); return false
     }
     func selfTest() {
@@ -760,11 +890,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var checks:[String:Bool]=[:]
             checks["packaged_engine_started"] = model.state == "signed_out"
             checks["auto_checkin_default_enabled"] = model.autoCheckin
+            let windowCount=NSApp.windows.count
+            personalModel.downloadDOI="10.1234/navigation"
+            model.state="running"
+            model.showingRequest=true
+            checks["navigation_preserves_running_help"] = model.state == "running"
+            model.showingRequest=false
+            checks["navigation_preserves_doi"] = personalModel.downloadDOI == "10.1234/navigation"
+            checks["navigation_no_new_window"] = NSApp.windows.count == windowCount
+            model.state="signed_out"
             model.receive(["type":"checkin","status":"checked_in","points":10])
             checks["checkin_receipt_visible"] = model.checkinMessage.contains("10")
             checks["personal_engine_isolated"] = personalModel.state == "signed_out" && personalModel.dataRoot != model.dataRoot
             personalModel.downloadDOI="10.1234/example"
             checks["personal_download_without_login"] = personalModel.canDownload && !personalModel.loggedIn
+            checks["missing_email_blocks_start"] = !personalModel.requireEmail() && personalModel.showSettings
+            personalModel.showSettings=false
+            personalModel.contactEmail="reader@example.org"
+            checks["email_without_keys_allowed"] = personalModel.requireEmail() && personalModel.openAlex.isEmpty && personalModel.elsevier.isEmpty
+            personalModel.contactEmail=""
             model.state="running"
             checks["personal_during_help"] = personalModel.canDownload
             checks["request_default_off"] = !personalModel.enableRequest
@@ -785,6 +929,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["localized_error"] = model.message.contains("拒绝")
             model.receive(["type":"state","state":"checking_uploads","logged_in":true,"account":"DEMO"])
             checks["readback_disables_start"] = model.busy && !model.canStart
+            model.receive(["type":"points","field":"current","value":500,"ok":true])
+            model.receive(["type":"points","field":"pending","value":30,"ok":true])
+            checks["points_total"] = model.currentPoints == 500 && model.pendingPoints == 30
+            model.receive(["type":"points","field":"pending","ok":false])
+            checks["points_failure_keeps_value"] = model.pendingPoints == 30 && model.pointsFailures.contains("pending")
             model.state="ready"
             model.minutesText="10080"; model.uploadLimitText="10000"
             checks["manual_limits_max_valid"] = model.canStart
@@ -804,21 +953,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
-            if scene == "personal" || scene == "personal-result" || scene == "request" {
+            if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" {
                 // Render the personal surface in the test window, without real requests.
-                window.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel,accountModel:model))
-                window.setContentSize(NSSize(width:720,height:570))
+                model.showingRequest=true
                 if scene == "personal-result" {
                     personalModel.state="download_complete"
                     personalModel.receive(["type":"personal_result","path":"/Users/example/Downloads/论文资料/10.1234_example.pdf","title":"Example Research Article — 界面自检数据","pages":12,"seconds":8.25,"validation":"verified"])
                 }
-                if scene == "request" {
-                    window.setContentSize(NSSize(width:740,height:820))
+                if scene == "request" || scene == "request-compact" || scene == "request-dark" {
                     personalModel.enableRequest=true
                     model.receive(["type":"state","state":"downloading","logged_in":true,"account":"DEMO"])
                     model.receive(["type":"download_progress","phase":"waiting_for_file","request_id":"TEST12","reserved":10,"remaining":240])
                     model.appendLog("界面自检数据，未真实发帖、未消费积分。")
                 }
+                if scene == "request-compact" { window.setContentSize(NSSize(width:880,height:660)) }
             }
             if scene == "compact" { window.setContentSize(NSSize(width:880,height:660)) }
             if scene == "dark" { window.appearance=NSAppearance(named:.darkAqua) }
@@ -864,7 +1012,7 @@ let mainMenu=NSMenu()
 let menuItem=NSMenuItem()
 mainMenu.addItem(menuItem)
 let appMenu=NSMenu()
-appMenu.addItem(withTitle:"退出科研通助手",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+appMenu.addItem(withTitle:"退出文献桥",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
 menuItem.submenu=appMenu
 let editItem=NSMenuItem()
 mainMenu.addItem(editItem)

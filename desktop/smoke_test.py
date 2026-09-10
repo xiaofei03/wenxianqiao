@@ -96,11 +96,12 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request'):
+for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()
-    run=subprocess.run([str(ui),'--self-test'],env={**env,'HELPER_TEST_DIR':str(folder),'HELPER_TEST_SCENE':scene},
+    run=subprocess.run([str(ui),'--self-test'],env={**env,'HELPER_TEST_DIR':str(folder),'HELPER_TEST_SCENE':scene,
+                       'HELPER_TEST_THEME':'dark' if scene in ('dark','request-dark') else 'light'},
                        capture_output=True,text=True,timeout=20)
     checks=json.loads((folder/'ui-checks.json').read_text())
     assert run.returncode==0 and all(checks.values()), (scene,run.returncode,checks)
