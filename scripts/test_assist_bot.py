@@ -507,7 +507,7 @@ sys.exit(bot.cli())
     def test_list_skips_pinned_and_uploaded(self):
         html = ''.join(f'<h2 class="assist-list-title"><a class="{cls}" href="/assist/detail?id={ident}">{ident}</a></h2>'
                        for cls, ident in [('', 'ABC123'), ('stick-assist', 'PIN123'), ('high-point-uploaded', 'DONE12'), ('', 'ABC123')])
-        self.assertEqual(scan_page(html), [{'id': 'ABC123', 'title': 'ABC123'}])
+        self.assertEqual(scan_page(html), [{'id': 'ABC123', 'title': 'ABC123', 'pdf_hint': False}])
 
     def test_external_id_rejected(self):
         for url in ('https://evil.test/assist/detail?id=ABC123', '//evil.test/assist/detail?id=ABC123',

@@ -362,7 +362,7 @@ final class AppModel: ObservableObject {
                         "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
                         "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
                         "upload_quarantined":"已隔离该篇，继续处理其他论文",
-                        "worker_state":"运行状态",
+                        "worker_state":"运行状态", "publisher_performance":"出版社获取统计",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {

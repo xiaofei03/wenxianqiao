@@ -33,6 +33,31 @@ class Scheduler:
         self.negative = OrderedDict()
         self.active_ids = set()
         self.partial = OrderedDict()
+        from publisher_priority import PublisherStats
+        self.publisher_stats = PublisherStats(ledger.db)
+        self.performance = self.publisher_stats.summary()
+        self.stats_at = self.clock()
+        self.aged = OrderedDict()
+
+    def age_new(self):
+        for ident, entry in list(self.new.items()):
+            if self.clock()-entry['discovered_at'] >= 60:
+                self.new.pop(ident)
+                entry['lane']='old'
+                self.old.setdefault(ident,entry)
+                self.aged[ident]=self.clock()
+        while len(self.old)>100:
+            self.old.popitem(last=False)
+        while len(self.aged)>1000:
+            self.aged.popitem(last=False)
+
+    def rank(self, entry):
+        from publisher_priority import publisher_key
+        row=self.performance.get(publisher_key(entry.get('publisher_hint')), {})
+        return (bool(entry.get('pdf_hint')), row.get('high_confidence',False),
+                row.get('pdf_rate',.5) if row.get('samples',0)>=10 else .5,
+                -row.get('mean_seconds',25) if row.get('samples',0)>=10 else -25,
+                entry['discovered_at'])
 
     def prune_partials(self):
         for ident, (folder, expiry, size) in list(self.partial.items()):
@@ -61,22 +86,34 @@ class Scheduler:
             value[0].cleanup()
 
     def add(self, rows, lane):
-        target = self.new if lane == 'new' else self.old
+        self.age_new()
         for row in rows:
+            target = self.new if lane == 'new' else self.old
             ident = row['id']
             if ident in self.active_ids or not self.ledger.runnable(ident, self.live):
                 continue
             if lane == 'old' and ident in self.new:
                 continue
             if lane == 'new':
-                self.old.pop(ident, None)
+                if ident in self.aged:
+                    target=self.old
+                else:
+                    self.old.pop(ident, None)
             target.setdefault(ident, dict(id=ident, title=str(row.get('title', ''))[:300],
                 publisher_hint=str(row.get('publisher_hint', ''))[:120],
-                discovered_at=self.clock(), lane=lane))
+                pdf_hint=row.get('pdf_hint') is True,
+                discovered_at=row.get('discovered_at',self.clock()), lane='old' if target is self.old else 'new'))
             while len(target) > (200 if lane == 'new' else 100):
                 target.popitem(last=False)
 
     def tick(self, history=False):
+        self.age_new()
+        if self.clock()-self.stats_at>=120:
+            self.performance=self.publisher_stats.summary()
+            self.stats_at=self.clock()
+            for publisher,row in sorted(self.performance.items(),key=lambda x:-x[1]['samples'])[:10]:
+                bot.progress('publisher_performance',reason='%s: 样本%d, PDF成功%.1f%%, 确认上传%d, 保守下界%.1f%%' %
+                    (publisher,row['samples'],row['pdf_rate']*100,row['uploaded'],row['lower95']*100))
         self.prune_partials()
         if bot.STOP.is_set():
             return
@@ -98,14 +135,24 @@ class Scheduler:
                 self.cursor = next_page(html, self.page) if self.page < 50 else None
             self.history_at = self.clock()
 
-    def take(self, limit=6):
+    def take(self, limit=6, fresh_only=False):
+        self.age_new()
         chosen = []
         while len(chosen) < limit and (self.new or self.old):
             # Four new opportunities then one old; idle capacity serves either.
             lane = self.old if self.turn % 5 == 4 else self.new
+            if fresh_only:
+                if not self.new:
+                    break
+                lane=self.new
             if not lane:
                 lane = self.new if self.new else self.old
-            _, entry = lane.popitem(last=False)
+            # Every fifth selection explores oldest work; otherwise rank evidence.
+            if lane is self.new and self.turn % 5 != 4:
+                ident=max(lane,key=lambda k:self.rank(lane[k]))
+                entry=lane.pop(ident)
+            else:
+                _, entry = lane.popitem(last=False)
             if entry['id'] not in self.active_ids and self.ledger.runnable(entry['id'], self.live):
                 chosen.append(entry)
                 self.turn += 1

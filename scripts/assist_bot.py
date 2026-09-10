@@ -133,6 +133,8 @@ def scan_page(html):
         if link is None or any(w in link.attrs.get('class', '') for w in ('stick-assist', 'uploaded', 'completed')):
             continue
         row = {'id': request_id(link.attrs['href']), 'title': ' '.join(link.text().split())}
+        row['pdf_hint']=any(urlparse.urlsplit(a.attrs.get('href','')).scheme in ('https','http') and
+                            urlparse.urlsplit(a.attrs.get('href','')).path.lower().endswith('.pdf') for a in heading.all('a'))
         icons = list(heading.all('img', 'publisher-icon'))
         if len(icons) == 1:
             row['publisher_hint'] = icons[0].attrs.get('title', '')
@@ -1103,6 +1105,14 @@ def process_candidates(site, ledger, candidates, end, args):
             if not entries:
                 return
             entry = entries.popleft()
+            if scheduler and args.lookup_workers>=3 and len(pending)>=args.lookup_workers-1:
+                old_active=sum(v[0].get('_queue_lane')=='old' for v in pending.values())
+                if entry.get('lane')=='old' and old_active>=args.lookup_workers-1:
+                    scheduler.add([entry],'old')
+                    fresh=scheduler.take(1,fresh_only=True)
+                    if not fresh:
+                        return
+                    entry=fresh[0]
             previous = ledger.state(entry['id'])
             slow = bool(previous and previous[0] == 'slow_lookup_pending')
             if slow and any(value[0].get('_slow_lane') for value in pending.values()):
@@ -1120,6 +1130,11 @@ def process_candidates(site, ledger, candidates, end, args):
             started = time.monotonic()
             item = site.detail(entry['id'])
             item['_slow_lane'] = slow
+            item['_queue_lane'] = entry.get('lane','new')
+            item['publisher_hint'] = entry.get('publisher_hint','')
+            item['timings'] = dict(discovery_delay_seconds=None,
+                queue_seconds=round(started-entry.get('discovered_at',started),3),
+                detail_seconds=round(time.monotonic()-started,3))
             if not eligible(item, args.own_user_id):
                 reason = skip_reason(item, args.own_user_id)
                 ledger.save(item['id'], reason, item)
@@ -1150,8 +1165,12 @@ def process_candidates(site, ledger, candidates, end, args):
                 root = Path(temporary.name)
             try:
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
+                lookup_started=time.monotonic()
                 future = pool.submit(lookup_child, root, item['doi'], end,
                                      max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
+                def finished(_future, target=item, start=lookup_started):
+                    target['timings']['lookup_seconds']=round(time.monotonic()-start,3)
+                future.add_done_callback(finished)
             except BaseException:
                 if temporary:
                     temporary.cleanup()
@@ -1197,9 +1216,11 @@ def process_candidates(site, ledger, candidates, end, args):
                      metadata_seconds=artifact.get('metadata_seconds'), metadata_cached=artifact.get('metadata_cached'))
             if continuous and allow_writes:
                 fill_slots()
+            upload_started=None
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
                     and time.monotonic() < end and not upload_limit_reached(ledger, args)):
                 try:
+                    upload_started=time.monotonic()
                     upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
                 except Halt as error:
                     # Desktop opt-in: a single ambiguous write is excluded forever,
@@ -1211,7 +1232,20 @@ def process_candidates(site, ledger, candidates, end, args):
                     if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
                             not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
                         raise
-            progress('item_finished', request_id=ident,
+            item['timings']['upload_seconds']=round(time.monotonic()-upload_started,3) if upload_started is not None else None
+            if scheduler:
+                scheduler.publisher_stats.record(item['doi'], item.get('publisher_hint'), artifact['status'],
+                    item['timings'].get('lookup_seconds',0), ledger.state(ident)[0]=='uploaded')
+            # Update only diagnostics, retaining remote upload identity and state.
+            record_row=ledger.db.execute('SELECT data FROM jobs WHERE id=?',(ident,)).fetchone()
+            record=json.loads(record_row[0])
+            record['timings']=item['timings']
+            ledger.save(ident,ledger.state(ident)[0],record)
+            progress('item_finished', request_id=ident, timings=item['timings'],
+                     reason='发现延迟未知；排队 %.2fs；详情 %.2fs；检索 %.2fs；上传 %s' % (
+                         item['timings']['queue_seconds'],item['timings']['detail_seconds'],
+                         item['timings'].get('lookup_seconds',0),
+                         ('%.2fs'%item['timings']['upload_seconds']) if upload_started is not None else '未执行'),
                      seconds=round(time.monotonic()-started, 3),
                      queue_inclusive_seconds=round(time.monotonic()-seen_at, 3),
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')

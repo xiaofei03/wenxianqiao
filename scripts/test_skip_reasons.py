@@ -38,6 +38,7 @@ class SkipReasonTests(unittest.TestCase):
 
     def test_invalidate_both_queues_and_no_readd_terminal(self):
         ledger=Mock(); ledger.runnable.return_value=True
+        ledger.db.execute.return_value.fetchall.return_value=[]
         scheduler=Scheduler(Mock(),ledger,True)
         scheduler.add([dict(id='A')],'old')
         scheduler.new['A']=dict(id='A')

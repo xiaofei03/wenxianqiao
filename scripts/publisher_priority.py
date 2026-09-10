@@ -1,0 +1,34 @@
+"""Observed, DOI-deduplicated retrieval performance; not promised probabilities."""
+import math
+import re
+import time
+
+def publisher_key(value):
+    return re.sub(r'\s+', ' ', str(value or '').strip().lower())[:120]
+
+def lower_bound(success, total):
+    if not total:
+        return 0.0
+    z=1.96; p=success/total
+    return (p+z*z/(2*total)-z*math.sqrt(p*(1-p)/total+z*z/(4*total*total)))/(1+z*z/total)
+
+class PublisherStats:
+    def __init__(self, db):
+        self.db=db
+        db.execute('CREATE TABLE IF NOT EXISTS publisher_trials (doi TEXT PRIMARY KEY,publisher TEXT,pdf_ok INTEGER,uploaded INTEGER,seconds REAL,updated REAL)')
+        db.commit()
+
+    def record(self, doi, publisher, status, seconds, uploaded=False):
+        publisher=publisher_key(publisher)
+        if not publisher or not doi or status not in ('ready','no_verified_pdf','lookup_timeout','lookup_failed','download_retry_exhausted'):
+            return
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO publisher_trials VALUES (?,?,?,?,?,?)',
+                (doi.lower(),publisher,int(status=='ready'),int(uploaded),seconds,time.time()))
+            self.db.execute('DELETE FROM publisher_trials WHERE doi NOT IN (SELECT doi FROM publisher_trials ORDER BY updated DESC LIMIT 2000)')
+
+    def summary(self):
+        rows=self.db.execute('SELECT publisher,COUNT(*),SUM(pdf_ok),SUM(uploaded),AVG(seconds) FROM publisher_trials GROUP BY publisher').fetchall()
+        return {p:dict(samples=n,pdf_success=ok,uploaded=up,pdf_rate=ok/n,
+                      mean_seconds=round(seconds,2),lower95=lower_bound(ok,n),
+                      high_confidence=n>=30 and lower_bound(ok,n)>=.9) for p,n,ok,up,seconds in rows}
