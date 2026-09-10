@@ -351,3 +351,25 @@ Crossref元数据按DOI缓存24小时，过期、损坏、DOI不符、未来时�
 The old five-hour test has ended; app launch does not reuse its upload authorization.
 Real account/site end-to-end and long-duration stability must be reported separately
 from local fixture tests. Successful upload acknowledgement is not acceptance/payment.
+# 0.1.24 Zotero destination
+
+The request workbench now chooses one output: local directory OR Zotero. It probes
+the running local Zotero API/Connector, shows its version, locates the app through
+Launch Services, and lists personal-library collections with hierarchical names.
+No API key, AI, browser tab, external plugin, database write or profile edit is needed.
+Zotero must be open with its local API enabled. Group libraries are not yet supported.
+
+Before lookup/paid requesting, revalidate the selected connector ID and API key.
+New items are saved through an owned connector session, moved to the chosen
+collection, then given the already-verified PDF via the binary attachment endpoint.
+Verify actual collection membership, managed link mode, local attachment existence,
+PDF identity/readability and exact SHA-256 before clearing app-owned staging files.
+Existing matching records with a valid managed attachment in the selected collection
+are reused. Existing records missing attachments or outside that collection require
+manual completion rather than duplicate creation. This is an explicit connector limit.
+
+Ambiguous writes are never blindly repeated. Failed imports retain a private PDF and
+tiny receipt, expose a recovery-folder button, and reuse the file on retry. New recovery
+transactions stop once retained files exceed 256 MiB; completed staging is cleaned.
+This threshold is an admission gate, not a hard byte quota. User downloads and Zotero
+managed files are never cleanup targets. Settings are per-session; no auto-import on launch.

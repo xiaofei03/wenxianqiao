@@ -138,7 +138,7 @@ def download(root, value, destination, stop, resolver=lookup, progress=lambda _:
     return dict(path=str(target), doi=doi, title=meta['title'], pages=validation['pages'],
                 validation=validation['status'], source=result.get('source', ''),
                 version=result.get('version', 'unknown'), reused=reused,
-                seconds=round(time.monotonic()-started, 2))
+                seconds=round(time.monotonic()-started, 2), _metadata=meta)
 
 
 def cli(args):

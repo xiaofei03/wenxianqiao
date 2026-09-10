@@ -133,6 +133,18 @@ func logValue(_ key: String, _ value: Any) -> String {
 }
 
 func reasonLabel(_ value: String) -> String {
+    let zoteroReasons = [
+        "zotero_connection_failed":"无法连接 Zotero。请打开桌面版，并在设置中允许本机应用通信与本地 API。若已下载，临时 PDF 保留供重试。",
+        "zotero_api_required":"请在 Zotero 设置中启用本地 API，然后刷新分类。",
+        "zotero_collection_required":"请先连接 Zotero 并选择一个分类。",
+        "zotero_collection_changed":"Zotero 分类已变化或无法确认，请刷新并重新选择。",
+        "zotero_select_personal_library":"请先在 Zotero 中选中“我的文库”或其分类，再重试。暂不支持群组文库。",
+        "zotero_duplicates_review":"Zotero 已有多个相同 DOI 条目，请先合并或核对。临时 PDF 已保留。",
+        "zotero_existing_needs_review":"Zotero 已有同 DOI 条目，但缺合格附件或不在所选分类。请在 Zotero 中补附件或归类后重试；不会创建重复条目。",
+        "zotero_import_pending":"导入结果尚待确认，临时 PDF 已保留。请检查 Zotero；重试会先核对，不会盲目重复导入。",
+        "zotero_recovery_full":"待恢复文件已超过 256 MB，请先处理未完成导入。",
+        "zotero_library_too_large":"分类或条目数量超出本次读取上限，请先缩小范围。"]
+    if let message=zoteroReasons[value] { return message }
     switch value {
     case "invalid_doi": return "请输入有效 DOI，例如 10.1234/example，或粘贴 doi.org 链接。"
     case "invalid_download_directory": return "保存目录不存在或不可写，请重新选择文件夹。"
@@ -229,7 +241,15 @@ final class AppModel: ObservableObject {
     @Published var downloadDirectory = FileManager.default.urls(for:.downloadsDirectory,in:.userDomainMask)[0].path
     @Published var downloadPath = ""
     @Published var downloadTitle = ""
-    @Published var downloadPhase = "输入 DOI，选择文件夹，然后开始下载。"
+    @Published var destinationMode = "local"
+    @Published var zoteroTargets: [[String:String]] = []
+    @Published var zoteroTarget = ""
+    @Published var zoteroStatus = "请打开 Zotero 后连接"
+    @Published var zoteroConnecting = false
+    @Published var zoteroResult = ""
+    @Published var zoteroRecoveryPath = ""
+    @Published var zoteroAppPath = ""
+    @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
     @Published var enableRequest = false
     @Published var requestReward = "10"
     @Published var requestCap = "50"
@@ -262,7 +282,7 @@ final class AppModel: ObservableObject {
     var busy: Bool { requestHandoff || ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
     var canConfigure: Bool { !busy && providerPeer?.busy != true && state != "engine_exited" }
     var emailValid: Bool { contactEmail.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil }
-    var canDownload: Bool { !busy && state != "engine_exited" && !downloadDOI.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && !downloadDirectory.isEmpty }
+    var canDownload: Bool { !busy && !zoteroConnecting && state != "engine_exited" && !downloadDOI.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && (destinationMode == "local" ? !downloadDirectory.isEmpty : zoteroTargets.contains { $0["id"] == zoteroTarget }) }
     var inputError: String? {
         guard let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               minutes.isFinite, minutes > 0, minutes <= 10080 else { return "时长请输入大于 0、至多 10080 的分钟数。" }
@@ -308,7 +328,7 @@ final class AppModel: ObservableObject {
                     self.output?.fileHandleForReading.readabilityHandler=nil
                     self.errors?.fileHandleForReading.readabilityHandler=nil
                     self.loggedIn=false; self.password=""
-                    self.state="engine_exited"
+                    self.state="engine_exited"; self.zoteroConnecting=false
                     self.appendLog("后台引擎已退出，退出码 \(p.terminationStatus)")
                     if self.terminating { NSApp.terminate(nil) }
                     else { self.message="后台已停止。重启应用可重新登录；未确认上传不会自动重传。" }
@@ -414,6 +434,7 @@ final class AppModel: ObservableObject {
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
         case "error":
+            zoteroConnecting=false
             message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
             if isPersonal && state == "downloading" { state="download_failed" }
         case "checkin":
@@ -422,8 +443,17 @@ final class AppModel: ObservableObject {
             checkinMessage=["checking":"正在检查今日签到…", "checked_in":"今日签到成功", "already_checked_in":"今日已签到，无需重复", "enabled":"已开启，等待检查签到", "disabled":"自动签到已关闭", "uncertain":"签到回执未确认，今日不会重复提交", "page_review":"无法确认签到页面，请手动检查", "state_review":"签到记录异常，请检查后再操作", "network_or_login_review":"签到检查失败，请检查登录或网络", "day_changed":"检查时日期已变化，下次调度重新检查"][status] ?? status
             if let points=object["points"] as? Int { checkinMessage += "，获得 \(points) 积分" }
             appendLog(checkinMessage)
+        case "zotero_targets":
+            zoteroConnecting=false
+            zoteroTargets=object["targets"] as? [[String:String]] ?? []
+            if !zoteroTargets.contains(where: { $0["id"] == zoteroTarget }) { zoteroTarget="" }
+            if let reason=object["reason"] as? String { zoteroStatus=reasonLabel(reason) }
+            else { zoteroStatus="已连接 Zotero \(object["version"] as? String ?? "") · \(zoteroTargets.count) 个分类" }
         case "download_progress":
             let phase=object["phase"] as? String ?? ""
+            if phase == "importing_zotero" { downloadPhase="正在导入 Zotero 并核验附件…"; appendLog(downloadPhase); return }
+            if phase == "zotero_recovery" { zoteroRecoveryPath=object["path"] as? String ?? ""; return }
+            if phase == "zotero_cleanup" { downloadPhase="Zotero 附件已核实，清理本次临时文件…"; appendLog(downloadPhase); return }
             if phase == "minimum_reward_required" {
                 downloadPhase="网站最低悬赏 \(object["minimum"] as? Int ?? 0) 分；含费用累计需要 \(object["required_total"] as? Int ?? 0) 分，上限 \(object["point_cap"] as? Int ?? 0) 分。"
                 appendLog(downloadPhase); return
@@ -441,10 +471,13 @@ final class AppModel: ObservableObject {
         case "personal_result":
             downloadPath=object["path"] as? String ?? ""
             downloadTitle=object["title"] as? String ?? ""
+            zoteroResult=object["zotero_item"] as? String ?? ""
             let reused=object["reused"] as? Bool ?? false
             let pages=object["pages"] as? Int ?? 0
             let seconds=object["seconds"] as? Double ?? 0
             downloadPhase=String(format:"%@ · %d 页 · %.2f 秒", reused ? "已有相同文件，未重复保存" : "已保存并核验",pages,seconds)
+            if !zoteroResult.isEmpty { downloadPhase="已导入 Zotero 并核验 PDF · \(pages) 页" }
+            if object["cleanup_pending"] as? Bool == true { downloadPhase += " · 临时文件清理未完成" }
             if object["validation"] as? String == "probably_correct" { downloadPhase += " · 身份较可信，建议复核" }
             appendLog(downloadPhase)
         case "configured":
@@ -533,16 +566,34 @@ final class AppModel: ObservableObject {
     func download() {
         guard requireEmail() else { return }
         guard canDownload else { return }
-        downloadPath=""; downloadTitle=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
-        send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory,"require_contact_email":true])
+        downloadPath=""; downloadTitle=""; zoteroResult=""; zoteroRecoveryPath=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
+        send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory,"require_contact_email":true,
+              "destination_mode":destinationMode,"zotero_target":zoteroTarget,"zotero_collection":zoteroCollectionKey])
+    }
+    var zoteroCollectionKey: String { zoteroTargets.first { $0["id"] == zoteroTarget }?["key"] ?? "" }
+    func connectZotero() {
+        if CommandLine.arguments.contains("--self-test") { return }
+        guard !busy && !zoteroConnecting && engineRunning else { return }
+        zoteroAppPath=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"org.zotero.zotero")?.path ?? ""
+        zoteroConnecting=true; zoteroStatus="正在连接 Zotero…"
+        send(["action":"zotero_probe"])
+    }
+    func openZotero() {
+        guard let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"org.zotero.zotero") else {
+            zoteroStatus="未找到 Zotero，请先安装桌面版。"; return
+        }
+        NSWorkspace.shared.openApplication(at:url, configuration:NSWorkspace.OpenConfiguration()) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline:.now()+2) { self.connectZotero() }
+        }
     }
     func requestDownload(from source: AppModel) {
         guard requireEmail() else { return }
         guard (!busy || ["running","recovering"].contains(state)), loggedIn, let reward=Int(source.requestReward),
               let cap=Int(source.requestCap), let wait=Double(source.requestWait) else { return }
-        source.downloadPath=""; source.downloadTitle=""; source.requestID=""; source.requestReserved=0
+        source.downloadPath=""; source.downloadTitle=""; source.zoteroResult=""; source.zoteroRecoveryPath=""; source.requestID=""; source.requestReserved=0
         source.message=""; source.downloadPhase="等待账号安全交接…"; source.state="downloading"
         send(["action":"queue_request","doi":source.downloadDOI,"destination":source.downloadDirectory,
+              "destination_mode":source.destinationMode,"zotero_target":source.zoteroTarget,"zotero_collection":source.zoteroCollectionKey,
               "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward,"require_contact_email":true])
     }
     func chooseDownloadDirectory() {
@@ -887,7 +938,7 @@ struct PersonalDownloadView: View {
         VStack(alignment:.leading,spacing:22) {
             VStack(alignment:.leading,spacing:8) {
                 Text("求助工作台").font(.system(size:26,weight:.semibold))
-                Text("先检索全文；可选科研通补缺；核验后保存到本地")
+                Text("先检索全文；可选科研通补缺；核验后保存或导入 Zotero")
                     .font(.callout).foregroundStyle(Theme.muted)
             }
             Divider()
@@ -898,7 +949,14 @@ struct PersonalDownloadView: View {
                     .onSubmit { begin() }.disabled(active.busy)
             }
             VStack(alignment:.leading,spacing:8) {
-                Text("保存位置").font(.headline)
+                Text("文献去向").font(.headline)
+                Picker("文献去向",selection:$model.destinationMode) {
+                    Text("保存到本地").tag("local")
+                    Text("导入 Zotero").tag("zotero")
+                }.pickerStyle(.segmented).labelsHidden().disabled(active.busy || model.zoteroConnecting)
+                    .accessibilityIdentifier("destination-mode")
+                    .onChange(of:model.destinationMode) { _, mode in if mode == "zotero" { model.connectZotero() } }
+                if model.destinationMode == "local" {
                 HStack {
                     TextField("绝对路径",text:$model.downloadDirectory).textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("personal-directory-input")
@@ -906,6 +964,22 @@ struct PersonalDownloadView: View {
                 }.disabled(active.busy)
                 Text("支持中文路径；已有文件不会被覆盖。")
                     .font(.caption).foregroundStyle(Theme.muted)
+                } else {
+                    HStack {
+                        Text(model.zoteroStatus).font(.callout).textSelection(.enabled).help(model.zoteroAppPath)
+                        Spacer()
+                        Button("打开 Zotero",action:model.openZotero)
+                        Button("刷新分类",action:model.connectZotero)
+                    }.disabled(active.busy || model.zoteroConnecting)
+                    Picker("我的文库分类",selection:$model.zoteroTarget) {
+                        Text("请选择分类").tag("")
+                        ForEach(model.zoteroTargets, id: \.self) { target in
+                            Text(target["name"] ?? "").tag(target["id"] ?? "")
+                        }
+                    }.disabled(active.busy || model.zoteroConnecting).accessibilityIdentifier("zotero-collection")
+                    Text("确认 Zotero 托管附件后删除临时 PDF；导入失败保留待恢复文件，不另存到下载文件夹。")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+                }
             }
             VStack(alignment:.leading,spacing:12) {
                 Toggle("启用科研通求助",isOn:$model.enableRequest)
@@ -943,7 +1017,7 @@ struct PersonalDownloadView: View {
                         else { model.stop() }
                     }.disabled(active.state != "downloading")
                 } else {
-                    Button(model.enableRequest ? "开始检索 / 继续原帖" : "检索并下载",action:begin).buttonStyle(.borderedProminent)
+                    Button(model.enableRequest ? "开始检索 / 继续原帖" : (model.destinationMode == "zotero" ? "检索并导入" : "检索并下载"),action:begin).buttonStyle(.borderedProminent)
                         .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
                 }
             }
@@ -966,6 +1040,12 @@ struct PersonalDownloadView: View {
                     Button("在 Finder 中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:active.downloadPath)])
                     }
+                    if !active.zoteroResult.isEmpty {
+                        Link("在 Zotero 中查看",destination:URL(string:"zotero://select/library/items/\(active.zoteroResult)")!)
+                    }
+                }
+                if !active.zoteroRecoveryPath.isEmpty {
+                    Button("查看待恢复 PDF") { NSWorkspace.shared.open(URL(fileURLWithPath:active.zoteroRecoveryPath)) }
                 }
                 DisclosureGroup("任务日志") {
                     VStack(alignment:.leading,spacing:6) {
@@ -976,7 +1056,7 @@ struct PersonalDownloadView: View {
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
             Spacer(minLength:0)
-            Text("免费检索最多 90 秒，科研通等待另计。仅保存可核验的 PDF，不自动导入 Zotero；不会绕过访问控制。应用关闭后不继续轮询。")
+            Text("免费检索最多 90 秒，科研通等待另计。仅保存或导入可核验的 PDF；不会绕过访问控制。应用关闭后不继续轮询。")
                 .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
         }.padding(24).frame(minWidth:embedded ? 550 : 620,minHeight:530)
         }
@@ -1066,6 +1146,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["personal_during_help"] = personalModel.canDownload
             checks["request_default_off"] = !personalModel.enableRequest
             checks["automatic_reward_default_off"] = !personalModel.requestAutoReward
+            checks["local_destination_default"] = personalModel.destinationMode == "local"
+            personalModel.destinationMode="zotero"
+            checks["zotero_requires_collection"] = !personalModel.canDownload
+            personalModel.receive(["type":"zotero_targets","version":"9.0.6","targets":[["id":"C99","key":"TESTKEY1","name":"测试 / 子分类"]]])
+            personalModel.zoteroTarget="C99"
+            checks["zotero_collection_enables_start"] = personalModel.canDownload && personalModel.zoteroCollectionKey == "TESTKEY1"
+            personalModel.destinationMode="local"
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
             let configTest=AppModel(launch:false), configPeer=AppModel(launch:false,personal:true)
@@ -1138,13 +1225,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 window.contentView=NSHostingView(rootView:ProviderSettingsView(model:model))
                 window.setContentSize(NSSize(width:600,height:530))
             }
-            if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" {
+            if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" || scene == "zotero" {
                 // Render the personal surface in the test window, without real requests.
                 model.showingRequest=true
                 if scene == "personal-result" {
                     personalModel.state="download_complete"
                     personalModel.receive(["type":"personal_result","path":"/Users/example/Downloads/论文资料/10.1234_example.pdf","title":"Example Research Article — 界面自检数据","pages":12,"seconds":8.25,"validation":"verified"])
                 }
+                if scene == "zotero" { personalModel.destinationMode="zotero" }
                 if scene == "request" || scene == "request-compact" || scene == "request-dark" {
                     personalModel.enableRequest=true
                     model.receive(["type":"state","state":"downloading","logged_in":true,"account":"DEMO"])

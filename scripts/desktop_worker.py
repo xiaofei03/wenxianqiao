@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, urljoin, parse_qs
 import assist_bot as bot
 import personal_download
 import request_download
+import zotero_bridge
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
@@ -401,21 +402,36 @@ class DesktopWorker:
                     self.run_scheduler = None
         elif action == 'reconcile':
             self.check_pending()
+        elif action == 'zotero_probe':
+            try:
+                info = zotero_bridge.Client().probe()
+                self.emit('zotero_targets', version=info['version'], targets=info['targets'])
+            except personal_download.DownloadError as exc:
+                self.emit('zotero_targets', reason=str(exc), targets=[])
+            except Exception:
+                self.emit('zotero_targets', reason='zotero_api_required', targets=[])
         elif action == 'personal_download':
             # The UI launches a separate engine/data root for this operation.
             # No account, upload authority, sharing license or ledger is needed.
             self.status('downloading')
             try:
-                if command.get('enable_request') is True:
-                    result = request_download.download(
-                        self.root, command.get('doi'), command.get('destination'),
-                        self.request_stop if self.request_scope else self.requested_stop, self.site, self.owner, command,
-                        progress=lambda phase, **facts: self.emit('download_progress', phase=phase, **facts))
+                mode = command.get('destination_mode', 'local')
+                if mode not in ('local', 'zotero'):
+                    raise personal_download.DownloadError('invalid_destination_mode')
+                stop = self.request_stop if self.request_scope else self.requested_stop
+                progress = lambda phase, **facts: self.emit('download_progress', phase=phase, **facts)
+                def acquire(folder):
+                    if command.get('enable_request') is True:
+                        return request_download.download(self.root, command.get('doi'), str(folder),
+                            stop, self.site, self.owner, command, progress=progress)
+                    return personal_download.download(
+                        Path(folder) / 'cache' if mode == 'zotero' else self.root / 'downloads',
+                        command.get('doi'), str(folder), stop, progress=progress)
+                if mode == 'zotero':
+                    result = zotero_bridge.deliver(self.root, command, stop, acquire, progress)
                 else:
-                    result = personal_download.download(
-                        self.root / 'downloads', command.get('doi'), command.get('destination'),
-                        self.requested_stop,
-                        progress=lambda phase: self.emit('download_progress', phase=phase))
+                    result = acquire(command.get('destination'))
+                result.pop('_metadata', None)
                 self.status('download_complete')
                 self.emit('personal_result', **result)
             except personal_download.DownloadError as exc:

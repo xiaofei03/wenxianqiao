@@ -12,11 +12,11 @@ Initial target: this user's Apple Silicon Mac. Other OS builds are not yet promi
 
 ## Product Purpose
 
-An independently executable desktop app around the helping engine, not a Zotero
-downloader and not an AI agent. User controls credentials, upload authority, duration
+An independently executable desktop app around the helping engine, with optional
+personal Zotero import and no AI dependency. User controls credentials, upload authority, duration
 and count. Accurate state and safe stopping matter more than promising earnings.
 The DOI-download workbench saves verified PDFs to a user-chosen local
-directory, without an AbleSci login or any upload. Its worker and records are
+directory OR imports into a selected personal Zotero collection, without an AbleSci login or any upload. Its worker and records are
 isolated from helping; both surfaces share in-memory provider configuration.
 Both workbenches occupy the same main window with a persistent non-scrolling
 sidebar. Navigation changes only the right pane, preserving engine and form state.
