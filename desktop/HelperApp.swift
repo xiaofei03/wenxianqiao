@@ -210,6 +210,7 @@ final class AppModel: ObservableObject {
     @Published var requestFast = true
     @Published var requestID = ""
     @Published var requestReserved = 0
+    @Published var requestHandoff = false
     weak var providerPeer: AppModel?
     private var process: Process?
     private var input: Pipe?
@@ -230,7 +231,7 @@ final class AppModel: ObservableObject {
         } else { dataRoot = personal ? standard.appendingPathComponent("Personal Downloads",isDirectory:true) : standard }
         if launch { startEngine() }
     }
-    var busy: Bool { ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
+    var busy: Bool { requestHandoff || ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
     var canConfigure: Bool { !busy && providerPeer?.busy != true && state != "engine_exited" }
     var emailValid: Bool { contactEmail.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil }
     var canDownload: Bool { !busy && state != "engine_exited" && !downloadDOI.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && !downloadDirectory.isEmpty }
@@ -307,7 +308,15 @@ final class AppModel: ObservableObject {
     }
     private func protocolError() { message=reasonLabel("protocol_error"); stop() }
     func receive(_ object: [String:Any]) {
+        if object["scope"] as? String == "request", !isPersonal {
+            var routed=object; routed.removeValue(forKey:"scope")
+            providerPeer?.receive(routed)
+            return
+        }
         switch object["type"] as? String {
+        case "request_handoff":
+            requestHandoff=object["paused"] as? Bool ?? false
+            appendLog(requestHandoff ? "应助暂停：账号交由求助使用，保留原队列及限额。" : "求助已交还账号；应助仅在原期限和剩余额度内继续。")
         case "hello":
             if object["protocol"] as? Int != 1 { protocolError(); return }
             seenHello=true
@@ -369,7 +378,9 @@ final class AppModel: ObservableObject {
                 if let value=event[key] { parts.append(logValue(key,value)) }
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
-        case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
+        case "error":
+            message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
+            if isPersonal && state == "downloading" { state="download_failed" }
         case "checkin":
             let status=object["status"] as? String ?? ""
             checkinStatus=status
@@ -457,11 +468,11 @@ final class AppModel: ObservableObject {
     }
     func requestDownload(from source: AppModel) {
         guard requireEmail() else { return }
-        guard !busy, loggedIn, let reward=Int(source.requestReward),
+        guard (!busy || ["running","recovering"].contains(state)), loggedIn, let reward=Int(source.requestReward),
               let cap=Int(source.requestCap), let wait=Double(source.requestWait) else { return }
-        downloadPath=""; downloadTitle=""; requestID=""; requestReserved=0
-        message=""; downloadPhase="正在准备检索…"; state="downloading"
-        send(["action":"personal_download","doi":source.downloadDOI,"destination":source.downloadDirectory,
+        source.downloadPath=""; source.downloadTitle=""; source.requestID=""; source.requestReserved=0
+        source.message=""; source.downloadPhase="等待账号安全交接…"; source.state="downloading"
+        send(["action":"queue_request","doi":source.downloadDOI,"destination":source.downloadDirectory,
               "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"require_contact_email":true])
     }
     func chooseDownloadDirectory() {
@@ -781,13 +792,13 @@ struct PersonalDownloadView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
     var embedded = false
-    var active: AppModel { model.enableRequest ? accountModel : model }
+    var active: AppModel { model }
     var requestValid: Bool {
         guard let reward=Int(model.requestReward), let cap=Int(model.requestCap),
               let wait=Double(model.requestWait) else { return false }
         return reward >= 10 && cap >= reward && cap <= 10000 && wait.isFinite && wait > 0 && wait <= 1440
     }
-    var canBegin: Bool { model.canDownload && (!model.enableRequest || (accountModel.loggedIn && !accountModel.busy && requestValid)) }
+    var canBegin: Bool { model.canDownload && (!model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) && requestValid)) }
     func begin() { if canBegin { if model.enableRequest { accountModel.requestDownload(from:model) } else { model.download() } } }
     var body: some View {
         ScrollView {
@@ -830,8 +841,8 @@ struct PersonalDownloadView: View {
                     Text("点击开始即授权本篇按上述悬赏发帖及下载。默认等待 5 分钟，每 15 秒查询；停止或超时不撤帖，再次开始检查原帖。不自动采纳或驳回附件。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
-                    if accountModel.busy && accountModel.state != "downloading" {
-                        Text("账号正在执行其他任务。请等待其结束或安全停止后再启动求助。").font(.caption).foregroundStyle(Theme.muted)
+                    if accountModel.runActive {
+                        Text("开始求助后，应助将在安全节点暂停；求助结束后按原剩余额度与截止时间继续。").font(.caption).foregroundStyle(Theme.muted)
                     }
                 } else {
                     Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
@@ -843,7 +854,10 @@ struct PersonalDownloadView: View {
                 }
                 Spacer()
                 if active.state == "downloading" || active.state == "stopping" {
-                    Button("停止本次任务",action:active.stop).disabled(active.state != "downloading")
+                    Button("停止本次任务") {
+                        if model.enableRequest { accountModel.send(["action":"stop_request"]) }
+                        else { model.stop() }
+                    }.disabled(active.state != "downloading")
                 } else {
                     Button(model.enableRequest ? "开始检索 / 继续原帖" : "检索并下载",action:begin).buttonStyle(.borderedProminent)
                         .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
@@ -961,6 +975,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["request_default_off"] = !personalModel.enableRequest
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
+            model.loggedIn=true
+            personalModel.enableRequest=true
+            checks["request_editable_during_help"] = requestView.canBegin && !requestView.active.busy
+            model.receive(["type":"state","scope":"request","state":"downloading","logged_in":true,"account":"ME"])
+            checks["request_state_isolated"] = model.state == "running" && personalModel.state == "downloading"
+            let previousLogs=model.logs.count
+            model.receive(["type":"log","scope":"request","event":["stage":"site_request"]])
+            checks["request_logs_isolated"] = model.logs.count == previousLogs
+            personalModel.state="signed_out"; personalModel.enableRequest=false; model.loggedIn=false
             personalModel.requestCap="9"
             checks["request_bad_budget_rejected"] = !requestView.requestValid
             personalModel.requestCap="50"

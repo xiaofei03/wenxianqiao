@@ -56,9 +56,15 @@ class DesktopWorker:
         self.checkin_immediate = threading.Event()
         self.points = AccountPoints()
         self.session_expired = False
+        self.pending_request = queue.Queue(maxsize=1)
+        self.request_stop = threading.Event()
+        self.request_scope = False
+        self.request_pending = threading.Event()
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)
+        if self.request_scope:
+            event.setdefault('scope', 'request')
         with self.output_lock:
             if self.emit_callback:
                 self.emit_callback(event)
@@ -66,7 +72,8 @@ class DesktopWorker:
                 print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def status(self, state, reason=None):
-        self.state = state
+        if not self.request_scope:
+            self.state = state
         self.log(dict(at=time.time(), stage='worker_state', status=state, reason=reason))
         self.emit('state', state=state, reason=reason, account=self.owner,
                   logged_in=self.site is not None, data_dir=str(self.root))
@@ -275,6 +282,7 @@ class DesktopWorker:
         next_reconcile = 0.0
         def maintenance():
             nonlocal next_reconcile
+            self.service_request()
             self.maintenance_tick()
             if live:
                 next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
@@ -283,6 +291,7 @@ class DesktopWorker:
         failures = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
+            self.service_request()
             self.maintenance_tick()
             remaining = cap - (self.attempts() - initial)
             if live and remaining <= 0:
@@ -329,6 +338,33 @@ class DesktopWorker:
     def has_uncertain(self):
         return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed','upload_quarantined') LIMIT 1").fetchone())
 
+    def service_request(self):
+        """Cooperative account handoff; never interrupts a site write or resets run limits."""
+        try:
+            command = self.pending_request.get_nowait()
+        except queue.Empty:
+            return
+        self.emit('request_handoff', paused=True)
+        self.request_scope = True
+        try:
+            if self.request_stop.is_set() or self.closing.is_set() or bot.STOP.is_set():
+                self.status('download_failed', 'requested')
+            else:
+                self.dispatch(command)
+        except Exception as exc:
+            if any(s in str(exc) for s in ('login', 'verification', 'challenge')):
+                self.session_expired = True
+                self.requested_stop.set()
+                self.emit('session_expired', scope='help')
+            self.status('download_failed', str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__)
+        finally:
+            command.clear()
+            self.request_scope = False
+            self.request_pending.clear()
+            if self.requested_stop.is_set():
+                bot.STOP.set()
+            self.emit('request_handoff', paused=False)
+
     def check_pending(self):
         if not self.site or not self.ledger:
             raise bot.Halt('login_required')
@@ -373,7 +409,7 @@ class DesktopWorker:
                 if command.get('enable_request') is True:
                     result = request_download.download(
                         self.root, command.get('doi'), command.get('destination'),
-                        self.requested_stop, self.site, self.owner, command,
+                        self.request_stop if self.request_scope else self.requested_stop, self.site, self.owner, command,
                         progress=lambda phase, **facts: self.emit('download_progress', phase=phase, **facts))
                 else:
                     result = personal_download.download(
@@ -383,6 +419,10 @@ class DesktopWorker:
                 self.status('download_complete')
                 self.emit('personal_result', **result)
             except personal_download.DownloadError as exc:
+                if self.request_scope and any(s in str(exc) for s in ('login', 'verification', 'challenge')):
+                    self.session_expired = True
+                    self.requested_stop.set()
+                    self.emit('session_expired', scope='help')
                 self.status('download_failed', str(exc))
             except OSError:
                 self.status('download_failed', 'download_filesystem_error')
@@ -409,6 +449,17 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
+        if command.get('action') == 'stop_request':
+            self.request_stop.set()
+            return
+        if command.get('action') == 'queue_request':
+            if self.closing.is_set() or self.request_pending.is_set() or (self.busy.is_set() and self.state not in ('running', 'recovering')):
+                self.emit('error', scope='request', reason='worker_busy')
+                return
+            self.request_stop.clear()
+            self.request_pending.set()
+            self.pending_request.put_nowait(dict(command, action='personal_download', enable_request=True))
+            return
         if command.get('action') == 'auto_checkin':
             if type(command.get('enabled')) is not bool:
                 self.emit('error', reason='invalid_command')
@@ -422,11 +473,18 @@ class DesktopWorker:
             if command['action'] == 'shutdown':
                 self.closing.set()
             self.requested_stop.set()
+            if command['action'] == 'shutdown':
+                self.request_stop.set()
+            elif self.request_scope:
+                # Stop the helping run after the independent request returns.
+                self.emit('state', scope='help', state='stopping', account=self.owner,
+                          logged_in=self.site is not None)
+                return
             if self.busy.is_set():
                 self.status('stopping')
             bot.STOP.set()
             return
-        if self.busy.is_set() or self.closing.is_set():
+        if self.busy.is_set() or self.closing.is_set() or self.request_pending.is_set():
             self.emit('error', reason='worker_busy')
             return
         bot.STOP.clear()
@@ -444,6 +502,7 @@ class DesktopWorker:
                 try:
                     command = self.commands.get(timeout=.2)
                 except queue.Empty:
+                    self.service_request()
                     self.maintenance_tick()
                     continue
                 try:

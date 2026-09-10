@@ -82,13 +82,15 @@ class PointsTests(unittest.TestCase):
         poll=AccountPoints(); site=Mock(); emit=Mock()
         site.call.side_effect=['<span id="point-has">20</span>',
             table([('A','待审核',10)], '<a href="/my/assist-give?page=2">下页</a>'),
+            '<span id="point-has">20</span>',
             table([('A','待审核',10),('B','待审核',30)])]
         with patch('account_points.time.monotonic',return_value=100): poll.tick(site,emit)
         with patch('account_points.time.monotonic',return_value=101): poll.tick(site,emit)
         self.assertEqual(emit.call_count,1)
-        with patch('account_points.time.monotonic',return_value=110): poll.tick(site,emit)
+        with patch('account_points.time.monotonic',return_value=104): poll.tick(site,emit)
         self.assertEqual(site.call.call_count,2)
         with patch('account_points.time.monotonic',return_value=116): poll.tick(site,emit)
+        with patch('account_points.time.monotonic',return_value=117): poll.tick(site,emit)
         emit.assert_called_with('points',field='pending',value=40,ok=True)
 
     def test_failure_not_zero_or_stop(self):
