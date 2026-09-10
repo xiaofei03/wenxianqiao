@@ -144,11 +144,51 @@ def scan_page(html):
                   else 1 if 'elsevier' in r.get('publisher_hint', '').lower() else 2)
 
 
+def note_reason(note, title=''):
+    text = (title + ' ' + note).lower()
+    if any(w in text for w in ('补充材料', 'supplement', 'supporting information')):
+        return 'skip_supplement'
+    if any(w in text for w in ('禁止应助', '应助此贴', 'do not upload')):
+        return 'skip_restricted'
+    if any(w in note.lower() for w in ('版本', '正式版', '作者稿', 'accepted manuscript', 'published version', 'version of record')):
+        return 'skip_version_request'
+    remaining = re.sub(r'[\s，。！!?,.？；;:：、～~🙏👍😊]+', '', note.lower())
+    phrases = ('非常感谢', '感谢帮助', '谢谢大家', '谢谢', '感谢', '辛苦了', '麻烦了',
+               '感谢大佬', '谢谢大佬', '感谢老师', '谢谢老师', '谢谢各位', '万分感谢',
+               '不胜感激', '感激不尽', '谢谢您', '感谢您', '麻烦您', '劳烦', '求助',
+               '完整全文', '完整的', '完整', '电子版', '提供', '一份', '这篇', '的全文',
+               '麻烦帮忙下载', '请帮忙下载', '帮忙下载', '麻烦提供', '请提供', '求助全文',
+               '需要全文', '求全文', '需要', '全文', '下载', '正文', '论文', '文献',
+               '麻烦', '帮忙', '帮我', '请', '求',
+               'thankyouverymuch', 'manythanks', 'thankyou', 'thanks', 'please',
+               'kindly', 'helpme', 'help', 'download', 'thepaper', 'thearticle',
+               'ineed', 'couldyou', 'provide', 'thefullarticle', 'fullarticle', 'completearticle',
+               'full-text', 'fulltext', 'pdf')
+    for phrase in sorted(phrases, key=len, reverse=True):
+        remaining = remaining.replace(phrase, '')
+    return 'skip_note_review' if remaining else None
+
+
+def skip_reason(item, own_id):
+    if item.get('state') != 'waiting':
+        return item.get('inactive_reason', 'skip_inactive_unknown')
+    if not all(item.get(k) for k in ('doi','title','owner')):
+        return 'skip_missing_info'
+    if item['owner'] == own_id:
+        return 'skip_own_request'
+    if item.get('special'):
+        return item.get('special_reason') or 'skip_note_review'
+    return None
+
+
 def detail_page(html, expected_id):
     from paper_core import doi_normalize
     root = Page(html).root
     badge = one(root.all('span', 'assist-badge'))
     state = 'waiting' if 'assist-badge-waiting' in badge.attrs.get('class', '').split() else 'closed_or_uploaded'
+    badge_text = badge.text().strip()
+    inactive_reason = ('skip_closed' if badge_text in ('已关闭','已完结','已取消') else
+                       'skip_answered' if badge_text in ('待确认','已应助','已采纳') else 'skip_inactive_unknown')
     identity = one(root.all('input', 'assist-id-val')).attrs.get('value')
     if identity != expected_id:
         raise Halt('request_id_mismatch')
@@ -181,12 +221,13 @@ def detail_page(html, expected_id):
     note = ' '.join(cells['备注'].text().split()) if '备注' in cells else ''
     # Do not interpret arbitrary user notes as executable instructions or assume
     # they request the ordinary article. Supplements and notices are not articles.
-    special = bool(note) or any(w in title_cell.text().lower() for w in
-                              ('补充材料', 'supplement', '应助此贴', '禁止应助')) if title_cell else True
+    special_reason = note_reason(note, title_cell.text()) if title_cell else 'skip_missing_info'
+    special = special_reason is not None
     token = next((n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token'), None)
     return dict(id=expected_id, title=title, doi=doi, owner=owner, state=state,
                 doi_input_repaired=doi_input_repaired,
                 special=special, csrf=token,
+                special_reason=special_reason, inactive_reason=inactive_reason, badge_text=badge_text[:80],
                 upload_form='new ss.SimpleUpload' in html and '/assist/upload-request' in html,
                 login_required='need-login-tips' in html)
 
@@ -215,8 +256,7 @@ def scan_filtered(site, publishers):
 
 
 def eligible(item, own_id):
-    return (item['state'] == 'waiting' and item['doi'] and item['title'] and
-            item['owner'] and item['owner'] != own_id and not item['special'])
+    return skip_reason(item, own_id) is None
 
 
 def upload_observation(html, owner, filename):
@@ -888,8 +928,9 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed', 'upload_quarantined'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
-    if not eligible(current, own_id) or current['doi'] != artifact['doi']:
-        ledger.save(ident, 'request_no_longer_eligible', item)
+    reason = skip_reason(current, own_id)
+    if reason or current['doi'] != artifact['doi']:
+        ledger.save(ident, reason or 'request_no_longer_eligible', current)
         return
     if norm(current['title']) != norm(artifact['metadata']['title']):
         ledger.save(ident, 'title_mismatch', item)
@@ -1041,10 +1082,21 @@ def process_candidates(site, ledger, candidates, end, args):
             if not entries:
                 return
             entry = entries.popleft()
+            previous = ledger.state(entry['id'])
+            # Preserve explicit CLI retry candidates; only discard terminal work
+            # that became stale after it entered this batch.
+            if previous and (previous[0].startswith('skip') or previous[0] in (
+                    'uploaded', 'posting_uncertain', 'submitted_unconfirmed',
+                    'superseded_unconfirmed', 'upload_quarantined', 'request_no_longer_eligible')):
+                continue
             started = time.monotonic()
             item = site.detail(entry['id'])
             if not eligible(item, args.own_user_id):
-                ledger.save(item['id'], 'skipped', item)
+                reason = skip_reason(item, args.own_user_id)
+                ledger.save(item['id'], reason, item)
+                if scheduler:
+                    scheduler.invalidate(item['id'])
+                progress('pdf_result', request_id=item['id'], result=reason)
                 continue
             doi_key = item['doi'].lower()
             if doi_key in active_dois:

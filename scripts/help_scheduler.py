@@ -82,6 +82,11 @@ class Scheduler:
                 self.turn += 1
         return chosen
 
+    def invalidate(self, ident):
+        """A detail-confirmed rejection removes both queued copies immediately."""
+        self.new.pop(ident, None)
+        self.old.pop(ident, None)
+
     def cached_failure(self, doi):
         key = doi.lower()
         entry = self.negative.get(key)

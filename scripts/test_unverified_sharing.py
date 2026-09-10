@@ -54,6 +54,14 @@ class UnverifiedSharingTests(unittest.TestCase):
         result, _, _ = self.lookup(True, bad=True)
         self.assertEqual(result['status'], 'identity_or_size_needs_review')
 
+    def test_conditional_license_is_skipped_only_in_opt_in_mode(self):
+        self.meta['licenses'] = [{'URL':'https://creativecommons.org/licenses/by-nc/4.0/',
+                                 'content-version':'vor','start':{'date-parts':[[2020,1,1]]}}]
+        self.assertEqual(self.lookup(False)[0]['status'], 'license_conditional')
+        result=self.lookup(True)[0]
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['license_status'], 'not_checked')
+
     def test_metadata_failure_is_not_success(self):
         with patch('paper_core.cached_crossref', side_effect=TimeoutError):
             result = resolve(self.temp.name, self.meta['doi'], unverified_sharing=True)

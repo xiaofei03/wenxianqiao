@@ -72,7 +72,11 @@ func stateLabel(_ value: String) -> String {
      "license_metadata_invalid":"许可信息异常", "metadata_lookup_failed":"文献元数据查询失败",
      "license_metadata_allowed":"元数据许可符合",
      "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
-     "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
+     "skipped":"已跳过（旧记录）", "skip_closed":"求助已关闭", "skip_answered":"已有应助",
+     "skip_inactive_unknown":"已非求助中（状态未细分）", "skip_supplement":"需要补充材料",
+     "skip_version_request":"指定版本待核对", "skip_note_review":"备注待核对",
+     "skip_missing_info":"求助信息缺失", "skip_own_request":"自己的求助", "skip_restricted":"禁止自动应助",
+     "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
      "request_no_longer_eligible":"求助已变化", "title_mismatch":"题名不一致",
      "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? value
 }
