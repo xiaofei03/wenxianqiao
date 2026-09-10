@@ -187,6 +187,9 @@ final class AppModel: ObservableObject {
     @Published var started: Date?
     @Published var stopped: Date?
     @Published var showSettings = false
+    @Published private(set) var allowUnverifiedSharing = false
+    @Published var showSharingWarning = false
+    private var sharingConfirmationPending = false
     @Published var terminating = false
     @Published var downloadDOI = ""
     @Published var downloadDirectory = FileManager.default.urls(for:.downloadsDirectory,in:.userDomainMask)[0].path
@@ -409,8 +412,18 @@ final class AppModel: ObservableObject {
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
         state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
-        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":true])
+        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":allowUnverifiedSharing])
     }
+    func requestSharingChange(_ enabled: Bool) {
+        guard !busy else { return }
+        if enabled { sharingConfirmationPending=true; showSharingWarning=true }
+        else { allowUnverifiedSharing=false; sharingConfirmationPending=false; showSharingWarning=false }
+    }
+    func confirmSharingRisk() {
+        guard !busy, sharingConfirmationPending else { return }
+        allowUnverifiedSharing=true; sharingConfirmationPending=false; showSharingWarning=false
+    }
+    func cancelSharingRisk() { sharingConfirmationPending=false; showSharingWarning=false }
     func stop() {
         state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
         send(["action":"stop"])
@@ -519,7 +532,7 @@ struct ContentView: View {
                     VStack(spacing:12) {
                         Image(systemName:"doc.text.magnifyingglass").font(.system(size:32)).foregroundStyle(.secondary)
                         Text("还没有处理记录").font(.headline)
-                        Text("登录后启动一轮任务。测试版核验PDF后尝试上传，\n不核查分享许可。")
+                        Text("登录后启动一轮任务。核验文献身份与完整性，\n按本轮许可设置决定是否上传。")
                             .multilineTextAlignment(.center).foregroundStyle(Theme.muted)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
@@ -564,7 +577,7 @@ struct ContentView: View {
                     }
                 } label: { Text("实时日志").font(.headline) }
                 .padding(16).accessibilityIdentifier("runtime-log")
-                Text("测试模式：不核查分享许可。上传成功不等于被采纳或获得积分。")
+                Text(model.allowUnverifiedSharing ? "已允许上传未核查许可文件。上传成功不等于被采纳或获得积分。" : "仅上传已核实分享许可的文件。上传成功不等于被采纳或获得积分。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
             }
@@ -573,6 +586,12 @@ struct ContentView: View {
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
+        .alert("允许上传未核查许可文件？",isPresented:$model.showSharingWarning) {
+            Button("取消",role:.cancel) { model.cancelSharingRisk() }
+            Button("我已了解并承担风险，开启") { model.confirmSharingRisk() }
+        } message: {
+            Text("开启后，程序将跳过分享许可查询，可能上传尚未确认获得分享授权的PDF。能够下载不代表可以再次分享。请自行确认分享行为符合适用许可和平台要求，并承担相应责任与风险。\n\n仍核验文献身份、完整性与可读性；身份无法确认时不上传。此设置仅在当前会话有效，重启后恢复关闭。")
+        }
     }
     func pointsRow(_ title:String,value:Int?,field:String) -> some View {
         HStack {
@@ -634,6 +653,10 @@ struct ContentView: View {
                         }
                     }.help(model.checkinMessage + "。每日北京时间08:00检查；保持运行和登录，唤醒后补查。")
                     Text("本轮任务").font(.headline).padding(.top,6)
+                    Toggle("允许上传未核查许可文件",isOn:Binding(
+                        get:{model.allowUnverifiedSharing},set:{model.requestSharingChange($0)}))
+                        .font(.callout).disabled(model.busy)
+                        .accessibilityIdentifier("unverified-sharing-toggle")
                     HStack {
                         Text("运行时长")
                         TextField("15",text:$model.minutesText).accessibilityLabel("运行时长，分钟")
@@ -737,7 +760,7 @@ struct ProviderSettingsView: View {
                 SecureField("OpenAlex API key（选填）",text:$model.openAlex)
                 SecureField("Elsevier API key（选填）",text:$model.elsevier)
             }.textFieldStyle(.roundedBorder)
-            Text("此测试版跳过分享许可核查，保留PDF身份与完整性核验。API访问权限不代表分享授权。")
+            Text("分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。")
                 .font(.caption).foregroundStyle(Theme.muted)
             if !model.emailValid { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
                 .font(.caption).foregroundStyle(.red) }
@@ -891,6 +914,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var checks:[String:Bool]=[:]
             checks["packaged_engine_started"] = model.state == "signed_out"
             checks["auto_checkin_default_enabled"] = model.autoCheckin
+            checks["sharing_default_off"] = !model.allowUnverifiedSharing
+            model.requestSharingChange(true)
+            checks["sharing_requires_confirmation"] = model.showSharingWarning && !model.allowUnverifiedSharing
+            model.cancelSharingRisk()
+            model.confirmSharingRisk()
+            checks["sharing_cancel_stays_off"] = !model.allowUnverifiedSharing
+            model.requestSharingChange(true)
+            model.showSharingWarning=false // Native alerts dismiss before invoking button actions.
+            model.confirmSharingRisk()
+            checks["sharing_confirm_enables"] = model.allowUnverifiedSharing
+            model.state="running"
+            model.requestSharingChange(false)
+            checks["sharing_running_immutable"] = model.allowUnverifiedSharing
+            model.state="signed_out"
+            model.requestSharingChange(false)
+            checks["sharing_disable_without_prompt"] = !model.allowUnverifiedSharing && !model.showSharingWarning
             let windowCount=NSApp.windows.count
             personalModel.downloadDOI="10.1234/navigation"
             model.state="running"
