@@ -41,7 +41,8 @@ class LookupEfficiencyTests(unittest.TestCase):
             self.assertEqual(query.call_count,4)
 
     def test_failed_metadata_not_cached_or_classified_as_no_permission(self):
-        with tempfile.TemporaryDirectory() as folder, patch('paper_core.crossref',side_effect=TimeoutError('private-url')):
+        with tempfile.TemporaryDirectory() as folder, patch('paper_core.crossref',side_effect=TimeoutError('private-url')), \
+             patch('paper_core.fallback_metadata',side_effect=TimeoutError('private-url')):
             result=bot.resolve(folder,'10.1234/test',25)
             self.assertEqual(result['status'],'metadata_lookup_failed')
             self.assertEqual(result['reason'],'TimeoutError')

@@ -102,7 +102,7 @@ class DesktopWorker:
             artifact = record.get('artifact', {})
             jobs.append(dict(id=ident, state=state, title=str(item.get('title', ''))[:180],
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
-                             reason=str(artifact.get('reason', ''))[:200]))
+                             reason=str(artifact.get('reason', ''))[:1200]))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,

@@ -6,7 +6,7 @@ Network deadlines are cooperative: DNS/one blocking socket read may overrun them
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import getpass
 import hashlib
 from html.parser import HTMLParser
@@ -236,7 +236,7 @@ class FreeSources:
                     error_code = str(error.get('error-code', error.get('statusCode', '')))
                     if re.fullmatch(r'[A-Z_0-9-]{1,60}', error_code): detail['provider_error_code'] = error_code
                 except Exception: pass
-            events.append(dict(source=source, status=reason, http_status=code, host=host, **detail,
+            events.append(dict(source=source, status=reason, http_status=code, host=host, phase='pdf' if pdf else 'discovery', **detail,
                                error_type=type(e).__name__, reason_type=type(getattr(e, 'reason', None)).__name__,
                                seconds=round(time.monotonic()-start, 3)))
             return None
@@ -256,6 +256,8 @@ class FreeSources:
             if cfg['openalex_api_key']: headers['Authorization'] = 'Bearer '+cfg['openalex_api_key']
         elif source == 'unpaywall':
             url = 'https://api.unpaywall.org/v2/' + quoted + '?' + urlparse.urlencode({'email':cfg['email']})
+        elif source == 'semantic_scholar':
+            url = 'https://api.semanticscholar.org/graph/v1/paper/DOI:'+quoted+'?fields=externalIds,openAccessPdf'
         else: url = meta['url']
         result = self.fetch(source, url, headers, deadline, events)
         if not result: return candidates, events
@@ -271,6 +273,11 @@ class FreeSources:
                     candidates.append(dict(source=source, url=urlparse.urljoin(final, v['citation_pdf_url']), version='unknown'))
             else:
                 record = json.loads(data)
+                if source == 'semantic_scholar':
+                    if identity((record.get('externalIds') or {}).get('DOI')) != doi:
+                        raise ValueError('identity_mismatch')
+                    pdf = (record.get('openAccessPdf') or {}).get('url')
+                    return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), [dict(source=source,status='candidates',count=int(bool(pdf)))]
                 if identity(record.get('doi')) != doi: raise ValueError('identity_mismatch')
                 locations = (record.get('locations', []) if source == 'openalex' else
                              [record.get('best_oa_location')] + record.get('oa_locations', []))
@@ -292,7 +299,8 @@ class FreeSources:
     def acquire(self, meta):
         from paper_core import validate_pdf
         start = time.monotonic(); deadline = start + self.seconds
-        events, candidates = [], []
+        from lookup_evidence import EvidenceEvents
+        events, candidates = EvidenceEvents(self.root.parent), []
         # Cached bytes still pass the same identity/version checks on every reuse.
         doi_dir = self.root / hashlib.sha256(meta['doi'].encode()).hexdigest()[:20]
         doi_dir.mkdir(exist_ok=True)
@@ -326,38 +334,32 @@ class FreeSources:
                                    urlparse.quote(meta['doi'],safe='/'), version='publishedVersion'))
         # Prefer reported publisher versions; never change PDF identity gates for a repository copy.
         candidates.sort(key=lambda c: c['version'] != 'publishedVersion')
+        events.append(dict(source='publisher', status='candidates', count=len(candidates)))
+        discovery_pool = ThreadPoolExecutor(max_workers=4)
+        discovery_deadline = min(deadline, time.monotonic()+8)
+        discovery_jobs = [discovery_pool.submit(self.provider, source, meta, discovery_deadline)
+                          for source in ('unpaywall','openalex','publisher_metadata','semantic_scholar')]
         def ordered_candidates():
             yield from candidates
-            discovery_deadline = min(deadline, time.monotonic()+8)
             discovered = []
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(self.provider, s, meta, discovery_deadline)
-                           for s in ('unpaywall', 'openalex')]
-                for f in futures:
-                    found, records = f.result(); discovered.extend(found); events.extend(records)
-            discovered.sort(key=lambda c: c['version'] != 'publishedVersion')
             visited_pmc = set()
-            for c in discovered:
-                if c['source'] == 'pmc_cloud':
-                    if c['pmcid'] in visited_pmc:
-                        continue
-                    visited_pmc.add(c['pmcid'])
-                    from pmc_cloud import candidates as from_pmc
-                    yield from from_pmc(self.fetch, c['pmcid'], meta, deadline, events)
-                else:
-                    yield c
-            # A slow publisher HTML page must not delay an already known PDF.
-            if time.monotonic() < deadline:
-                found, records = self.provider('publisher_metadata', meta, min(deadline,time.monotonic()+12))
+            for future in as_completed(discovery_jobs):
+                found, records = future.result()
                 events.extend(records)
-                yield from found
-        seen = set()
-        for c in ordered_candidates():
-            if time.monotonic() >= deadline or len(seen) >= 6: break
-            try: url = public_url(c['url'])
-            except ValueError: continue
-            if url in seen: continue
-            seen.add(url)
+                for c in found:
+                    if c['source'] == 'pmc_cloud':
+                        if c['pmcid'] in visited_pmc:
+                            continue
+                        visited_pmc.add(c['pmcid'])
+                        from pmc_cloud import candidates as from_pmc
+                        yield from from_pmc(self.fetch, c['pmcid'], meta, deadline, events)
+                    else:
+                        yield c
+        winner = []
+        def attempt(c):
+            if winner:
+                return None
+            url = c['url']
             headers = {'Accept':'application/pdf'}
             if c['source'] == 'elsevier_api':
                 headers['X-ELS-APIKey'] = self.config['elsevier_api_key']
@@ -367,17 +369,17 @@ class FreeSources:
                 result = download_pdf(self, c, deadline, events)
             else:
                 result = self.fetch(c['source'], url, headers, min(deadline, time.monotonic()+12), events, pdf=True)
-            if not result: continue
+            if not result: return None
             data, final = result
             if c.get('expected_md5') and hashlib.md5(data).hexdigest() != c['expected_md5']:
-                events.append(dict(source=c['source'], status='checksum_mismatch')); continue
+                events.append(dict(source=c['source'], status='checksum_mismatch')); return None
             if not data.startswith(b'%PDF-'):
-                events.append(dict(source=c['source'], status='not_pdf')); continue
-            path = doi_dir / (hashlib.sha256(data).hexdigest()[:20] + '.pdf')
+                events.append(dict(source=c['source'], status='not_pdf')); return None
+            path = doi_dir / (hashlib.sha256(data+url.encode()).hexdigest()[:20] + '.pdf')
             path.write_bytes(data)
             check = validate_pdf(path, meta)
             events.append(dict(source=c['source'], status='validation', result=check['status'], reason=check.get('reason')))
-            if check['status'] not in ('verified', 'probably_correct'): continue
+            if check['status'] not in ('verified', 'probably_correct'): return None
             # Do not persist keys, email, signed URLs or arbitrary provider query values.
             p = urlparse.urlsplit(final)
             safe_url = urlparse.urlunsplit(p._replace(query='', fragment=''))
@@ -386,7 +388,30 @@ class FreeSources:
             for key in ('repository_id', 'source_attribution'):
                 if c.get(key): out[key] = c[key]
             path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')
-            return {**out, 'events':events, 'seconds':round(time.monotonic()-start,3)}
+            result = {**out, 'events':events, 'seconds':round(time.monotonic()-start,3)}
+            with self.lock:
+                if not winner:
+                    winner.append(result)
+            return result
+        seen, downloads = set(), []
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for c in ordered_candidates():
+                    if time.monotonic() >= deadline or len(seen) >= 6:
+                        break
+                    try: url = public_url(c['url'])
+                    except ValueError: continue
+                    if url in seen: continue
+                    seen.add(url)
+                    downloads.append(pool.submit(attempt, c))
+                for future in as_completed(downloads):
+                    result = future.result()
+                    if result:
+                        for other in downloads:
+                            other.cancel()
+                        return winner[0]
+        finally:
+            discovery_pool.shutdown(wait=True, cancel_futures=True)
         return dict(status='unresolved', events=events, seconds=round(time.monotonic()-start,3),
                     deadline_reached=time.monotonic() >= deadline)
 

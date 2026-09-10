@@ -79,10 +79,10 @@ class FreeTests(unittest.TestCase):
             self.assertEqual(self.engine.acquire(self.meta)['status'], 'verified')
         self.assertEqual(fetch.call_args.args[1], self.meta['links'][0]['URL'])
 
-    def test_direct_elsevier_success_never_waits_for_discovery(self):
+    def test_direct_elsevier_success_with_parallel_discovery(self):
         self.meta['publisher'] = 'Elsevier BV'
         self.engine.config['elsevier_api_key'] = 'private-key'
-        with patch.object(self.engine, 'provider', side_effect=AssertionError('discovery must be lazy')), \
+        with patch.object(self.engine, 'provider', return_value=([], [])), \
              patch.object(self.engine, 'fetch', return_value=(self.pdf(), 'https://api.elsevier.com/content/article/doi/test')) as fetch:
             result = self.engine.acquire(self.meta)
         self.assertEqual(result['source'], 'elsevier_api')
@@ -179,23 +179,38 @@ class FreeTests(unittest.TestCase):
 
     def test_discovery_concurrent(self):
         import threading
-        barrier=threading.Barrier(2)
+        barrier=threading.Barrier(4)
         def provider(source, *args):
-            if source != 'publisher_metadata': barrier.wait(timeout=2)
+            barrier.wait(timeout=2)
             return [],[]
         with patch.object(self.engine,'provider',side_effect=provider):
             self.assertEqual(self.engine.acquire(self.meta)['status'],'unresolved')
 
-    def test_success_does_not_fetch_publisher_html(self):
+    def test_two_downloads_overlap_and_fast_verified_wins(self):
+        import threading
+        barrier = threading.Barrier(2)
+        pdf = self.pdf()
+        candidates=[dict(source='openalex',url='https://example.org/'+s+'.pdf',version='publishedVersion')
+                    for s in ('slow','fast')]
+        def fetch(source,url,*args,**kwargs):
+            barrier.wait(timeout=2)
+            time.sleep(.15 if 'slow' in url else .02)
+            return pdf,url
+        with patch.object(self.engine,'provider',return_value=(candidates,[])), patch.object(self.engine,'fetch',side_effect=fetch):
+            start=time.monotonic()
+            result=self.engine.acquire(self.meta)
+        self.assertEqual(result['source_url'],'https://example.org/fast.pdf')
+        self.assertLess(time.monotonic()-start,1.0)
+
+    def test_success_uses_parallel_publisher_and_oa_discovery(self):
         calls=[]
         def provider(source,*args):
             calls.append(source)
-            self.assertNotEqual(source,'publisher_metadata')
             return [dict(source=source,url='https://example.org/x.pdf',version='publishedVersion')],[]
         with patch.object(self.engine,'provider',side_effect=provider), \
              patch.object(self.engine,'fetch',return_value=(self.pdf(),'https://example.org/x.pdf')):
             self.assertEqual(self.engine.acquire(self.meta)['status'],'verified')
-        self.assertEqual(sorted(calls),['openalex','unpaywall'])
+        self.assertEqual(sorted(calls),['openalex','publisher_metadata','semantic_scholar','unpaywall'])
 
     def test_tls_record_retry_keeps_verification_and_deadline(self):
         failure=ssl.SSLError(1, '[SSL] record layer failure')

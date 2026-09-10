@@ -1,0 +1,49 @@
+"""Small allowlisted diagnostics; never persist URLs, headers or response bodies."""
+import json
+import os
+import threading
+from pathlib import Path
+
+def summarize(events):
+    sources = {}
+    for e in events:
+        name = str(e.get('source', 'unknown'))[:40]
+        if name not in sources and len(sources) >= 10:
+            continue
+        row = sources.setdefault(name, dict(source=name, candidates=0, statuses=[], http=[]))
+        if e.get('status') == 'candidates':
+            row['candidates'] += int(e.get('count', 0))
+        status = str(e.get('status', 'unknown'))[:60]
+        if status not in row['statuses'] and len(row['statuses']) < 8:
+            row['statuses'].append(status)
+        code = e.get('http_status')
+        if isinstance(code, int) and code not in row['http'] and len(row['http']) < 5:
+            row['http'].append(code)
+        if e.get('status') == 'validation':
+            row['validation'] = str(e.get('reason') or e.get('result'))[:80]
+    promising = any(e.get('status') == 'parts_checkpoint' and e.get('completed', 0)>0 for e in events)
+    promising |= any(e.get('status') == 'timeout' and e.get('phase') == 'pdf' for e in events)
+    return dict(channels=list(sources.values()), slow_eligible=promising)
+
+def describe(summary):
+    return '; '.join('%s: 候选%s %s%s' % (r['source'],r['candidates'],
+        ','.join(r['statuses']), ' HTTP '+','.join(map(str,r['http'])) if r['http'] else '')
+        for r in summary.get('channels', []))[:1200]
+
+class EvidenceEvents(list):
+    def __init__(self, root):
+        super().__init__()
+        self.path = Path(root)/'lookup-summary.json'
+        self.lock = threading.Lock()
+    def append(self, value):
+        with self.lock:
+            super().append(value)
+            try:
+                tmp = self.path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(summarize(self)), encoding='utf-8')
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+    def extend(self, values):
+        for value in values:
+            self.append(value)

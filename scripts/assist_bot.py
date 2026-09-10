@@ -689,7 +689,7 @@ class Ledger:
         if previous is None:
             return True
         state, updated = previous
-        return (state == 'run_deadline' or
+        return (state in ('run_deadline','slow_lookup_pending') or
                 (state == 'download_incomplete' and (time.time() if now is None else now)-updated >= 120) or (live and state == 'ready') or
                 (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed')
                  and (time.time() if now is None else now) - updated >= 21600))
@@ -699,11 +699,11 @@ class Ledger:
         now = time.time() if now is None else now
         # Only potential resumable work, never materialize the complete ledger.
         saved = self.db.execute("SELECT id,state,updated FROM jobs WHERE state IN "
-            "('run_deadline','download_incomplete','ready','file_license_not_confirmed',"
+            "('run_deadline','slow_lookup_pending','download_incomplete','ready','file_license_not_confirmed',"
             "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') "
             "ORDER BY updated,id")
         from itertools import islice
-        saved = list(islice((row for row in saved if (row[1] == 'run_deadline' or
+        saved = list(islice((row for row in saved if (row[1] in ('run_deadline','slow_lookup_pending') or
             (row[1] == 'download_incomplete' and now-row[2] >= 120) or
             (live and row[1] == 'ready') or
             (retry_file_license and row[1] == 'file_license_not_confirmed' and (retry_before is None or row[2] < retry_before)) or
@@ -716,7 +716,7 @@ class Ledger:
             if previous is None:
                 return True
             state, updated = previous
-            return (state == 'run_deadline' or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
+            return (state in ('run_deadline','slow_lookup_pending') or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
                     (retry_file_license and state == 'file_license_not_confirmed' and
                      (retry_before is None or updated < retry_before)) or
                     (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed') and
@@ -743,6 +743,7 @@ def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=Fal
     if time.monotonic() >= end:
         return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout'}
     child_env = {k: v for k, v in os.environ.items() if k not in ('ABLESCI_PASSWORD', 'ABLESCI_USERNAME')}
+    child_env['BOOKBRIDGE_PARALLEL_METADATA'] = '1'
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env)
     try:
         while True:
@@ -750,7 +751,13 @@ def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=Fal
                 raise StopRequested('stopped')
             remaining = end - time.monotonic()
             if remaining <= 0:
-                return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout'}
+                from lookup_evidence import describe
+                try:
+                    summary = json.loads((Path(root)/'lookup-summary.json').read_text())
+                except (OSError, ValueError):
+                    summary = {}
+                return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout',
+                        'diagnostics': summary, 'reason': describe(summary)}
             try:
                 stdout, stderr = child.communicate(timeout=min(0.5, remaining))
             except subprocess.TimeoutExpired:
@@ -861,7 +868,12 @@ def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):
         meta, cached = cached_crossref(root, doi)
     except Exception as error:
         # Do not leak raw URLs, query parameters or response bodies into logs.
-        return dict(status='metadata_lookup_failed', doi=doi, reason=type(error).__name__)
+        failures = getattr(error, 'failures', [])
+        reason = '; '.join('%s %s HTTP %s' % (e['source'], e['error'], e.get('http_status')) for e in failures)
+        return dict(status='metadata_lookup_failed', doi=doi, reason=reason or type(error).__name__, metadata_failures=failures)
+    if str(meta.get('resource_type','')).lower() in ('dataset','software','collection','image','audiovisual','sound','physicalobject'):
+        return dict(status='unsupported_resource', doi=doi, reason='资源类型: '+str(meta['resource_type']),
+                    metadata_source=meta.get('metadata_source'))
     decision = (dict(status='license_not_checked', reason='user_requested_test')
                 if unverified_sharing else license_assessment(meta))
     proof = decision.get('proof')
@@ -884,7 +896,10 @@ def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):
         events = found.get('events', [])
         resumable = any(e.get('status') == 'parts_checkpoint' and 0 < e.get('completed', 0) < e.get('total', 0) for e in events)
         checkpoint = next((e for e in reversed(events) if e.get('status') == 'parts_checkpoint'), {})
+        from lookup_evidence import summarize, describe
+        diagnostics = summarize(events)
         return dict(status='download_incomplete' if resumable else 'no_verified_pdf', doi=doi, events=events,
+                    diagnostics=diagnostics, reason=describe(diagnostics),
                     completed_parts=checkpoint.get('completed', 0), total_parts=checkpoint.get('total', 0))
     path = Path(found['pdf'])
     # Acquisition just parsed the full PDF. Reuse that proof only while bytes
@@ -906,6 +921,8 @@ def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):
     if any(s in compact for s in ('acceptedmanuscript', 'authoracceptedmanuscript', 'uncorrectedproof')):
         return dict(status='version_needs_review', doi=doi)
     return dict(status='ready', doi=doi, metadata=meta, pdf=str(path), sha256=check['sha256'],
+                metadata_source=meta.get('metadata_source'), metadata_conflicts=meta.get('metadata_conflicts', []),
+                reason=('元数据来源冲突，采用 '+str(meta.get('metadata_source'))) if meta.get('metadata_conflicts') else '',
                 sharing_policy='user_requested_unverified' if unverified_sharing else 'verified_license',
                 license_status='not_checked' if unverified_sharing else 'verified',
                 metadata_seconds=metadata_seconds, metadata_cached=cached,
@@ -1087,6 +1104,13 @@ def process_candidates(site, ledger, candidates, end, args):
                 return
             entry = entries.popleft()
             previous = ledger.state(entry['id'])
+            slow = bool(previous and previous[0] == 'slow_lookup_pending')
+            if slow and any(value[0].get('_slow_lane') for value in pending.values()):
+                if scheduler:
+                    scheduler.add([entry], 'old')
+                else:
+                    entries.append(entry)
+                return
             # Preserve explicit CLI retry candidates; only discard terminal work
             # that became stale after it entered this batch.
             if previous and (previous[0].startswith('skip') or previous[0] in (
@@ -1095,6 +1119,7 @@ def process_candidates(site, ledger, candidates, end, args):
                 continue
             started = time.monotonic()
             item = site.detail(entry['id'])
+            item['_slow_lane'] = slow
             if not eligible(item, args.own_user_id):
                 reason = skip_reason(item, args.own_user_id)
                 ledger.save(item['id'], reason, item)
@@ -1125,7 +1150,8 @@ def process_candidates(site, ledger, candidates, end, args):
                 root = Path(temporary.name)
             try:
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
-                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds, **options)
+                future = pool.submit(lookup_child, root, item['doi'], end,
+                                     max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
             except BaseException:
                 if temporary:
                     temporary.cleanup()
@@ -1149,6 +1175,13 @@ def process_candidates(site, ledger, candidates, end, args):
             except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
+            if (not item.get('_slow_lane') and scheduler and
+                    artifact['status'] in ('download_incomplete','no_verified_pdf','lookup_timeout') and
+                    artifact.get('diagnostics', {}).get('slow_eligible')):
+                artifact['status'] = 'slow_lookup_pending'
+                artifact['reason'] = '存在分片进展或PDF地址读取超时，转入75秒单路慢查；'+artifact.get('reason','')
+            elif item.get('_slow_lane') and artifact['status'] == 'download_incomplete':
+                artifact['status'] = 'download_retry_exhausted'
             if artifact['status'] == 'download_incomplete':
                 row = ledger.db.execute('SELECT data FROM jobs WHERE id=?', (ident,)).fetchone()
                 prior = json.loads(row[0]).get('artifact', {}) if row else {}
@@ -1184,7 +1217,7 @@ def process_candidates(site, ledger, candidates, end, args):
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
             temporary = scratch.pop(future, None)
             if temporary:
-                if scheduler and artifact['status'] == 'download_incomplete' and not STOP.is_set():
+                if scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
                     scheduler.keep_partial(ident, temporary)
                 else:
                     temporary.cleanup()

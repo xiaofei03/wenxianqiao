@@ -78,6 +78,8 @@ func stateLabel(_ value: String) -> String {
      "skip_missing_info":"求助信息缺失", "skip_own_request":"自己的求助", "skip_restricted":"禁止自动应助",
      "run_deadline":"等待下轮", "download_incomplete":"部分下载，等待重试",
      "download_retry_exhausted":"下载重试已达上限",
+     "unsupported_resource":"非论文资源",
+     "slow_lookup_pending":"等待慢速补查",
      "request_no_longer_eligible":"求助已变化", "title_mismatch":"题名不一致",
      "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? value
 }

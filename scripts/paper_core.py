@@ -38,7 +38,78 @@ def crossref(doi):
                 year=str((m.get('published', {}).get('date-parts') or [['']])[0][0]),
                 url=m.get('resource', {}).get('primary', {}).get('URL') or m['URL'],
                 page_range=m.get('page', ''), metadata_source='Crossref',
-                links=m.get('link', []), licenses=m.get('license', []))
+                links=m.get('link', []), licenses=m.get('license', []), resource_type=m.get('type', 'unknown'))
+
+class MetadataLookupError(Exception):
+    def __init__(self, failures):
+        super().__init__('metadata_sources_failed')
+        self.failures = failures
+
+def fallback_metadata(doi, first_error, only=None):
+    failures = [dict(source='Crossref', error=type(first_error).__name__,
+                     http_status=getattr(first_error, 'code', None))]
+    quoted = urllib.parse.quote(doi, safe='')
+    for source, url in [('DataCite', 'https://api.datacite.org/dois/'+quoted),
+                        ('OpenAlex', 'https://api.openalex.org/works/https://doi.org/'+quoted)]:
+        if only and source != only:
+            continue
+        try:
+            headers = {}
+            if source == 'OpenAlex' and os.environ.get('OPENALEX_API_KEY'):
+                headers['Authorization'] = 'Bearer '+os.environ['OPENALEX_API_KEY']
+            record = json.loads(http(url, headers=headers, timeout=5)[0])
+            if source == 'DataCite':
+                m = record['data']['attributes']
+                actual = m['doi']; title = m['titles'][0]['title']
+                authors = [a.get('familyName') or a.get('name', '') for a in m.get('creators', [])]
+                kind = m.get('types', {}).get('resourceTypeGeneral', 'unknown')
+                landing = m.get('url') or 'https://doi.org/'+doi
+                year = str(m.get('publicationYear', ''))
+                publisher = m.get('publisher', '')
+            else:
+                m = record
+                actual = re.sub(r'^https?://doi.org/', '', m['doi'], flags=re.I)
+                title = m.get('title') or m['display_name']
+                authors = [a['author']['display_name'] for a in m.get('authorships', [])]
+                kind = m.get('type', 'unknown'); year = str(m.get('publication_year', ''))
+                landing = (m.get('primary_location') or {}).get('landing_page_url') or 'https://doi.org/'+doi
+                publisher = ''
+            if doi_normalize(actual) != doi or not isinstance(title, str) or not title.strip():
+                raise ValueError('metadata_identity_mismatch')
+            return dict(doi=doi, title=title, authors=authors, creators=[], journal='',
+                        publisher=publisher, year=year, url=landing, page_range='',
+                        metadata_source=source, resource_type=kind, links=[], licenses=[],
+                        metadata_failures=failures)
+        except Exception as error:
+            failures.append(dict(source=source, error=type(error).__name__, http_status=getattr(error,'code',None)))
+    raise MetadataLookupError(failures)
+
+def parallel_metadata(doi):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    records, failures = {}, []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {pool.submit(crossref, doi): 'Crossref'}
+        for source in ('DataCite', 'OpenAlex'):
+            futures[pool.submit(fallback_metadata, doi, LookupError(), source)] = source
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                records[source] = future.result()
+            except Exception as error:
+                failures.append(dict(source=source, error=type(error).__name__,
+                    http_status=(getattr(error,'failures',[{}])[-1].get('http_status') if isinstance(error,MetadataLookupError) else getattr(error,'code',None))))
+    if not records:
+        raise MetadataLookupError(failures)
+    primary = next(records[s] for s in ('Crossref','DataCite','OpenAlex') if s in records)
+    def kind(m):
+        value = str(m.get('resource_type','unknown')).lower()
+        return 'article' if value in ('journal-article','journalarticle','article') else value
+    conflicts = [s for s,m in records.items() if norm(m['title']) != norm(primary['title']) or
+                 (kind(m) != 'unknown' and kind(primary) != 'unknown' and kind(m) != kind(primary))]
+    primary['metadata_conflicts'] = conflicts
+    primary['metadata_failures'] = failures
+    primary['metadata_checked_sources'] = list(records)
+    return primary
 
 def cached_crossref(root, doi, ttl=86400):
     """Reuse only DOI-matching recent metadata; failed queries are never cached."""
@@ -47,12 +118,18 @@ def cached_crossref(root, doi, ttl=86400):
     try:
         entry=json.loads(path.read_text(encoding='utf-8'))
         meta=entry['metadata']; age=time.time()-entry['at']
-        if (0 <= age <= ttl and meta['doi']==doi and meta['metadata_source']=='Crossref'
+        if (0 <= age <= ttl and meta['doi']==doi and meta['metadata_source'] in ('Crossref','DataCite','OpenAlex')
                 and isinstance(meta.get('title'),str) and isinstance(meta.get('licenses'),list)):
             return meta, True
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    meta=crossref(doi)
+    if os.environ.get('BOOKBRIDGE_PARALLEL_METADATA') == '1':
+        meta=parallel_metadata(doi)
+    else:
+        try:
+            meta=crossref(doi)
+        except Exception as error:
+            meta=fallback_metadata(doi, error)
     # Process-safe atomic publication; metadata contains no API keys or sessions.
     folder.mkdir(parents=True,exist_ok=True,mode=0o700)
     temp=folder/(path.name+'.'+uuid.uuid4().hex+'.tmp')
