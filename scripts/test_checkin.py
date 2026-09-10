@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from datetime import datetime
 from unittest.mock import Mock
-from checkin import DailyCheckin, BEIJING, page_state
+from checkin import DailyCheckin, BEIJING, page_state, credit_record_today
 from desktop_worker import DesktopWorker
 
 NEEDED='<div class="fly-signin"><span>已连续签到2天</span><button class="btn-sign">今日打卡签到</button></div>'
@@ -12,6 +12,16 @@ DONE='<div class="fly-signin">今日已签到</div>'
 
 
 class CheckinTests(unittest.TestCase):
+    def test_live_markup_removed_button_confirmed_by_dated_credit(self):
+        home='<div class="fly-signin">当前拥有711积分 已连续签到3天</div>'
+        ledger='<table><tr><th>时间</th><th>积分</th><th>说明</th></tr><tr><td>2026-09-10 10:03:01</td><td>+10</td><td>签到</td></tr></table>'
+        self.site.call.side_effect=[home,ledger]
+        self.assertEqual(self.runner.run(self.site)['status'],'already_checked_in')
+        self.site._call_once.assert_not_called()
+        self.assertFalse(credit_record_today(ledger,'2026-09-11'))
+        self.assertFalse(credit_record_today(ledger.replace('签到','应助被采纳'),'2026-09-10'))
+        self.assertFalse(credit_record_today(ledger.replace('+10','-10'),'2026-09-10'))
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

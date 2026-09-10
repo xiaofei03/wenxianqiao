@@ -4,8 +4,52 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 BEIJING = timezone(timedelta(hours=8))
+
+
+def credit_record_today(html, today):
+    """Observed /my/point columns: 时间, 积分, 说明; never infer from a balance."""
+    from assist_bot import Page
+    for table in Page(html).root.all('table'):
+        headers = [n.text().strip() for n in table.all('th')]
+        if headers != ['时间', '积分', '说明']:
+            continue
+        for row in table.all('tr'):
+            cells = [n.text().strip() for n in row.all('td')]
+            if len(cells) != 3 or cells[2] != '签到' or not re.fullmatch(r'\+?\d+', cells[1]):
+                continue
+            try:
+                stamp = datetime.strptime(cells[0], '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                continue
+            if stamp.date().isoformat() == today:
+                return True
+    return False
+
+
+def checked_in_from_ledger(site, today):
+    from assist_bot import Page, BASE
+    route, visited = '/my/point', set()
+    for _ in range(5):
+        if route in visited:
+            break
+        visited.add(route)
+        html = site.call(route)
+        if credit_record_today(html, today):
+            return True
+        nexts = set()
+        for a in Page(html).root.all('a'):
+            if a.text().strip() not in ('下页', '下一页') and a.attrs.get('rel') != 'next':
+                continue
+            u = urlsplit(urljoin(BASE, a.attrs.get('href', '')))
+            if u.netloc == urlsplit(BASE).netloc and u.path == '/my/point' and u.query:
+                nexts.add(u.path + '?' + u.query)
+        if len(nexts) != 1:
+            break
+        route = nexts.pop()
+    return False
 
 
 def page_state(html):
@@ -64,6 +108,12 @@ class DailyCheckin:
         if prior.get('status') in ('checked_in', 'already_checked_in'):
             return prior
         state = page_state(site.call('/'))
+        if state == 'page_review':
+            try:
+                if checked_in_from_ledger(site, today):
+                    state = 'done'
+            except Exception:
+                pass  # Unknown remains unknown; this branch never submits a sign-in.
         if state == 'done':
             result = dict(date=today, status='already_checked_in')
             self.save(result)

@@ -179,6 +179,7 @@ final class AppModel: ObservableObject {
     @Published var runAttempts = 0
     @Published var showingRequest = false
     @Published var autoCheckin = true
+    @Published var checkinStatus = ""
     @Published var checkinMessage = "登录后检查；每天北京时间 08:00 自动检查"
     @Published var contactEmail = ""
     @Published var openAlex = ""
@@ -361,6 +362,7 @@ final class AppModel: ObservableObject {
         case "error": message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
         case "checkin":
             let status=object["status"] as? String ?? ""
+            checkinStatus=status
             checkinMessage=["checking":"正在检查今日签到…", "checked_in":"今日签到成功", "already_checked_in":"今日已签到，无需重复", "enabled":"已开启，等待检查签到", "disabled":"自动签到已关闭", "uncertain":"签到回执未确认，今日不会重复提交", "page_review":"无法确认签到页面，请手动检查", "state_review":"签到记录异常，请检查后再操作", "network_or_login_review":"签到检查失败，请检查登录或网络", "day_changed":"检查时日期已变化，下次调度重新检查"][status] ?? status
             if let points=object["points"] as? Int { checkinMessage += "，获得 \(points) 积分" }
             appendLog(checkinMessage)
@@ -583,11 +585,9 @@ struct ContentView: View {
         GeometryReader { geometry in
             VStack(alignment:.leading,spacing:min(12,max(2,(geometry.size.height-630)/15))) {
                 HStack(spacing:10) {
-                    Image(systemName:"books.vertical").font(.title2).foregroundStyle(Theme.accent)
-                    VStack(alignment:.leading,spacing:2) {
-                        Text("文献桥").font(.title3.bold())
-                        Text("本地运行 · 无 AI 依赖").font(.caption).foregroundStyle(Theme.muted)
-                    }
+                    Image(nsImage:NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? "") ?? NSImage())
+                        .resizable().scaledToFit().frame(width:40,height:40).accessibilityHidden(true)
+                    Text("文献桥").font(.title3.bold())
                 }.padding(.top,6)
                 Spacer(minLength:0)
                 Divider()
@@ -597,12 +597,12 @@ struct ContentView: View {
                         Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
                         VStack(spacing:3) {
                             pointsRow("现有积分",value:model.currentPoints,field:"current")
-                            pointsRow("待审核积分",value:model.pendingPoints,field:"pending")
-                            HStack { Text("预计总积分"); Spacer(); Text(model.currentPoints.flatMap { a in model.pendingPoints.map { String(a+$0) } } ?? "暂未获取").monospacedDigit() }
-                        }.font(.caption)
-                        Text("待审核不保证到账；更新时刻见悬停提示。")
-                            .font(.caption2).foregroundStyle(Theme.muted)
-                        Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy)
+                            if model.pendingPoints != nil && !model.pointsFailures.contains("pending") {
+                                pointsRow("待审核积分",value:model.pendingPoints,field:"pending")
+                                    .help("待审核奖励不保证到账。")
+                                HStack { Text("预计总积分"); Spacer(); Text(model.currentPoints.flatMap { a in model.pendingPoints.map { String(a+$0) } } ?? "暂未获取").monospacedDigit() }
+                            }
+                        }.font(.callout)
                     } else {
                         TextField("邮箱或用户名",text:$model.username,prompt:Text("邮箱或用户名").foregroundStyle(Theme.muted)).textContentType(.username)
                             .accessibilityLabel("科研通账号").accessibilityIdentifier("username")
@@ -612,24 +612,28 @@ struct ContentView: View {
                             HStack { if model.state == "signing_in" { ProgressView().controlSize(.small) }; Text("登录科研通") }
                                 .frame(maxWidth:.infinity)
                         }.buttonStyle(.borderedProminent).disabled(!model.canLogin).accessibilityIdentifier("login-button")
-                        Text("密码不保存；可选用钥匙串记住会话。")
-                            .font(.caption).foregroundStyle(Theme.muted)
                     }
-                    Toggle("记住登录",isOn:$model.rememberLogin).disabled(model.busy)
+                    HStack {
+                        if model.loggedIn { Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy) }
+                        Spacer(minLength:4)
+                        Toggle("记住登录",isOn:$model.rememberLogin).disabled(model.busy)
                         .onChange(of:model.rememberLogin) { _,_ in model.rememberChanged() }
                         .help("仅在本机钥匙串保存登录会话，不保存密码。失效后需重新登录。")
+                    }
                 }.textFieldStyle(.roundedBorder)
                 Spacer(minLength:0)
                 Divider()
                 VStack(alignment:.leading,spacing:6) {
-                    Toggle("自动签到",isOn:$model.autoCheckin)
+                    HStack {
+                        Toggle("自动签到",isOn:$model.autoCheckin)
                         .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
                         .accessibilityIdentifier("auto-checkin")
-                    Text(model.checkinMessage).font(.caption).foregroundStyle(Theme.muted)
-                        .lineLimit(2).help(model.checkinMessage)
-                    Text("保持登录，每日08:00检查；唤醒后补查。")
-                        .font(.caption).foregroundStyle(Theme.muted)
-                        .help("应用需保持运行且已登录。关闭开关不撤回已发出的签到请求。")
+                        Spacer()
+                        if !model.checkinStatus.isEmpty {
+                            Image(systemName:["checked_in","already_checked_in"].contains(model.checkinStatus) ? "checkmark.circle.fill" : model.checkinStatus == "checking" ? "clock" : "info.circle")
+                                .foregroundStyle(Theme.muted).accessibilityLabel(model.checkinMessage)
+                        }
+                    }.help(model.checkinMessage + "。每日北京时间08:00检查；保持运行和登录，唤醒后补查。")
                     Text("本轮任务").font(.headline)
                     HStack {
                         Text("运行时长")
@@ -647,14 +651,13 @@ struct ContentView: View {
                         Label(error,systemImage:"exclamationmark.circle").font(.caption)
                             .fixedSize(horizontal:false,vertical:true)
                     }
-                    Text("点击启动即按上述限额自动上传；结果不明也计入次数。")
-                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if model.runActive || model.state == "signing_in" {
                         Button(action:model.stop) { Label("安全停止",systemImage:"stop.fill").frame(maxWidth:.infinity) }
                             .buttonStyle(.bordered).disabled(model.state == "stopping").accessibilityIdentifier("stop-button")
                     } else {
                         Button(action:model.start) { Label("启动应助",systemImage:"play.fill").frame(maxWidth:.infinity) }
                             .buttonStyle(.borderedProminent).disabled(!model.canStart).accessibilityIdentifier("start-button")
+                            .help("点击即授权按填写的时长和次数自动上传；结果不明也占次数。")
                     }
                 }
                 Spacer(minLength:0)
@@ -680,8 +683,6 @@ struct ContentView: View {
                     Text("浅色").tag("light")
                     Text("深色").tag("dark")
                 }.pickerStyle(.menu).accessibilityIdentifier("appearance-picker")
-                Text("关闭窗口会安全停止。休眠、断网或验证可能中断任务。")
-                    .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
         .background(Color(nsColor:.controlBackgroundColor))
