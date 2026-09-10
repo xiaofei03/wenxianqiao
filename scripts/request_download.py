@@ -1,0 +1,364 @@
+"""Personal request fallback using the application's in-memory AbleSci session.
+
+Website contract inspected 2026-09-10. No browser, uploads, auto-acceptance,
+credential persistence, automatic repost or automatic replay of a paid request.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+from urllib import request, error
+from urllib.parse import urljoin, urlsplit, parse_qs, urlencode, urlunsplit
+
+import assist_bot as bot
+from paper_core import cached_crossref, norm
+import personal_download as pd
+
+
+def options(command):
+    reward, cap, minutes = (command.get(k) for k in ('reward', 'point_cap', 'wait_minutes'))
+    if (type(reward) is not int or type(cap) is not int or not 10 <= reward <= cap <= 10000
+            or type(minutes) not in (int, float) or not 0 < minutes <= 1440
+            or type(command.get('fast')) is not bool):
+        raise pd.DownloadError('invalid_request_options')
+    return dict(reward=reward, cap=cap, seconds=minutes * 60, fast=command['fast'])
+
+
+def site_path(value, route):
+    if not isinstance(value, str):
+        raise pd.DownloadError('request_schema_changed')
+    u = urlsplit(urljoin(bot.BASE, value))
+    if (u.scheme != 'https' or u.netloc != 'www.ablesci.com' or u.path != route
+            or u.fragment or u.username or u.password):
+        raise pd.DownloadError('request_schema_changed')
+    return u.path + ('?' + u.query if u.query else '')
+
+
+def authenticated(html):
+    root = bot.Page(html).root
+    if not any(urljoin(bot.BASE, a.attrs.get('href', '')) == bot.BASE + '/site/logout'
+               for a in root.all('a')):
+        raise pd.DownloadError('request_login_required')
+    return root
+
+
+def config_from_page(html, file_id):
+    marker = re.search(r'const\s+config\s*=\s*', html)
+    try:
+        config, _ = json.JSONDecoder().raw_decode(html[marker.end():])
+        if (config['tokenUrl'] != '/file/request-download-token'
+                or config['hashid'] != file_id or config['csrfParam'] != '_csrf'
+                or not isinstance(config['csrfToken'], str) or not config['csrfToken']
+                or type(config['expectedSize']) is not int
+                or not 1000 <= config['expectedSize'] <= 100 * 1024 * 1024):
+            raise ValueError()
+        return config
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise pd.DownloadError('request_download_schema_changed') from None
+
+
+def download_url(data, config, channel):
+    try:
+        transport = data['transport']
+        if (data['channel'] != channel or transport not in ('normal', 'vip', 'cdn')
+                or (channel == 'normal') != (transport == 'normal')
+                or not isinstance(data['token'], str) or not data['token']
+                or not data['output_filename']):
+            raise ValueError()
+        u = urlsplit(urljoin(bot.BASE, data['host']))
+        node = (u.hostname in config['allowedNodeHosts']
+                and re.fullmatch(r'filehub(?:2|3|4|1[1-6]vip)\.ablesci\.com', u.hostname or ''))
+        proxy = u.netloc == 'www.ablesci.com' and u.path == '/file/download'
+        if (u.scheme != 'https' or u.username or u.password or u.port not in (None, 443)
+                or u.fragment or not (proxy if transport == 'cdn' else node)):
+            raise ValueError()
+        query = parse_qs(u.query)
+        query['token'] = [data['token']]
+        return urlunsplit((u.scheme, u.netloc, u.path, urlencode(query, doseq=True), ''))
+    except (KeyError, ValueError, TypeError):
+        raise pd.DownloadError('request_download_schema_changed') from None
+
+
+def transfer(site, url, target, expected, stop, progress):
+    """Only advertised HTTPS nodes, bounded bytes/time, no site cookies to CDN."""
+    public = request.build_opener(bot.NoRedirect())
+    deadline = time.monotonic() + 900
+    for _ in range(3):
+        if stop.is_set():
+            raise pd.DownloadError('download_cancelled')
+        u = urlsplit(url)
+        own = u.netloc == 'www.ablesci.com' and u.path == '/file/download'
+        opener = site.opener if own else public
+        try:
+            response = opener.open(request.Request(url, headers={
+                'User-Agent': 'ScansciAssist/0.1 (personal research download)',
+                'Referer': bot.BASE + '/'}), timeout=25)
+        except error.HTTPError as exc:
+            if own and exc.code in (301, 302, 303, 307, 308):
+                next_url = urljoin(url, exc.headers.get('Location', ''))
+                dest = urlsplit(next_url)
+                if (dest.scheme != 'https' or dest.netloc not in
+                        ('filecdn1s1.ablesci.com', 'filecdn1bak11.ablesci.com')
+                        or dest.username or dest.password):
+                    raise pd.DownloadError('request_download_redirect_blocked') from None
+                url = next_url
+                continue
+            raise pd.DownloadError('request_transfer_failed') from None
+        with response, target.open('xb') as out:
+            count, last_report = 0, 0.0
+            if response.status != 200 or response.headers.get('cf-mitigated') == 'challenge':
+                raise pd.DownloadError('request_transfer_failed')
+            while True:
+                if stop.is_set():
+                    raise pd.DownloadError('download_cancelled')
+                if time.monotonic() > deadline:
+                    raise pd.DownloadError('request_transfer_timeout')
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > expected:
+                    raise pd.DownloadError('request_file_size_mismatch')
+                out.write(chunk)
+                if time.monotonic() - last_report >= 1:
+                    progress('receiving_pdf', percent=int(count * 100 / expected))
+                    last_report = time.monotonic()
+            out.flush()
+            os.fsync(out.fileno())
+        if count != expected:
+            raise pd.DownloadError('request_file_size_mismatch')
+        return
+    raise pd.DownloadError('request_transfer_failed')
+
+
+class Requests:
+    def __init__(self, root, site, owner, stop, progress=lambda *a, **kw: None,
+                 clock=time.monotonic, fetch=transfer):
+        self.root, self.site, self.owner, self.stop = Path(root), site, owner, stop
+        self.progress, self.clock, self.fetch = progress, clock, fetch
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.db = sqlite3.connect(self.root / 'requests.sqlite')
+        self.db.execute('CREATE TABLE IF NOT EXISTS requests (doi TEXT PRIMARY KEY, data TEXT NOT NULL)')
+
+    def close(self):
+        self.db.close()
+
+    def load(self, doi):
+        row = self.db.execute('SELECT data FROM requests WHERE doi=?', (doi,)).fetchone()
+        return json.loads(row[0]) if row else dict(doi=doi, reserved=0, files={})
+
+    def save(self, job):
+        self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (job['doi'], json.dumps(job)))
+        self.db.commit()
+
+    def check_stop(self):
+        if self.stop.is_set():
+            raise pd.DownloadError('download_cancelled')
+
+    def detail(self, ident, meta):
+        html = self.site.call('/assist/detail?id=' + ident)
+        authenticated(html)
+        item = bot.detail_page(html, ident)
+        if item['owner'] != self.owner or item['doi'] != meta['doi'] or norm(item['title']) != norm(meta['title']):
+            raise pd.DownloadError('request_identity_mismatch')
+        return html, item
+
+    def existing(self, meta):
+        route, visited, matches = '/my/assist-my', set(), set()
+        for _ in range(30):
+            self.check_stop()
+            if route in visited:
+                raise pd.DownloadError('request_history_incomplete')
+            visited.add(route)
+            root = authenticated(self.site.call(route))
+            for a in root.all('a'):
+                ident = bot.request_id(a.attrs.get('href', ''))
+                if ident and norm(a.text()) == norm(meta['title']):
+                    matches.add(ident)
+            next_links = [a for a in root.all('a') if a.text().strip() in ('下一页', '下页')
+                          or a.attrs.get('rel') == 'next']
+            if not next_links:
+                if len(matches) > 1:
+                    raise pd.DownloadError('request_duplicate_review')
+                if matches:
+                    ident = matches.pop()
+                    self.detail(ident, meta)
+                    return ident
+                return None
+            if len(next_links) != 1:
+                raise pd.DownloadError('request_history_incomplete')
+            route = site_path(next_links[0].attrs['href'], '/my/assist-my')
+        raise pd.DownloadError('request_history_incomplete')
+
+    def post(self, job, meta, settings):
+        html = self.site.call('/assist/create')
+        root = authenticated(html)
+        if '请先处理完毕再发起新的求助' in root.text():
+            raise pd.DownloadError('request_pending_acceptance')
+        form = bot.one(n for n in root.all('form') if n.attrs.get('id') == 'assist-create-form')
+        action = bot.one(n for n in root.all('input') if n.attrs.get('id') == 'action-url').attrs.get('value')
+        if site_path(action, '/assist/create') != '/assist/create':
+            raise pd.DownloadError('request_schema_changed')
+        fields = {}
+        for n in form.all('input'):
+            if n.attrs.get('type') == 'hidden' or (n.attrs.get('type') == 'radio' and 'checked' in n.attrs):
+                fields[n.attrs.get('name', '')] = n.attrs.get('value', '')
+        if not fields.get('_csrf'):
+            raise pd.DownloadError('request_schema_changed')
+        balance = bot.one(n for n in root.all() if n.attrs.get('id') == 'point-has').text().strip()
+        if not balance.isdigit() or settings['reward'] > int(balance):
+            raise pd.DownloadError('request_insufficient_points')
+        # Use the website's current close-date default, not a guessed site lifetime.
+        dates = re.findall(r"\$\('#Assist-close_at'\)\.val\('([0-9 :\-]+)'\)", html)
+        if len(dates) != 1:
+            raise pd.DownloadError('request_schema_changed')
+        fields.update({'Assist[doi]': meta['doi'], 'Assist[title]': meta['title'],
+                       'Assist[url]': 'https://doi.org/' + meta['doi'], 'Assist[type]': '1',
+                       'Assist[point]': str(settings['reward']), 'Assist[suppl]': '0',
+                       'Assist[close_at]': dates[0], 'Assist[remark]': '',
+                       'Assist[note]': '; '.join(str(meta.get(k, '')) for k in ('journal', 'year'))[:1000]})
+        check = self.site.call('/assist/check-before-assist-create', {
+            '_csrf': fields['_csrf'], 'title': meta['title'], 'doi': meta['doi'],
+            'url': fields['Assist[url]'], 'point': str(settings['reward'])})
+        if check.get('code') != 0:
+            # Includes price changes, duplicates and other confirmation prompts.
+            raise pd.DownloadError('request_precheck_review')
+        if job['reserved'] + settings['reward'] > settings['cap']:
+            raise pd.DownloadError('request_budget_exceeded')
+        self.check_stop()
+        job.update(state='posting_uncertain', reserved=job['reserved'] + settings['reward'])
+        self.save(job)  # Never replay a post after a crash or an ambiguous receipt.
+        self.progress('posting_request', reserved=job['reserved'])
+        try:
+            result = self.site.call('/assist/create', fields)
+            if result.get('code') != 0:
+                raise ValueError()
+            url = result['data']['url']
+            ident = bot.request_id(url)
+            if not ident:
+                # Successful receipt may link to an intermediate success page;
+                # read the user's own list instead of following arbitrary URLs.
+                ident = self.existing(meta)
+            if not ident:
+                raise ValueError()
+            self.detail(ident, meta)
+        except Exception:
+            raise pd.DownloadError('request_post_uncertain') from None
+        job.update(state='waiting', request_id=ident)
+        self.save(job)
+
+    def acquire(self, cache, doi, stop, settings):
+        meta, _ = cached_crossref(cache, doi)
+        if meta.get('doi') != doi or not meta.get('title'):
+            raise pd.DownloadError('request_metadata_failed')
+        job = self.load(doi)
+        if not job.get('request_id'):
+            self.progress('checking_existing_requests')
+            ident = self.existing(meta)
+            if ident:
+                job.update(request_id=ident, state='waiting')
+                self.save(job)
+            elif job.get('state') == 'posting_uncertain':
+                raise pd.DownloadError('request_post_uncertain')
+            else:
+                self.post(job, meta, settings)
+        ident = job['request_id']
+        deadline = self.clock() + settings['seconds']
+        while True:
+            self.check_stop()
+            html, item = self.detail(ident, meta)
+            links = {site_path(n.attrs['href'], '/assist/download')
+                     for n in bot.Page(html).root.all('a')
+                     if urlsplit(urljoin(bot.BASE, n.attrs.get('href', ''))).path == '/assist/download'}
+            self.progress('waiting_for_file', request_id=ident, reserved=job['reserved'],
+                          remaining=max(0, int(deadline-self.clock())))
+            if len(links) > 1:
+                raise pd.DownloadError('request_multiple_files_review')
+            if links:
+                return self.receive(cache, links.pop(), job, meta, settings)
+            if item['state'] != 'waiting':
+                raise pd.DownloadError('request_closed_without_pdf')
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise pd.DownloadError('request_wait_expired')
+            if stop.wait(min(15, remaining)):
+                raise pd.DownloadError('download_cancelled')
+
+    def receive(self, cache, path, job, meta, settings):
+        ids = parse_qs(urlsplit(path).query).get('id', [])
+        if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{4,20}', ids[0]):
+            raise pd.DownloadError('request_download_schema_changed')
+        file_id = ids[0]
+        html = self.site.call(path)
+        config = config_from_page(html, file_id)
+        channel = 'highspeed' if settings['fast'] else 'normal'
+        old = job['files'].get(file_id, {})
+        # Reserve the maximum possible 2 points, including free >=500 accounts.
+        # Preserve across resume; do not report the reservation as actual spending.
+        if channel == 'highspeed' and not old.get('fast_reserved'):
+            if '单个文件高速下载扣 2 积分' not in html or '同一文件后续高速下载不重复扣分' not in html:
+                raise pd.DownloadError('request_fast_price_changed')
+            if job['reserved'] + 2 > settings['cap']:
+                raise pd.DownloadError('request_budget_exceeded')
+            job['reserved'] += 2
+            old['fast_reserved'] = 2
+        if old.get('token_uncertain'):
+            raise pd.DownloadError('request_token_uncertain')
+        self.check_stop()
+        old['token_uncertain'] = True
+        job['files'][file_id] = old
+        self.save(job)
+        fields = {'_csrf': config['csrfToken'], 'type': 'assistFile', 'id': file_id,
+                  'channel': channel, 'highspeed': '1' if settings['fast'] else '0',
+                  'fallback': '0', 'file_server': '0' if settings['fast'] else str(config['defaultServerId'])}
+        self.progress('requesting_download', reserved=job['reserved'])
+        try:
+            response = self.site.call(config['tokenUrl'], fields)
+            if response.get('code') != 0:
+                raise ValueError()
+            url = download_url(response['data'], config, channel)
+        except Exception:
+            raise pd.DownloadError('request_token_uncertain') from None
+        old['token_uncertain'] = False
+        self.save(job)
+        # Unique per-run path; no remote filename is used as a local path.
+        target = Path(cache) / ('ablesci-' + file_id + '.pdf')
+        self.fetch(self.site, url, target, config['expectedSize'], self.stop, self.progress)
+        return dict(pdf=str(target), metadata=meta, source='ablesci', version='unknown')
+
+
+def download(root, value, destination, stop, site, owner, command, progress=lambda *a, **kw: None):
+    settings = options(command)
+    if not site or not owner:
+        raise pd.DownloadError('request_login_required')
+    request_root = Path(root) / 'accounts' / owner / 'personal-requests'
+    store = Requests(request_root, site, owner, stop, progress)
+    try:
+        # All temporary PDFs belong to this task; only the verified destination
+        # copy and tiny request/budget ledger survive normal completion/cancel.
+        with tempfile.TemporaryDirectory(prefix='lookup-', dir=request_root) as stage:
+            def resolver(cache, doi, stopped):
+                existing = store.load(doi)
+                if existing.get('request_id') or existing.get('state') == 'posting_uncertain':
+                    return store.acquire(cache, doi, stopped, settings)
+                try:
+                    return pd.lookup(cache, doi, stopped)
+                except pd.DownloadError as exc:
+                    if str(exc) not in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed'):
+                        raise
+                    progress('free_sources_exhausted')
+                    return store.acquire(cache, doi, stopped, settings)
+            result = pd.download(stage, value, destination, stop, resolver=resolver,
+                                 progress=lambda phase: progress(phase))
+            job = store.load(result['doi'])
+            if job.get('request_id'):
+                job['state'] = 'saved'
+                store.save(job)
+                result['request_id'] = job['request_id']
+                result['reserved_points'] = job['reserved']
+            return result
+    finally:
+        store.close()

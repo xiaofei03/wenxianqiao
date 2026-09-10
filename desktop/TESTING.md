@@ -1,5 +1,37 @@
 # Verification record, 2026-09-09
 
+## 0.1.8 request workbench (2026-09-10, staged only)
+
+Implemented in-app personal request fallback independently of scansci-pdf. Reuses
+main engine session on its single worker thread; free-only downloads remain in the
+separate personal worker. No app install, restart, live post or paid download made.
+
+Read-only site inspection confirmed the create form and precheck, own-request list,
+existing request detail, transfer config, token POST fields, channel/transport and
+host validation rules. Inspection used an existing Chrome tab without navigating or
+clicking it; this is development evidence, NOT app-native HTTP end-to-end evidence.
+Runtime contains no browser use. No CSRF/cookie/signed URL saved in application state.
+
+- 183 unit tests passed, including 23 new requester tests: simulated post/poll/PDF
+  validation/save, free success without posts, history reuse, uncertain post across
+  restart, wait expiry/resume, price/cap guards, wrong owner/DOI, invalid directory,
+  expired login, history loop, token uncertainty, URL allowlist, credential-free
+  node transport, truncated file rejection and private temporary-directory cleanup.
+- Final packaged build: `_work/desktop-build/20260910-103001/AbleSci Helper.app`.
+- Ten packaged engine protocol cycles and nine SwiftUI scenes passed, including
+  request waiting, budget input validation, checked default-off request toggle and
+  preserved auto-checkin default-on. Request screenshot visually inspected.
+- Smoke output: `_work/request-smoke-20260910/report.json`; all UI records are
+  synthetic. Local protocol timing is not a real literature-acquisition speed.
+- Still unverified: app-authenticated live creation/precheck business outcomes,
+  actual paid/free-highspeed receipts, actual token/CDN download and delayed human
+  response lifecycle. Auth/CAPTCHA/schema, ambiguous writes and multi-file cases
+  stop for review, never bypass or assume success.
+
+No automatic acceptance: downloading to a personal destination does not authorize
+accepting other old requests. Waiting defaults to five minutes and can be extended
+by the user; timeout does not cancel the website request. Manual resume reuses it.
+
 ## 0.1.7 automatic check-in (2026-09-10, staged only)
 
 Read the existing project daily-checkin script, then inspected only the existing

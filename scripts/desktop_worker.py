@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urljoin, parse_qs
 
 import assist_bot as bot
 import personal_download
+import request_download
 from checkin import DailyCheckin
 
 PROTOCOL = 1
@@ -293,10 +294,16 @@ class DesktopWorker:
             # No account, upload authority, sharing license or ledger is needed.
             self.status('downloading')
             try:
-                result = personal_download.download(
-                    self.root / 'downloads', command.get('doi'), command.get('destination'),
-                    self.requested_stop,
-                    progress=lambda phase: self.emit('download_progress', phase=phase))
+                if command.get('enable_request') is True:
+                    result = request_download.download(
+                        self.root, command.get('doi'), command.get('destination'),
+                        self.requested_stop, self.site, self.owner, command,
+                        progress=lambda phase, **facts: self.emit('download_progress', phase=phase, **facts))
+                else:
+                    result = personal_download.download(
+                        self.root / 'downloads', command.get('doi'), command.get('destination'),
+                        self.requested_stop,
+                        progress=lambda phase: self.emit('download_progress', phase=phase))
                 self.status('download_complete')
                 self.emit('personal_result', **result)
             except personal_download.DownloadError as exc:
@@ -375,7 +382,7 @@ class DesktopWorker:
                     self.snapshot()
                     self.status('needs_review', reason)
                 finally:
-                    if command.get('action') == 'start' and self.state == 'stopped' and not self.closing.is_set():
+                    if command.get('action') in ('start', 'personal_download') and not self.closing.is_set():
                         self.requested_stop.clear()
                         bot.STOP.clear()
                     if command.get('action') == 'start' and self.state in ('ready', 'completed', 'stopped'):

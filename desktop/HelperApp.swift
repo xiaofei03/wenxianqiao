@@ -86,7 +86,24 @@ func reasonLabel(_ value: String) -> String {
     case "no_verified_pdf": return "当前渠道没有取得可核验的全文；可能需要机构授权，或来源暂不可用。未保存 PDF。"
     case "lookup_failed": return "检索未完成，可能是元数据或网络请求失败。请检查 DOI 和网络后重试。"
     case "lookup_timeout": return "本次检索达到 90 秒上限，已停止。可以稍后重试或调整渠道配置。"
-    case "download_cancelled": return "已取消本次下载，不影响应助任务。"
+    case "download_cancelled": return "已停止本次下载或等待。已发布的求助保留在网站，不会自动撤帖或退分。"
+    case "invalid_request_options": return "请检查悬赏、积分上限及等待分钟数；上限须不小于悬赏。"
+    case "request_login_required": return "请先在主窗口登录科研通，再启用求助。"
+    case "request_wait_expired": return "本次等待已到时。原帖保留；再次开始会检查原帖，不重复发布。"
+    case "request_pending_acceptance": return "网站要求先处理此前收到的文件。请在科研通核实并处理后继续；程序不会擅自采纳。"
+    case "request_budget_exceeded": return "本篇累计预留积分将超出上限。请明确调整上限，或关闭高速下载后继续。"
+    case "request_insufficient_points": return "当前积分不足，未发帖。请检查网站积分余额。"
+    case "request_precheck_review": return "网站预检查未通过，可能要求更高悬赏或确认重复求助。未发帖；请到网站查看要求。"
+    case "request_post_uncertain": return "发帖回执未确认。已保留积分预留；再次开始只核对历史，不会自动重发。"
+    case "request_token_uncertain": return "下载令牌或扣分回执未确认。请在科研通核实，该文件不会自动再次付费。"
+    case "request_closed_without_pdf": return "原帖已结束且没有可下载文件。不会自动重新发帖。"
+    case "request_multiple_files_review": return "原帖有多个附件，请先到科研通确认要下载的文件。"
+    case "request_identity_mismatch", "request_duplicate_review": return "求助身份不一致或存在多个同名帖子，请先在科研通核实。"
+    case "request_history_incomplete": return "未能完整核对求助历史，未发帖，避免重复求助。"
+    case "request_fast_price_changed": return "高速下载计费说明已变化，未请求高速下载。请核实新规则。"
+    case "request_schema_changed", "request_download_schema_changed", "request_download_redirect_blocked": return "网站页面或下载格式发生变化，已保留原帖，请稍后检查。"
+    case "request_transfer_failed", "request_transfer_timeout", "request_file_size_mismatch": return "文件传输失败、超时或字节数不符，未保存为成功文件。原帖保留，可再次尝试。"
+    case "request_metadata_failed": return "无法核实 DOI 和题名，未发帖。"
     case "download_identity_failed": return "文件未通过论文身份或完整性核验，没有保存到目标文件夹。"
     case "download_filesystem_error", "save_failed_partial_retained": return "保存失败，请检查磁盘空间与目录权限。若产生 .partial 文件，会保留以便恢复；不会覆盖已有 PDF。"
     case "save_name_conflict": return "目标目录同名文件过多，请选择其他目录。"
@@ -142,6 +159,13 @@ final class AppModel: ObservableObject {
     @Published var downloadPath = ""
     @Published var downloadTitle = ""
     @Published var downloadPhase = "输入 DOI，选择文件夹，然后开始下载。"
+    @Published var enableRequest = false
+    @Published var requestReward = "10"
+    @Published var requestCap = "50"
+    @Published var requestWait = "5"
+    @Published var requestFast = true
+    @Published var requestID = ""
+    @Published var requestReserved = 0
     weak var providerPeer: AppModel?
     private var process: Process?
     private var input: Pipe?
@@ -281,7 +305,12 @@ final class AppModel: ObservableObject {
             appendLog(checkinMessage)
         case "download_progress":
             let phase=object["phase"] as? String ?? ""
-            downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…"][phase] ?? phase
+            downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…", "free_sources_exhausted":"免费渠道未取得全文，开始科研通补缺…", "checking_existing_requests":"正在核对已有求助，避免重复发帖…", "posting_request":"正在发布求助…", "waiting_for_file":"正在等待他人应助，每 15 秒检查一次…", "requesting_download":"已发现附件，正在申请下载…", "receiving_pdf":"正在接收 PDF…"][phase] ?? phase
+            if let id=object["request_id"] as? String { requestID=id }
+            if let reserved=object["reserved"] as? Int { requestReserved=reserved }
+            if let remaining=object["remaining"] as? Int { downloadPhase += " 剩余 \(remaining) 秒" }
+            if let percent=object["percent"] as? Int { downloadPhase += " \(percent)%" }
+            appendLog(downloadPhase)
         case "personal_result":
             downloadPath=object["path"] as? String ?? ""
             downloadTitle=object["title"] as? String ?? ""
@@ -336,6 +365,14 @@ final class AppModel: ObservableObject {
         guard canDownload else { return }
         downloadPath=""; downloadTitle=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
         send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory])
+    }
+    func requestDownload(from source: AppModel) {
+        guard !busy, loggedIn, let reward=Int(source.requestReward),
+              let cap=Int(source.requestCap), let wait=Double(source.requestWait) else { return }
+        downloadPath=""; downloadTitle=""; requestID=""; requestReserved=0
+        message=""; downloadPhase="正在准备检索…"; state="downloading"
+        send(["action":"personal_download","doi":source.downloadDOI,"destination":source.downloadDirectory,
+              "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast])
     }
     func chooseDownloadDirectory() {
         let panel=NSOpenPanel()
@@ -515,7 +552,7 @@ struct ContentView: View {
                     Button("核实待确认上传",action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
-                Button(action:openPersonal) { Label("按 DOI 下载…",systemImage:"arrow.down.doc") }.tint(.primary)
+                Button(action:openPersonal) { Label("求助工作台…",systemImage:"arrow.down.doc") }.tint(.primary)
                     .accessibilityIdentifier("personal-download-button")
                 Button("配置免费渠道…") { model.showSettings=true }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
@@ -569,11 +606,21 @@ struct ProviderSettingsView: View {
 
 struct PersonalDownloadView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var accountModel: AppModel
+    var active: AppModel { model.enableRequest ? accountModel : model }
+    var requestValid: Bool {
+        guard let reward=Int(model.requestReward), let cap=Int(model.requestCap),
+              let wait=Double(model.requestWait) else { return false }
+        return reward >= 10 && cap >= reward && cap <= 10000 && wait.isFinite && wait > 0 && wait <= 1440
+    }
+    var canBegin: Bool { model.canDownload && (!model.enableRequest || (accountModel.loggedIn && !accountModel.busy && requestValid)) }
+    func begin() { if canBegin { if model.enableRequest { accountModel.requestDownload(from:model) } else { model.download() } } }
     var body: some View {
+        ScrollView {
         VStack(alignment:.leading,spacing:22) {
             VStack(alignment:.leading,spacing:8) {
-                Text("按 DOI 下载").font(.system(size:26,weight:.semibold))
-                Text("仅保存到本地 · 无需登录科研通 · 不上传、不消耗积分")
+                Text("求助工作台").font(.system(size:26,weight:.semibold))
+                Text("先检索全文；可选科研通补缺；核验后保存到本地")
                     .font(.callout).foregroundStyle(Theme.muted)
             }
             Divider()
@@ -581,7 +628,7 @@ struct PersonalDownloadView: View {
                 Text("论文 DOI").font(.headline)
                 TextField("10.1234/example 或 https://doi.org/…",text:$model.downloadDOI)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("personal-doi-input")
-                    .onSubmit { model.download() }.disabled(model.busy)
+                    .onSubmit { begin() }.disabled(active.busy)
             }
             VStack(alignment:.leading,spacing:8) {
                 Text("保存位置").font(.headline)
@@ -589,39 +636,76 @@ struct PersonalDownloadView: View {
                     TextField("绝对路径",text:$model.downloadDirectory).textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("personal-directory-input")
                     Button("选择文件夹…",action:model.chooseDownloadDirectory)
-                }.disabled(model.busy)
+                }.disabled(active.busy)
                 Text("支持中文路径；已有文件不会被覆盖。")
                     .font(.caption).foregroundStyle(Theme.muted)
+            }
+            VStack(alignment:.leading,spacing:12) {
+                Toggle("启用科研通求助",isOn:$model.enableRequest)
+                    .disabled(model.busy || accountModel.state == "downloading" || accountModel.state == "stopping")
+                    .accessibilityIdentifier("enable-request")
+                if model.enableRequest {
+                    Text(accountModel.loggedIn ? "使用主窗口已登录账号：\(accountModel.account)" : "请先在主窗口登录科研通")
+                        .font(.callout).foregroundStyle(accountModel.loggedIn ? Theme.muted : .red)
+                    HStack(alignment:.top,spacing:16) {
+                        VStack(alignment:.leading) { Text("悬赏积分"); TextField("10",text:$model.requestReward).accessibilityIdentifier("request-reward") }
+                        VStack(alignment:.leading) { Text("本篇累计上限"); TextField("50",text:$model.requestCap).accessibilityIdentifier("request-cap") }
+                        VStack(alignment:.leading) { Text("等待分钟"); TextField("5",text:$model.requestWait).accessibilityIdentifier("request-wait") }
+                    }.textFieldStyle(.roundedBorder).disabled(active.busy)
+                    Toggle("优先高速下载（最多额外 2 积分，计入本篇上限）",isOn:$model.requestFast).disabled(active.busy)
+                    Text("点击开始即授权本篇按上述悬赏发帖及下载。默认等待 5 分钟，每 15 秒查询；停止或超时不撤帖，再次开始检查原帖。不自动采纳或驳回附件。")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+                    if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
+                    if accountModel.busy && accountModel.state != "downloading" {
+                        Text("账号正在执行其他任务。请等待其结束或安全停止后再启动求助。").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                } else {
+                    Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
+                }
             }
             HStack {
                 Button("配置免费渠道…") { model.showSettings=true }.disabled(!model.canConfigure)
                 Spacer()
-                if model.busy {
-                    Button("取消下载",action:model.stop).disabled(model.state != "downloading")
+                if active.state == "downloading" || active.state == "stopping" {
+                    Button("停止本次任务",action:active.stop).disabled(active.state != "downloading")
                 } else {
-                    Button("检索并下载",action:model.download).buttonStyle(.borderedProminent)
-                        .disabled(!model.canDownload).accessibilityIdentifier("personal-download-start")
+                    Button(model.enableRequest ? "开始检索 / 继续原帖" : "检索并下载",action:begin).buttonStyle(.borderedProminent)
+                        .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
                 }
             }
             Divider()
             VStack(alignment:.leading,spacing:10) {
                 HStack(spacing:10) {
-                    if model.busy { ProgressView().controlSize(.small) }
-                    Text(model.message.isEmpty ? model.downloadPhase : model.message)
+                    if active.state == "downloading" { ProgressView().controlSize(.small) }
+                    Text(active.message.isEmpty ? active.downloadPhase : active.message)
                         .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
                 }
-                if !model.downloadPath.isEmpty {
-                    Text(model.downloadTitle).font(.headline).textSelection(.enabled)
-                    Text(model.downloadPath).font(.callout).foregroundStyle(Theme.muted).textSelection(.enabled)
-                    Button("在 Finder 中显示") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:model.downloadPath)])
+                if model.enableRequest && !active.requestID.isEmpty {
+                    HStack {
+                        Link("查看原帖 \(active.requestID)",destination:URL(string:"https://www.ablesci.com/assist/detail?id=\(active.requestID)")!)
+                        Text("累计预留 \(active.requestReserved) 分（非实际扣分回执）").font(.caption).foregroundStyle(Theme.muted)
                     }
+                }
+                if !active.downloadPath.isEmpty {
+                    Text(active.downloadTitle).font(.headline).textSelection(.enabled)
+                    Text(active.downloadPath).font(.callout).foregroundStyle(Theme.muted).textSelection(.enabled)
+                    Button("在 Finder 中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:active.downloadPath)])
+                    }
+                }
+                DisclosureGroup("任务日志") {
+                    VStack(alignment:.leading,spacing:6) {
+                        ForEach(Array(active.logs.suffix(8))) { line in
+                            Text(line.text).font(.system(size:12)).textSelection(.enabled)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
             Spacer(minLength:0)
-            Text("尝试开放获取与已授权出版商渠道，并核验全文。个人下载不要求再分发许可；无法访问的订阅内容不会被绕过。每次检索最多 90 秒。")
+            Text("免费检索最多 90 秒，科研通等待另计。仅保存可核验的 PDF，不自动导入 Zotero；不会绕过访问控制。应用关闭后不继续轮询。")
                 .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
         }.padding(28).frame(minWidth:620,minHeight:530)
+        }
             .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
             .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
@@ -657,8 +741,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func openPersonal() {
         if personalWindow == nil {
             let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:720,height:570),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-            panel.title="按 DOI 下载 · 科研通助手"; panel.minSize=NSSize(width:620,height:550)
-            panel.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel))
+            panel.title="求助工作台 · 科研通助手"; panel.minSize=NSSize(width:660,height:640)
+            panel.setContentSize(NSSize(width:740,height:760))
+            panel.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel,accountModel:model))
             panel.isReleasedWhenClosed=false; panel.delegate=self; panel.center(); personalWindow=panel
         }
         personalWindow?.makeKeyAndOrderFront(nil)
@@ -666,6 +751,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender:NSWindow)->Bool {
         if sender === personalWindow {
             if personalModel.state == "downloading" { personalModel.stop() }
+            if model.state == "downloading" { model.stop() }
             return true
         }
         NSApp.terminate(nil); return false
@@ -682,6 +768,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["personal_download_without_login"] = personalModel.canDownload && !personalModel.loggedIn
             model.state="running"
             checks["personal_during_help"] = personalModel.canDownload
+            checks["request_default_off"] = !personalModel.enableRequest
+            let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
+            checks["request_default_budget_valid"] = requestView.requestValid
+            personalModel.requestCap="9"
+            checks["request_bad_budget_rejected"] = !requestView.requestValid
+            personalModel.requestCap="50"
             model.state="signed_out"
             checks["unauthenticated_start_disabled"] = !model.canStart
             checks["upload_default_off"] = !model.allowUpload
@@ -713,13 +805,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
-            if scene == "personal" || scene == "personal-result" {
+            if scene == "personal" || scene == "personal-result" || scene == "request" {
                 // Render the personal surface in the test window, without real requests.
-                window.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel))
+                window.contentView=NSHostingView(rootView:PersonalDownloadView(model:personalModel,accountModel:model))
                 window.setContentSize(NSSize(width:720,height:570))
                 if scene == "personal-result" {
                     personalModel.state="download_complete"
                     personalModel.receive(["type":"personal_result","path":"/Users/example/Downloads/论文资料/10.1234_example.pdf","title":"Example Research Article — 界面自检数据","pages":12,"seconds":8.25,"validation":"verified"])
+                }
+                if scene == "request" {
+                    window.setContentSize(NSSize(width:740,height:820))
+                    personalModel.enableRequest=true
+                    model.receive(["type":"state","state":"downloading","logged_in":true,"account":"DEMO"])
+                    model.receive(["type":"download_progress","phase":"waiting_for_file","request_id":"TEST12","reserved":10,"remaining":240])
+                    model.appendLog("界面自检数据，未真实发帖、未消费积分。")
                 }
             }
             if scene == "compact" { window.setContentSize(NSSize(width:880,height:660)) }

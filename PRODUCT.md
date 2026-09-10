@@ -18,6 +18,11 @@ and count. Accurate state and safe stopping matter more than promising earnings.
 An independent DOI-download window saves verified PDFs to a user-chosen local
 directory, without an AbleSci login or any upload. Its worker and records are
 isolated from helping; both surfaces share in-memory provider configuration.
+The request workbench optionally escalates missing PDFs to an explicitly budgeted
+AbleSci request using the main engine's authenticated session. Paid requesting and
+helping are serialized; free-only downloads retain their independent worker.
+Expose polling, retained original requests, point reservations and stop controls.
+Never label a local fixture test as verified live paid-request completion.
 
 ## Brand Personality
 
