@@ -110,6 +110,15 @@ class DesktopWorker:
             self.lock_file.close()
             self.lock_file = None
 
+    def cleanup_logs_if_safe(self):
+        if not self.ledger or self.has_uncertain():
+            return
+        for path in (self.log_path, self.root / 'desktop.previous.log', self.root / 'runtime.jsonl'):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
     def login(self, command):
         self.close_account()
         self.status('signing_in')
@@ -332,6 +341,8 @@ class DesktopWorker:
                     self.snapshot()
                     self.status('needs_review', reason)
                 finally:
+                    if command.get('action') == 'start' and self.state in ('ready', 'completed', 'stopped'):
+                        self.cleanup_logs_if_safe()
                     command.clear()
                     self.busy.clear()
         finally:

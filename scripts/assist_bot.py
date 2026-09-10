@@ -940,6 +940,13 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     # The server acknowledged the upload. Do not claim acceptance or points yet.
     ledger.save(ident, 'uploaded', record)
     progress('upload_acknowledged', request_id=ident, acceptance='not_verified')
+    # Deterministic acknowledgement: remove only this private acquisition
+    # artifact. The ledger retains its DOI/hash for duplicate protection.
+    for candidate in (Path(artifact['pdf']), Path(artifact['pdf']).with_suffix('.json')):
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def upload_limit_reached(ledger, args):
