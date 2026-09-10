@@ -194,6 +194,8 @@ def detail_page(html, expected_id):
 def scan_filtered(site, publishers):
     """Use only current site-advertised filters, not guessed endpoints."""
     html = site.call('/assist/index?status=waiting')
+    from help_scheduler import next_page
+    site.waiting_next = next_page(html)
     ordinary = scan_page(html)
     paths = {}
     for a in Page(html).root.all('a'):
@@ -603,6 +605,9 @@ class Ledger:
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT, updated REAL, data TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS events (at REAL, id TEXT, state TEXT)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS jobs_state_updated ON jobs(state,updated)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS events_state_at ON events(state,at)')
+        self.compact_records = False
         self.db.commit()
 
     def save(self, ident, state, data):
@@ -615,9 +620,16 @@ class Ledger:
                 return [sanitize(v) for v in value]
             return value
         clean = sanitize(data)
+        previous = self.state(ident)
+        if self.compact_records and isinstance(clean.get('artifact'), dict):
+            # Keep identity, hashes, license proof and diagnostics, not a second
+            # copy of publisher metadata or the full acquisition event transcript.
+            clean['artifact'].pop('metadata', None)
+            clean['artifact'].pop('events', None)
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)', (ident, state, time.time(), json.dumps(clean)))
-            self.db.execute('INSERT INTO events VALUES (?,?,?)', (time.time(), ident, state))
+            if not self.compact_records or previous is None or previous[0] != state:
+                self.db.execute('INSERT INTO events VALUES (?,?,?)', (time.time(), ident, state))
 
     def state(self, ident):
         return self.db.execute('SELECT state,updated FROM jobs WHERE id=?', (ident,)).fetchone()
@@ -629,14 +641,33 @@ class Ledger:
     def summary(self):
         return dict(self.db.execute('SELECT state,COUNT(*) FROM jobs GROUP BY state'))
 
+    def runnable(self, ident, live, now=None):
+        previous = self.state(ident)
+        if previous is None:
+            return True
+        state, updated = previous
+        return (state in ('run_deadline', 'download_incomplete') or (live and state == 'ready') or
+                (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed')
+                 and (time.time() if now is None else now) - updated >= 21600))
+
     def candidates(self, fresh, live, limit, now=None, retry_failed=False, retry_before=None, retry_file_license=False):
         """Resume saved work even after the request disappears from the first page."""
         now = time.time() if now is None else now
-        saved = self.db.execute('SELECT id,state,updated FROM jobs ORDER BY updated,id').fetchall()
+        # Only potential resumable work, never materialize the complete ledger.
+        saved = self.db.execute("SELECT id,state,updated FROM jobs WHERE state IN "
+            "('run_deadline','download_incomplete','ready','file_license_not_confirmed',"
+            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') "
+            "ORDER BY updated,id")
+        from itertools import islice
+        saved = list(islice((row for row in saved if (row[1] in ('run_deadline','download_incomplete') or
+            (live and row[1] == 'ready') or
+            (retry_file_license and row[1] == 'file_license_not_confirmed' and (retry_before is None or row[2] < retry_before)) or
+            (row[1] in ('no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') and
+             ((retry_failed and (retry_before is None or row[2] < retry_before)) or now-row[2] >= 21600)))), limit))
         rows = {ident: (state, updated) for ident, state, updated in saved}
 
         def runnable(ident):
-            previous = rows.get(ident)
+            previous = rows.get(ident) or self.state(ident)
             if previous is None:
                 return True
             state, updated = previous
@@ -975,6 +1006,10 @@ def process_candidates(site, ledger, candidates, end, args):
     """Bounded parallel reads; the owning thread alone checks state and uploads."""
     pending = {}
     seen_at = time.monotonic()
+    scheduler = getattr(args, 'scheduler', None)
+    def discover():
+        if scheduler and time.monotonic() < end and not STOP.is_set():
+            scheduler.tick()
 
     def collect(block, allow_writes=True):
         if not pending:
@@ -987,6 +1022,8 @@ def process_candidates(site, ledger, candidates, end, args):
             except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
+            if scheduler:
+                scheduler.remember(item['doi'], artifact)
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
             progress('pdf_result', request_id=ident, result=artifact['status'], reason=artifact.get('reason'),
                      metadata_seconds=artifact.get('metadata_seconds'), metadata_cached=artifact.get('metadata_cached'))
@@ -1008,8 +1045,12 @@ def process_candidates(site, ledger, candidates, end, args):
                      seconds=round(time.monotonic()-started, 3),
                      queue_inclusive_seconds=round(time.monotonic()-seen_at, 3),
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
+        if allow_writes:
+            discover()
 
-    with ThreadPoolExecutor(max_workers=args.lookup_workers) as pool:
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    with ExitStack() as scratch, ThreadPoolExecutor(max_workers=args.lookup_workers) as pool:
         try:
             for entry in candidates:
                 collect(False)
@@ -1029,7 +1070,19 @@ def process_candidates(site, ledger, candidates, end, args):
                     ledger.save(item['id'], 'run_deadline', dict(item=item))
                     break
                 progress('pdf_lookup', request_id=item['id'], doi=item['doi'])
-                future = pool.submit(lookup_child, ledger.root / 'papers', item['doi'], end, args.lookup_seconds)
+                if scheduler:
+                    cached = scheduler.cached_failure(item['doi'])
+                    if cached:
+                        ledger.save(item['id'], cached['status'], dict(item=item, artifact=cached))
+                        progress('lookup_cache_hit', request_id=item['id'], doi=item['doi'])
+                        continue
+                    progress('candidate_started', request_id=item['id'],
+                             queue_inclusive_seconds=round(started-entry.get('discovered_at', started), 3),
+                             reason=entry.get('lane', 'saved'))
+                root = ledger.root / 'papers'
+                if getattr(args, 'ephemeral_papers', False):
+                    root = Path(scratch.enter_context(TemporaryDirectory(prefix='help-run-', dir=ledger.root)))
+                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds)
                 pending[future] = (item, started)
             while pending:
                 collect(True)

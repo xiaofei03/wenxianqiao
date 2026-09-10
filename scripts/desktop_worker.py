@@ -24,6 +24,7 @@ from urllib.parse import urlsplit, urljoin, parse_qs
 import assist_bot as bot
 import personal_download
 import request_download
+from help_scheduler import Scheduler
 from checkin import DailyCheckin
 
 PROTOCOL = 1
@@ -160,6 +161,7 @@ class DesktopWorker:
             raise bot.Halt('another_runner_owns_this_work_directory') from None
         self.lock_file = lock
         self.ledger = bot.Ledger(folder)
+        self.ledger.compact_records = True
         self.site, self.owner = site, owner
         self.checkin = DailyCheckin(folder)
         self.checkin_immediate.set()
@@ -211,9 +213,12 @@ class DesktopWorker:
         initial = self.attempts()
         self.run_initial_attempts = initial
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
-            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=6,
+            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=2,
             lookup_workers=2, lookup_seconds=25, continue_uncertain=True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
+        scheduler = Scheduler(self.site, self.ledger, live)
+        args.scheduler = scheduler
+        args.ephemeral_papers = True
         self.status('running')
         next_reconcile = 0.0
         failures = 0
@@ -228,8 +233,8 @@ class DesktopWorker:
             try:
                 if live:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
-                fresh = bot.scan_filtered(self.site, [])
-                candidates = self.ledger.candidates(fresh, live, 6)
+                scheduler.tick(history=True)
+                candidates = scheduler.take(2)
                 bot.process_candidates(self.site, self.ledger, candidates, end, args)
                 failures = 0
                 self.snapshot()
@@ -238,7 +243,7 @@ class DesktopWorker:
                     break
                 # Drain candidates already observed before polling slowly again.
                 # Per-site 3s request spacing and bounded PDF workers are unchanged.
-                backlog = any(self.ledger.state(entry['id']) is None for entry in fresh)
+                backlog = bool(scheduler.new or scheduler.old)
                 delay = 3 if backlog else 30
                 bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
             except bot.Halt as exc:

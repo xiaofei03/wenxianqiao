@@ -57,7 +57,7 @@ class LookupEfficiencyTests(unittest.TestCase):
             engine.assert_not_called()
 
     def test_backlog_uses_short_wait_but_empty_queue_uses_normal_wait(self):
-        for fresh,expected in (([{'id':'NEW'}],3),([],30)):
+        for fresh,expected in (([{'id':f'NEW{i}'} for i in range(7)],3),([],30)):
             with tempfile.TemporaryDirectory() as folder:
                 worker=DesktopWorker(folder,lambda _:None)
                 worker.site,worker.owner=MagicMock(),'ME'
