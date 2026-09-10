@@ -497,6 +497,7 @@ class DesktopWorker:
         bot.TRACE_FILE = None
         self.emit('hello', protocol=PROTOCOL, browser_required=False, ai_required=False)
         self.status('signed_out')
+        self.emit('idle')
         try:
             while not self.closing.is_set():
                 try:
@@ -524,6 +525,7 @@ class DesktopWorker:
                         self.cleanup_logs_if_safe()
                     command.clear()
                     self.busy.clear()
+                    self.emit('idle')
                     if self.session_expired:
                         self.close_account()
                         self.status('signed_out', 'login_required')

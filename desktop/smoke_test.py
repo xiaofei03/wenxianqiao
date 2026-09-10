@@ -96,7 +96,7 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark'):
+for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()

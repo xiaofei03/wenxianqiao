@@ -21,6 +21,27 @@ enum SessionVault {
     static func clear() { SecItemDelete(query as CFDictionary) }
 }
 
+enum ProviderVault {
+    static var query: [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.ablescihelper.providers",kSecAttrAccount as String:"active"] }
+    static func load() -> Data? {
+        var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+        var result: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary,&result) == errSecSuccess ? result as? Data : nil
+    }
+    static func save(_ data:Data) -> Bool {
+        let status=SecItemUpdate(query as CFDictionary,[kSecValueData as String:data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var q=query; q[kSecValueData as String]=data
+        q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(q as CFDictionary,nil) == errSecSuccess
+    }
+    static func clear() -> Bool {
+        let status=SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
 enum Theme {
     // OKLCH seed 290°, restrained accent. Native semantic surfaces support dark mode.
     static func oklch(_ l: Double, _ c: Double, _ h: Double) -> Color {
@@ -191,6 +212,11 @@ final class AppModel: ObservableObject {
     @Published var contactEmail = ""
     @Published var openAlex = ""
     @Published var elsevier = ""
+    @Published var rememberProviders = false
+    @Published var providerError = ""
+    var providerRestorePending = false
+    var saveProviderData: (Data) -> Bool = ProviderVault.save
+    var clearProviderData: () -> Bool = ProviderVault.clear
     @Published var started: Date?
     @Published var stopped: Date?
     @Published var showSettings = false
@@ -340,6 +366,10 @@ final class AppModel: ObservableObject {
                     }
                 } else { message="未能读取保存的登录，请重新登录。" }
             }
+        case "idle":
+            if providerRestorePending && (state == "ready" || (state == "signed_out" && (isPersonal || !rememberLogin))) {
+                providerRestorePending=false; send(providerCommand)
+            }
         case "session_expired":
             message="科研通登录已失效，请重新登录。"; appendLog(message)
             loggedIn=false; currentPoints=nil; pendingPoints=nil
@@ -404,7 +434,9 @@ final class AppModel: ObservableObject {
             downloadPhase=String(format:"%@ · %d 页 · %.2f 秒", reused ? "已有相同文件，未重复保存" : "已保存并核验",pages,seconds)
             if object["validation"] as? String == "probably_correct" { downloadPhase += " · 身份较可信，建议复核" }
             appendLog(downloadPhase)
-        case "configured": message="渠道配置已用于当前会话，退出后不会保存密钥。"; openAlex=""; elsevier=""; showSettings=false
+        case "configured":
+            message=rememberProviders ? "渠道配置已应用，并记住在本机钥匙串。" : "渠道配置已应用，仅用于本次会话。"
+            showSettings=false
         default: break
         }
     }
@@ -455,10 +487,35 @@ final class AppModel: ObservableObject {
         guard canConfigure else { return }
         guard emailValid else { message="请先填写有效的联系邮箱，API key 可不填。"; return }
         contactEmail=contactEmail.trimmingCharacters(in:.whitespacesAndNewlines)
-        providerPeer?.contactEmail=contactEmail
-        let command=["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]
+        providerError=""
+        guard [openAlex,elsevier].allSatisfy({ $0.count <= 2048 && !$0.contains("\n") }) else {
+            providerError="API key 格式无效，请检查后重试。"; return
+        }
+        let command=providerCommand
+        if rememberProviders {
+            guard let data=try? JSONSerialization.data(withJSONObject:command), saveProviderData(data) else {
+                providerError="钥匙串保存失败，请允许访问后重试，或取消记住配置。"; return
+            }
+        } else if !clearProviderData() {
+            providerError="未能移除已保存配置，请检查钥匙串访问权限后重试。"; return
+        }
+        if !CommandLine.arguments.contains("--self-test") { UserDefaults.standard.set(rememberProviders,forKey:"rememberProviders") }
+        providerPeer?.contactEmail=contactEmail; providerPeer?.openAlex=openAlex; providerPeer?.elsevier=elsevier
+        providerPeer?.rememberProviders=rememberProviders
         send(command)
         providerPeer?.send(command)
+    }
+    var providerCommand: [String:String] {
+        ["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]
+    }
+    func restoreProviders(_ data: Data) -> Bool {
+        guard let values=try? JSONSerialization.jsonObject(with:data) as? [String:String],
+              let email=values["SCANSCI_EMAIL"],
+              email.range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil,
+              values.values.allSatisfy({ $0.count <= 2048 && !$0.contains("\n") }) else { return false }
+        contactEmail=email; openAlex=values["OPENALEX_API_KEY"] ?? ""; elsevier=values["ELSEVIER_API_KEY"] ?? ""
+        rememberProviders=true; providerRestorePending=true
+        return true
     }
     func download() {
         guard requireEmail() else { return }
@@ -768,23 +825,35 @@ struct ContentView: View {
 
 struct ProviderSettingsView: View {
     @ObservedObject var model: AppModel
+    @State private var email = ""
+    @State private var openAlex = ""
+    @State private var elsevier = ""
+    @State private var remember = false
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             Text("免费渠道配置").font(.title2.bold())
-            Text("联系邮箱必填，两个 API key 选填。配置在两个工作台共用，密钥仅用于本次会话。")
+            Text("联系邮箱必填，两个 API key 选填。配置在两个工作台共用。")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             Form {
-                TextField("联系邮箱（必填）",text:$model.contactEmail)
-                SecureField("OpenAlex API key（选填）",text:$model.openAlex)
-                SecureField("Elsevier API key（选填）",text:$model.elsevier)
+                TextField("联系邮箱（必填）",text:$email)
+                SecureField("OpenAlex API key（选填）",text:$openAlex)
+                SecureField("Elsevier API key（选填）",text:$elsevier)
             }.textFieldStyle(.roundedBorder)
+            Toggle("记住配置",isOn:$remember).accessibilityIdentifier("remember-providers")
+            Text("保存在本机钥匙串，下次启动自动恢复。取消勾选并应用后移除保存内容。")
+                .font(.caption).foregroundStyle(Theme.muted)
             Text("分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。")
                 .font(.caption).foregroundStyle(Theme.muted)
-            if !model.emailValid { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
+            if email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
                 .font(.caption).foregroundStyle(.red) }
-            HStack { Spacer(); Button("取消") { model.showSettings=false; model.openAlex=""; model.elsevier="" }
-                Button("应用到当前会话",action:model.configure).buttonStyle(.borderedProminent).disabled(!model.canConfigure) }
+            if !model.providerError.isEmpty { Text(model.providerError).foregroundStyle(.red).font(.caption) }
+            HStack { Spacer(); Button("取消") { model.showSettings=false }
+                Button(remember ? "保存并应用" : "应用配置") {
+                    model.contactEmail=email; model.openAlex=openAlex; model.elsevier=elsevier; model.rememberProviders=remember
+                    model.configure()
+                }.buttonStyle(.borderedProminent).disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
         }.padding(28).frame(width:480)
+        .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; remember=model.rememberProviders }
     }
 }
 
@@ -909,6 +978,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model=AppModel()
         personalModel=AppModel(personal:true)
         model.providerPeer=personalModel; personalModel.providerPeer=model
+        if !CommandLine.arguments.contains("--self-test"), UserDefaults.standard.bool(forKey:"rememberProviders") {
+            if let data=ProviderVault.load(), model.restoreProviders(data), personalModel.restoreProviders(data) {
+                // Each engine applies its own copy after startup/login is ready.
+            } else {
+                model.providerError="无法读取保存的配置，请重新填写或允许钥匙串访问。"
+                model.showSettings=true
+            }
+        }
         let root=ContentView(model:model,personalModel:personalModel)
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title="文献桥"
@@ -975,6 +1052,23 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["request_default_off"] = !personalModel.enableRequest
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
+            let configTest=AppModel(launch:false), configPeer=AppModel(launch:false,personal:true)
+            configTest.providerPeer=configPeer; configPeer.providerPeer=configTest
+            configTest.state="signed_out"; configPeer.state="signed_out"
+            var savedConfig: Data?
+            configTest.saveProviderData={ savedConfig=$0; return true }
+            configTest.clearProviderData={ savedConfig=nil; return true }
+            configTest.contactEmail="reader@example.org"; configTest.openAlex="fixture-key"; configTest.rememberProviders=true
+            configTest.configure()
+            let restored=AppModel(launch:false)
+            checks["provider_saved_restore"] = savedConfig != nil && restored.restoreProviders(savedConfig!) && restored.openAlex == "fixture-key" && restored.contactEmail == "reader@example.org"
+            checks["provider_shared_optional_keys"] = configPeer.contactEmail == configTest.contactEmail && configPeer.openAlex == "fixture-key" && configPeer.elsevier.isEmpty
+            checks["provider_restore_waits_for_idle"] = restored.providerRestorePending
+            configTest.rememberProviders=false; configTest.configure()
+            checks["provider_forget_clears_saved"] = savedConfig == nil
+            configTest.rememberProviders=true; configTest.saveProviderData={ _ in false }; configTest.configure()
+            checks["provider_save_failure_visible"] = !configTest.providerError.isEmpty
+            checks["provider_corrupt_rejected"] = !restored.restoreProviders(Data("{}".utf8))
             model.loggedIn=true
             personalModel.enableRequest=true
             checks["request_editable_during_help"] = requestView.canBegin && !requestView.active.busy
@@ -1023,6 +1117,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene == "providers" {
+                model.contactEmail="reader@example.org"; model.rememberProviders=true
+                window.contentView=NSHostingView(rootView:ProviderSettingsView(model:model))
+                window.setContentSize(NSSize(width:600,height:530))
+            }
             if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" {
                 // Render the personal surface in the test window, without real requests.
                 model.showingRequest=true
