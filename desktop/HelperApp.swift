@@ -69,7 +69,7 @@ func stateLabel(_ value: String) -> String {
      "license_metadata_missing":"未找到许可信息", "license_conditional":"许可有附加条件",
      "license_other_version":"许可版本不符", "license_terms_review":"出版商条款待核对",
      "license_date_missing":"许可日期不完整", "license_not_effective":"许可尚未生效",
-     "license_metadata_invalid":"许可信息异常", "metadata_lookup_failed":"许可查询失败",
+     "license_metadata_invalid":"许可信息异常", "metadata_lookup_failed":"文献元数据查询失败",
      "license_metadata_allowed":"元数据许可符合",
      "no_verified_pdf":"暂无合格 PDF", "lookup_timeout":"查找超时", "lookup_failed":"查找失败",
      "skipped":"已跳过", "run_deadline":"等待下轮", "download_incomplete":"下载未完成",
@@ -409,7 +409,7 @@ final class AppModel: ObservableObject {
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
         state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
-        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true])
+        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":true])
     }
     func stop() {
         state="stopping"; message="正在结束网络请求并保存状态。上传中的操作不会被盲目重试。"
@@ -519,7 +519,7 @@ struct ContentView: View {
                     VStack(spacing:12) {
                         Image(systemName:"doc.text.magnifyingglass").font(.system(size:32)).foregroundStyle(.secondary)
                         Text("还没有处理记录").font(.headline)
-                        Text("登录后启动一轮任务。程序会先核实论文和分享许可，\n再根据你的授权决定是否上传。")
+                        Text("登录后启动一轮任务。测试版核验PDF后尝试上传，\n不核查分享许可。")
                             .multilineTextAlignment(.center).foregroundStyle(Theme.muted)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
@@ -532,7 +532,7 @@ struct ContentView: View {
                             }.padding(.vertical,6)
                         }.width(min:200,ideal:360)
                         TableColumn("处理状态") { job in
-                            Text(job.state == "ready" ? "可上传（已核验）" : stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
+                            Text(job.state == "ready" ? "待上传（PDF已核验）" : stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
                                 .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" :
                                       job.reason.isEmpty ? stateLabel(job.state) : licenseReasonLabel(job.reason))
                         }.width(130)
@@ -564,7 +564,7 @@ struct ContentView: View {
                     }
                 } label: { Text("实时日志").font(.headline) }
                 .padding(16).accessibilityIdentifier("runtime-log")
-                Text("上传成功不等于被采纳或获得积分。只处理已核实允许分享的文件。")
+                Text("测试模式：不核查分享许可。上传成功不等于被采纳或获得积分。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
             }
@@ -737,7 +737,7 @@ struct ProviderSettingsView: View {
                 SecureField("OpenAlex API key（选填）",text:$model.openAlex)
                 SecureField("Elsevier API key（选填）",text:$model.elsevier)
             }.textFieldStyle(.roundedBorder)
-            Text("API 访问权限不等于允许分享全文，程序仍会检查文件许可。")
+            Text("此测试版跳过分享许可核查，保留PDF身份与完整性核验。API访问权限不代表分享授权。")
                 .font(.caption).foregroundStyle(Theme.muted)
             if !model.emailValid { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
                 .font(.caption).foregroundStyle(.red) }

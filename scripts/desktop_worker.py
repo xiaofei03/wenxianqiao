@@ -264,6 +264,7 @@ class DesktopWorker:
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
             max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
             lookup_workers=3, lookup_seconds=25, continue_uncertain=True,
+            unverified_sharing=command.get('unverified_sharing') is True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         scheduler = Scheduler(self.site, self.ledger, live)
         args.scheduler = scheduler

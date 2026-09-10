@@ -688,11 +688,13 @@ class Ledger:
         return list(unique.values())[:limit]
 
 
-def lookup_child(root, doi, deadline, lookup_seconds=180):
+def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=False):
     """Stop a lookup on SIGTERM promptly; never orphan a long PDF parser process."""
     entry = [] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
     command = [sys.executable, *entry, 'resolve',
                '--work-dir', str(root), '--doi', doi, '--lookup-seconds', str(lookup_seconds)]
+    if unverified_sharing:
+        command.append('--unverified-sharing')
     end = min(deadline, time.monotonic() + lookup_seconds)
     if STOP.is_set():
         raise StopRequested('stopped')
@@ -805,7 +807,7 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
     return time.monotonic() + interval
 
 
-def resolve(root, doi, lookup_seconds=180):
+def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):
     """Reuse existing free lookup, but require additional redistribution evidence."""
     from free_sources import FreeSources
     from paper_core import cached_crossref, validate_pdf
@@ -818,10 +820,11 @@ def resolve(root, doi, lookup_seconds=180):
     except Exception as error:
         # Do not leak raw URLs, query parameters or response bodies into logs.
         return dict(status='metadata_lookup_failed', doi=doi, reason=type(error).__name__)
-    decision = license_assessment(meta)
+    decision = (dict(status='license_not_checked', reason='user_requested_test')
+                if unverified_sharing else license_assessment(meta))
     proof = decision.get('proof')
     metadata_seconds = round(time.monotonic()-started, 3)
-    if not proof:
+    if not proof and not unverified_sharing:
         # Crossref can omit licenses even when OA registries carry an explicit
         # license. Perform one bounded supplemental check before giving up.
         proof = supplemental_license(meta)
@@ -851,14 +854,16 @@ def resolve(root, doi, lookup_seconds=180):
     # Match the license in the actual file too. A bare OA flag, personal subscription
     # or a license for a different version is not permission to redistribute this PDF.
     reader = PdfReader(path)
-    file_proof = file_license_evidence(reader, proof)
+    file_proof = None if unverified_sharing else file_license_evidence(reader, proof)
     texts = '\n'.join(p.extract_text() or '' for p in reader.pages)
     compact = re.sub(r'\s+', '', texts).lower()
-    if not file_proof:
+    if not file_proof and not unverified_sharing:
         return dict(status='file_license_not_confirmed', doi=doi, reason='pdf_missing_matching_license')
     if any(s in compact for s in ('acceptedmanuscript', 'authoracceptedmanuscript', 'uncorrectedproof')):
         return dict(status='version_needs_review', doi=doi)
     return dict(status='ready', doi=doi, metadata=meta, pdf=str(path), sha256=check['sha256'],
+                sharing_policy='user_requested_unverified' if unverified_sharing else 'verified_license',
+                license_status='not_checked' if unverified_sharing else 'verified',
                 metadata_seconds=metadata_seconds, metadata_cached=cached,
                 validation=check, license=proof, file_license=file_proof, source=found.get('source'), source_url=found.get('source_url'),
                 repository_id=found.get('repository_id'), source_attribution=found.get('source_attribution'),
@@ -896,7 +901,8 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     raw = path.read_bytes()
     if checked['status'] != 'verified' or hashlib.sha256(raw).hexdigest() != artifact['sha256']:
         raise Halt('pdf_changed_since_verification')
-    if not artifact.get('license') or len(raw) > 50 * 1024 * 1024:
+    if ((not artifact.get('license') and artifact.get('sharing_policy') != 'user_requested_unverified')
+            or len(raw) > 50 * 1024 * 1024):
         raise Halt('rights_or_size_check_failed')
     filename = 'article-' + artifact['sha256'][:20] + '.pdf'
     if artifact.get('source') == 'pmc_cloud':
@@ -1061,7 +1067,8 @@ def process_candidates(site, ledger, candidates, end, args):
                 temporary = TemporaryDirectory(prefix='help-run-', dir=ledger.root)
                 root = Path(temporary.name)
             try:
-                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds)
+                options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
+                future = pool.submit(lookup_child, root, item['doi'], end, args.lookup_seconds, **options)
             except BaseException:
                 if temporary:
                     temporary.cleanup()
@@ -1188,6 +1195,8 @@ def main():
     parser.add_argument('--publisher', action='append', default=[],
                         help='Prioritize a currently advertised waiting-list publisher filter; repeat at most three times')
     parser.add_argument('--allow-upload', action='store_true')
+    parser.add_argument('--unverified-sharing', action='store_true',
+                        help='Explicit test mode: skip license checks; keep PDF identity, size and duplicate guards')
     parser.add_argument('--retry-lookups', action='store_true',
                         help='Retry failed read-only PDF lookups after fixing a source; never retry uploads')
     parser.add_argument('--retry-file-license', action='store_true',
@@ -1215,7 +1224,8 @@ def main():
             print(json.dumps({'stage': 'runtime_ready', **runtime}), flush=True)
     if args.mode == 'resolve':
         from paper_core import doi_normalize
-        print(json.dumps(resolve(args.work_dir, doi_normalize(args.doi or ''), args.lookup_seconds)))
+        print(json.dumps(resolve(args.work_dir, doi_normalize(args.doi or ''), args.lookup_seconds,
+                                 unverified_sharing=args.unverified_sharing)))
         return
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: STOP.set())
