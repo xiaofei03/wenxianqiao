@@ -34,11 +34,11 @@ build_icon(root / 'desktop' / 'assets' / 'BookBridge.png', build,
            resources / 'AppIcon.icns')
 shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
 subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macosx14.0',
-    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'),
+    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='28',
-    CFBundleShortVersionString='0.2.3', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='29',
+    CFBundleShortVersionString='0.2.4', CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')

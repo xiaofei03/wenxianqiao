@@ -62,6 +62,25 @@ class PointsTests(unittest.TestCase):
         for html in ('可获得10积分', '<span id="point-has">?</span>', '<span id="point-has">1</span><span id="point-has">2</span>'):
             with self.assertRaises(ValueError): balance(html)
 
+    def test_saved_session_expiry_only_on_explicit_login_form(self):
+        from desktop_worker import DesktopWorker
+        from assist_bot import Halt
+        cookie=http.cookiejar.Cookie(0,'session','FIXTURE',None,False,'.ablesci.com',True,True,
+                                     '/',True,True,None,True,None,None,{},False)
+        # Build records via the same export path as a real session, without live requests.
+        with tempfile.TemporaryDirectory() as root:
+            events=[]; site=Mock(); site.jar=http.cookiejar.CookieJar(); site.jar.set_cookie(cookie)
+            site.call.return_value='<a href="/user/home?id=ME">Me</a>'
+            worker=DesktopWorker(root,events.append,lambda:site)
+            worker.login(dict(username='u',password='p',remember_login=True))
+            saved=next(e['session'] for e in events if e['type']=='saved_session')
+            worker.close_account()
+            for html,reason in [('<form><input type="password"></form>','saved_login_expired'),
+                                ('<html>verify your identity</html>','logged_in_account_id_not_confirmed')]:
+                site.call.return_value=html
+                with self.assertRaisesRegex(Halt,reason): worker.login(dict(session=saved))
+                worker.close_account()
+
     def test_dedup_and_paid_excluded(self):
         rows, nxt = pending_page(table([('A','待审核',10),('A','待审核',10),('B','已采纳',50)]))
         self.assertEqual(rows, {'A':10})

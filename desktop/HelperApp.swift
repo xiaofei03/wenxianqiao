@@ -1,55 +1,14 @@
 import AppKit
 import SwiftUI
-import Security
 
 enum VaultIO {
-    // OS authentication may wait indefinitely; it must never occupy AppKit's main thread.
+    // Keep file restoration off AppKit's main thread.
     static let queue=DispatchQueue(label:"org.ablescihelper.vault",qos:.userInitiated)
     static func load(_ reader:@escaping ()->Data?,completion:@escaping (Data?)->Void) {
         queue.async {
             let data=reader()
             DispatchQueue.main.async { completion(data) }
         }
-    }
-}
-
-enum SessionVault {
-    static var query: [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.ablescihelper.session",kSecAttrAccount as String:"active"] }
-    static func load() -> Data? {
-        var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
-        var result: CFTypeRef?
-        return SecItemCopyMatching(q as CFDictionary,&result) == errSecSuccess ? result as? Data : nil
-    }
-    static func save(_ data:Data) -> Bool {
-        let attrs=[kSecValueData as String:data]
-        let status=SecItemUpdate(query as CFDictionary,attrs as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        var q=query; q[kSecValueData as String]=data
-        q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(q as CFDictionary,nil) == errSecSuccess
-    }
-    static func clear() { SecItemDelete(query as CFDictionary) }
-}
-
-enum ProviderVault {
-    static var query: [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.ablescihelper.providers",kSecAttrAccount as String:"active"] }
-    static func load() -> Data? {
-        var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
-        var result: CFTypeRef?
-        return SecItemCopyMatching(q as CFDictionary,&result) == errSecSuccess ? result as? Data : nil
-    }
-    static func save(_ data:Data) -> Bool {
-        let status=SecItemUpdate(query as CFDictionary,[kSecValueData as String:data] as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        var q=query; q[kSecValueData as String]=data
-        q[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(q as CFDictionary,nil) == errSecSuccess
-    }
-    static func clear() -> Bool {
-        let status=SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -233,6 +192,11 @@ final class AppModel: ObservableObject {
     @Published var pointsFailures: Set<String> = []
     @Published var rememberLogin = false
     private var restoreAttempted = false
+    private var restoringSession = false
+    private var credentialFallbackPending = false
+    private var credentialFallbackAttempted = false
+    private var pendingCredentials: [String:String]?
+    private var rememberedCredentials: [String:String]?
     private var isPersonal = false
     @Published var message = ""
     @Published var jobs: [Job] = []
@@ -255,6 +219,7 @@ final class AppModel: ObservableObject {
     var providerRestorePending = false
     var saveProviderData: (Data) -> Bool = ProviderVault.save
     var clearProviderData: () -> Bool = ProviderVault.clear
+    var testCommandObserver: (([String:Any])->Void)?
     @Published var started: Date?
     @Published var stopped: Date?
     @Published var showSettings = false
@@ -424,26 +389,44 @@ final class AppModel: ObservableObject {
                 message=downloadPhase + " " + message
             }
             if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
-            if next == "ready" { appendLog("账号已确认：\(account)") }
+            if next == "ready" {
+                appendLog("账号已确认：\(account)")
+                restoringSession=false
+                if let credentials=pendingCredentials { rememberedCredentials=credentials; pendingCredentials=nil }
+            } else if next == "needs_review" {
+                pendingCredentials=nil
+                if restoringSession, ["saved_login_expired","login_required"].contains(object["reason"] as? String ?? "") {
+                    credentialFallbackPending=true
+                }
+                restoringSession=false
+            }
             if next == "signed_out", !restoreAttempted, !isPersonal, rememberLogin, !CommandLine.arguments.contains("--self-test") {
                 restoreAttempted=true
-                message="正在读取保存的登录；如有钥匙串提示，请在系统弹窗中授权。"
+                message="正在恢复本机保存的登录…"
                 VaultIO.load(SessionVault.load) { [weak self] data in
                     guard let self, !self.terminating, self.rememberLogin, self.state == "signed_out", !self.busy else { return }
-                    if let data, let session=try? JSONSerialization.jsonObject(with:data) {
-                        self.send(["action":"login","session":session,"remember_login":true,"auto_checkin":self.autoCheckin])
-                    } else { self.message="未能读取保存的登录，请重新登录。" }
+                    if let data { self.restoreLogin(data) }
+                    else { self.message="请登录一次并勾选记住登录；以后从本机恢复，不再访问钥匙串。" }
+                    self.applyRestoredProvidersIfIdle()
                 }
             }
         case "idle":
+            if credentialFallbackPending {
+                credentialFallbackPending=false
+                retrySavedCredentials()
+            }
             applyRestoredProvidersIfIdle()
         case "session_expired":
             message="科研通登录已失效，请重新登录。"; appendLog(message)
             loggedIn=false; currentPoints=nil; pendingPoints=nil
         case "saved_session":
             if rememberLogin, !isPersonal, !CommandLine.arguments.contains("--self-test"),
-               let session=object["session"], let data=try? JSONSerialization.data(withJSONObject:session) {
-                if !SessionVault.save(data) { message="钥匙串保存失败；本次仍可使用，下次需重新登录。" }
+               let session=object["session"] {
+                var record:[String:Any] = ["version":1,"session":session]
+                if let credentials=rememberedCredentials { record["credentials"]=credentials }
+                if let data=try? JSONSerialization.data(withJSONObject:record), !SessionVault.save(data) {
+                    message="本机登录保存失败；本次仍可使用，请检查本机文件权限。"
+                }
             }
         case "points":
             guard loggedIn, let field=object["field"] as? String, ["current","pending"].contains(field) else { return }
@@ -523,7 +506,7 @@ final class AppModel: ObservableObject {
             if object["validation"] as? String == "probably_correct" { downloadPhase += " · 身份较可信，建议复核" }
             appendLog(downloadPhase)
         case "configured":
-            message=rememberProviders ? "渠道配置已应用，并记住在本机钥匙串。" : "渠道配置已应用，仅用于本次会话。"
+            message=rememberProviders ? "渠道配置已应用，并保存在本机。" : "渠道配置已应用，仅用于本次会话。"
             showSettings=false
         default: break
         }
@@ -533,6 +516,7 @@ final class AppModel: ObservableObject {
         if logs.count > 300 { logs.removeFirst(logs.count-300) }
     }
     func send(_ object: [String:Any]) {
+        if CommandLine.arguments.contains("--self-test") { testCommandObserver?(object) }
         guard process?.isRunning == true, let input else { return }
         guard var data=try? JSONSerialization.data(withJSONObject:object) else { return }
         data.append(10)
@@ -541,8 +525,34 @@ final class AppModel: ObservableObject {
     }
     func login() {
         guard canLogin else { return }
+        restoreAttempted=true; restoringSession=false; credentialFallbackPending=false
+        pendingCredentials=rememberLogin ? ["username":username.trimmingCharacters(in:.whitespacesAndNewlines),"password":password] : nil
         state="signing_in"; message=""
         send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin,"remember_login":rememberLogin]); password=""
+    }
+    func restoreLogin(_ data:Data) {
+        guard let record=try? JSONSerialization.jsonObject(with:data) as? [String:Any], record["version"] as? Int == 1 else {
+            message="保存的登录无法读取，请重新登录。"; return
+        }
+        if let credentials=record["credentials"] as? [String:String],
+           let user=credentials["username"], !user.isEmpty, user.count <= 320,
+           let pass=credentials["password"], !pass.isEmpty, pass.count <= 1024 {
+            rememberedCredentials=credentials; username=user
+        }
+        if let session=record["session"] as? [[String:Any]], !session.isEmpty {
+            restoringSession=true; state="signing_in"
+            send(["action":"login","session":session,"remember_login":true,"auto_checkin":autoCheckin])
+        } else { retrySavedCredentials() }
+    }
+    func retrySavedCredentials() {
+        guard rememberLogin, !isPersonal, !terminating, !credentialFallbackAttempted,
+              let credentials=rememberedCredentials else {
+            message="登录已失效，请重新登录。"; return
+        }
+        credentialFallbackAttempted=true; state="signing_in"
+        message="会话已失效，正在用本机保存的账号密码尝试登录一次…"
+        send(["action":"login","username":credentials["username"] ?? "","password":credentials["password"] ?? "",
+              "remember_login":true,"auto_checkin":autoCheckin])
     }
     func start() {
         guard requireEmail() else { return }
@@ -582,10 +592,10 @@ final class AppModel: ObservableObject {
         let command=providerCommand
         if rememberProviders {
             guard let data=try? JSONSerialization.data(withJSONObject:command), saveProviderData(data) else {
-                providerError="钥匙串保存失败，请允许访问后重试，或取消记住配置。"; return
+                providerError="本机配置保存失败，请检查文件权限，或取消记住配置。"; return
             }
         } else if !clearProviderData() {
-            providerError="未能移除已保存配置，请检查钥匙串访问权限后重试。"; return
+            providerError="未能移除已保存配置，请检查本机文件权限后重试。"; return
         }
         if !CommandLine.arguments.contains("--self-test") { UserDefaults.standard.set(rememberProviders,forKey:"rememberProviders") }
         providerPeer?.contactEmail=contactEmail; providerPeer?.openAlex=openAlex; providerPeer?.elsevier=elsevier
@@ -598,7 +608,7 @@ final class AppModel: ObservableObject {
     }
     func applyRestoredProvidersIfIdle() {
         if seenHello && providerRestorePending && !busy &&
-           (state == "ready" || (state == "signed_out" && (isPersonal || !rememberLogin))) {
+           (state == "ready" || (state == "signed_out" && (isPersonal || !rememberLogin || restoreAttempted))) {
             providerRestorePending=false; send(providerCommand)
         }
     }
@@ -691,7 +701,10 @@ final class AppModel: ObservableObject {
         if CommandLine.arguments.contains("--self-test") { return }
         UserDefaults.standard.set(rememberLogin,forKey:"rememberLogin")
         if rememberLogin && loggedIn { send(["action":"save_session"]) }
-        if !rememberLogin { SessionVault.clear() }
+        if !rememberLogin {
+            pendingCredentials=nil; rememberedCredentials=nil; credentialFallbackPending=false
+            if !SessionVault.clear() { message="本机已保存登录未能清除，请检查文件权限。" }
+        }
     }
     func logout() {
         restoreAttempted=true; rememberLogin=false; rememberChanged()
@@ -888,7 +901,7 @@ struct ContentView: View {
                     } else {
                         TextField("邮箱或用户名",text:$model.username,prompt:Text("邮箱或用户名").foregroundStyle(Theme.muted)).textContentType(.username)
                             .accessibilityLabel("科研通账号").accessibilityIdentifier("username")
-                        SecureField("密码（不保存）",text:$model.password,prompt:Text("密码（不保存）").foregroundStyle(Theme.muted)).textContentType(.password)
+                        SecureField("密码",text:$model.password,prompt:Text("密码").foregroundStyle(Theme.muted)).textContentType(.password)
                             .accessibilityIdentifier("password").onSubmit { model.login() }
                         Button(action:model.login) {
                             HStack { if model.state == "signing_in" { ProgressView().controlSize(.small) }; Text("登录科研通") }
@@ -900,7 +913,7 @@ struct ContentView: View {
                         Spacer(minLength:4)
                         Toggle("记住登录",isOn:$model.rememberLogin).disabled(model.busy)
                         .onChange(of:model.rememberLogin) { _,_ in model.rememberChanged() }
-                        .help("仅在本机钥匙串保存登录会话，不保存密码。失效后需重新登录。")
+                        .help("在本机保存账号、密码和会话，不使用钥匙串。会话失效时尝试登录一次；取消勾选或退出登录会清除。本机加密密钥也在本机，同一账户下的程序仍可能读取。")
                     }
                 }.textFieldStyle(.roundedBorder)
                 Divider().padding(.vertical,sectionGap / 2)
@@ -1033,7 +1046,7 @@ struct ProviderSettingsView: View {
                 SecureField("Elsevier API key（选填）",text:$elsevier)
             }.textFieldStyle(.roundedBorder)
             Toggle("记住配置",isOn:$remember).accessibilityIdentifier("remember-providers")
-            Text("保存在本机钥匙串，下次启动自动恢复。取消勾选并应用后移除保存内容。")
+            Text("仅保存到本机，下次自动恢复，无需钥匙串。取消勾选并应用后清除。加密密钥也在本机，同一账户下的程序仍可能读取。")
                 .font(.caption).foregroundStyle(Theme.muted)
             Text("分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。")
                 .font(.caption).foregroundStyle(Theme.muted)
@@ -1308,7 +1321,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         personalModel=AppModel(personal:true)
         model.providerPeer=personalModel; personalModel.providerPeer=model
         if !CommandLine.arguments.contains("--self-test"), UserDefaults.standard.bool(forKey:"rememberProviders") {
-            model.message="正在读取已保存配置；如有钥匙串提示，请在系统弹窗中授权。"
+            model.message="正在读取本机保存的配置…"
             VaultIO.load(ProviderVault.load) { [weak self] data in
                 guard let self, !self.model.terminating, self.model.contactEmail.isEmpty,
                       UserDefaults.standard.bool(forKey:"rememberProviders") else { return }
@@ -1316,7 +1329,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.model.applyRestoredProvidersIfIdle()
                     self.personalModel.applyRestoredProvidersIfIdle()
                 } else {
-                    self.model.providerError="无法读取保存的配置，请重新填写或允许钥匙串访问。"
+                    self.model.providerError="请填写一次并勾选记住配置；以后从本机恢复，不再访问钥匙串。"
                     self.model.showSettings=true
                 }
             }
@@ -1429,6 +1442,28 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             configTest.rememberProviders=true; configTest.saveProviderData={ _ in false }; configTest.configure()
             checks["provider_save_failure_visible"] = !configTest.providerError.isEmpty
             checks["provider_corrupt_rejected"] = !restored.restoreProviders(Data("{}".utf8))
+            let loginTest=AppModel(launch:false)
+            loginTest.rememberLogin=true; loginTest.state="signed_out"
+            var authCommands:[[String:Any]]=[]
+            loginTest.testCommandObserver={ authCommands.append($0) }
+            let loginFixture=try! JSONSerialization.data(withJSONObject:["version":1,
+                "credentials":["username":"fixture-user","password":"fixture-password"],
+                "session":[["name":"session","value":"fixture-cookie"]]] as [String:Any])
+            loginTest.restoreLogin(loginFixture)
+            checks["local_login_session_first"] = authCommands.count == 1 && authCommands[0]["session"] != nil && authCommands[0]["password"] == nil
+            loginTest.receive(["type":"state","state":"needs_review","reason":"saved_login_expired"])
+            checks["local_login_waits_for_idle"] = authCommands.count == 1
+            loginTest.receive(["type":"idle"])
+            checks["local_login_one_password_retry"] = authCommands.count == 2 && authCommands[1]["password"] as? String == "fixture-password"
+            loginTest.receive(["type":"state","state":"needs_review","reason":"saved_login_expired"])
+            loginTest.receive(["type":"idle"])
+            checks["local_login_no_retry_loop"] = authCommands.count == 2
+            loginTest.restoreLogin(loginFixture)
+            let beforeChallenge=authCommands.count
+            loginTest.receive(["type":"state","state":"needs_review","reason":"verification_required"])
+            loginTest.receive(["type":"idle"])
+            checks["local_login_challenge_not_retried"] = authCommands.count == beforeChallenge
+            checks["local_login_secrets_not_logged"] = !loginTest.logs.contains { $0.text.contains("fixture-password") || $0.text.contains("fixture-cookie") }
             model.loggedIn=true
             personalModel.enableRequest=true
             checks["request_editable_during_help"] = requestView.canBegin && !requestView.active.busy
@@ -1562,6 +1597,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+@main struct HelperApplication {
+static func main() {
 let app=NSApplication.shared
 app.setActivationPolicy(CommandLine.arguments.contains("--self-test") ? .prohibited : .regular)
 let delegate=Delegate()
@@ -1581,3 +1618,5 @@ editMenu.addItem(withTitle:"全选",action:#selector(NSText.selectAll(_:)),keyEq
 editItem.submenu=editMenu
 app.mainMenu=mainMenu
 app.run()
+}
+}

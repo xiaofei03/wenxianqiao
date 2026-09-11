@@ -288,6 +288,11 @@ class DesktopWorker:
             if p.netloc == 'www.ablesci.com' and p.path == '/user/home':
                 ids.update(parse_qs(p.query).get('id', []))
         if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
+            # Only an explicit login form establishes expiry; unknown/challenge pages
+            # remain review states and must not trigger repeated credential login.
+            if saved is not None and any(root.all('form')) and any(
+                    node.attrs.get('type') == 'password' for node in root.all('input')):
+                raise bot.Halt('saved_login_expired')
             raise bot.Halt('logged_in_account_id_not_confirmed')
         owner = next(iter(ids))
         folder = self.root / 'accounts' / owner
