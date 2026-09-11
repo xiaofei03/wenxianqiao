@@ -10,6 +10,7 @@ import sys
 import time
 import zipfile
 from build_icon import build_icon
+from build_extension import build_extension
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -36,17 +37,15 @@ subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-m
     '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='25',
-    CFBundleShortVersionString='0.2.0', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='26',
+    CFBundleShortVersionString='0.2.1', CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')
 with (contents / 'Info.plist').open('wb') as stream:
     plistlib.dump(info, stream)
 shutil.copy2(root / 'desktop' / 'README.md', resources / 'README.md')
-with zipfile.ZipFile(resources/'wenxianqiao-zotero.xpi', 'w', zipfile.ZIP_DEFLATED) as archive:
-    for filename in ('manifest.json','bootstrap.js'):
-        archive.write(root/'zotero-extension'/filename, filename)
+build_extension(root/'zotero-extension', resources/'wenxianqiao-zotero.xpi')
 # Carry license notices for the embedded runtime and libraries, never user config.
 notices = resources / 'Licenses'
 notices.mkdir()

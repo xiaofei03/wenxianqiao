@@ -46,7 +46,7 @@ def compact_meta(meta, doi):
     kind = str(meta.get('resource_type', meta.get('type', 'unknown'))).lower()
     if kind in ('dataset', 'component', 'software', 'database', 'image', 'sound', 'model', 'physicalobject'):
         raise pd.DownloadError('request_resource_not_article')
-    return {k: meta[k] for k in ('doi', 'title', 'authors', 'creators', 'year', 'journal') if k in meta}
+    return {k: meta[k] for k in ('doi', 'title', 'authors', 'creators', 'year', 'journal', 'page_range') if k in meta}
 
 
 class Store:
@@ -281,6 +281,18 @@ class LibraryTasks:
             # Never create new posts in a poll, even if a local receipt is damaged.
             if not job.get('request_id') or job['request_id'] != task.get('request_id'):
                 raise pd.DownloadError('request_identity_mismatch')
+            # Recover an already received complete PDF before removing/re-fetching
+            # it. Restrict recovery to acknowledged files from this exact request.
+            if task.get('reason') == 'request_file_size_mismatch':
+                for file_id, receipt in job.get('files', {}).items():
+                    if not re.fullmatch(r'[A-Za-z0-9]{4,20}', file_id) or receipt.get('token_uncertain'):
+                        continue
+                    candidate = self.stage(task) / ('ablesci-' + file_id + '.pdf')
+                    if rd.recoverable_size_mismatch(candidate, task['metadata']):
+                        self.emit('download_size_reconciled', scope='request', doi=task['doi'],
+                                  actual=candidate.stat().st_size, validation='strict_pdf_identity')
+                        self._deliver(task, dict(pdf=str(candidate), metadata=task['metadata']))
+                        return
             # Metadata import does not depend on the website answering the deadline poll.
             if self.clock() >= task['wait_until'] and not task.get('item_key'):
                 self._ensure_metadata(task)

@@ -14,7 +14,8 @@ from urllib import request, error
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode, urlunsplit
 
 import assist_bot as bot
-from paper_core import cached_crossref, norm
+from paper_core import cached_crossref, norm, validate_pdf
+from pypdf import PdfReader
 import personal_download as pd
 
 
@@ -102,6 +103,33 @@ def download_url(data, config, channel):
         return urlunsplit((u.scheme, u.netloc, u.path, urlencode(query, doseq=True), ''))
     except (KeyError, ValueError, TypeError):
         raise pd.DownloadError('request_download_schema_changed') from None
+
+
+def recoverable_size_mismatch(target, meta):
+    """A byte-count discrepancy is not proof of truncation. Require strong
+    identity AND a complete, strictly parsed PDF before accepting an exception.
+    This never applies to timeouts, challenge pages or uncertain token requests.
+    """
+    target = Path(target)
+    try:
+        if target.is_symlink() or not 1000 <= target.stat().st_size <= 100 * 1024 * 1024:
+            return False
+        with target.open('rb') as stream:
+            stream.seek(max(0, target.stat().st_size - 1024))
+            if not stream.read().rstrip().endswith(b'%%EOF'):
+                return False
+        reader = PdfReader(str(target), strict=True)
+        if reader.is_encrypted or len(reader.pages) < 2:
+            return False
+        for page in reader.pages:
+            contents = page.get_contents()
+            if contents is not None:
+                contents.get_data()  # Force all content streams to decode.
+        checked = validate_pdf(target, meta)
+        return (checked['status'] == 'verified' and checked.get('title_match')
+                and checked.get('doi_match') and checked.get('first_author_match'))
+    except Exception:
+        return False
 
 
 def transfer(site, url, target, expected, stop, progress):
@@ -389,7 +417,13 @@ class Requests:
         self.save(job)
         # Unique per-run path; no remote filename is used as a local path.
         target = Path(cache) / ('ablesci-' + file_id + '.pdf')
-        self.fetch(self.site, url, target, config['expectedSize'], self.stop, self.progress)
+        try:
+            self.fetch(self.site, url, target, config['expectedSize'], self.stop, self.progress)
+        except pd.DownloadError as exc:
+            if str(exc) != 'request_file_size_mismatch' or not recoverable_size_mismatch(target, meta):
+                raise
+            self.progress('download_size_reconciled', expected=config['expectedSize'],
+                          actual=target.stat().st_size, validation='strict_pdf_identity')
         return dict(pdf=str(target), metadata=meta, source='ablesci', version='unknown')
 
 

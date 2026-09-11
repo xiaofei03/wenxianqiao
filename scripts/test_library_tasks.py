@@ -76,6 +76,38 @@ class TasksTests(unittest.TestCase):
         self.clock += seconds
         self.q.tick(self.site,'owner1')
 
+    def test_complete_pdf_size_mismatch_recovered_without_site_or_new_token(self):
+        task = self.seed('waiting')
+        task.update(request_id='REQ123', reason='request_file_size_mismatch',
+                    wait_until=self.clock+300, reserved=10)
+        self.q.store.save(task)
+        requests = rd.Requests(self.root/'accounts/owner1/personal-requests', self.site, 'owner1', threading.Event())
+        requests.save(dict(doi=DOI, request_id='REQ123', reserved=10,
+                           state='waiting', files={'FILE12':dict(token_uncertain=False)}))
+        requests.close()
+        candidate = self.q.stage(task)/'ablesci-FILE12.pdf'
+        make_pdf(candidate)
+        self.site.call = Mock(side_effect=AssertionError('local recovery must not call website'))
+        self.q._site_step(task, self.site, 'owner1', threading.Event())
+        self.assertEqual(task['state'], 'complete')
+        self.assertEqual(task['reserved'], 10)
+        self.assertEqual(len(self.bridge.attached), 1)
+        self.site.call.assert_not_called()
+
+    def test_size_recovery_requires_full_pdf_and_exact_identity(self):
+        candidate = self.root/'recover.pdf'
+        make_pdf(candidate)
+        self.assertTrue(rd.recoverable_size_mismatch(candidate, META))
+        self.assertFalse(rd.recoverable_size_mismatch(candidate, dict(META, doi='10.1234/wrong')))
+        original = candidate.read_bytes()
+        candidate.write_bytes(original[:-40])
+        self.assertFalse(rd.recoverable_size_mismatch(candidate, META))
+        candidate.write_bytes(b'%PDF-'+b'x'*1500+b'\n%%EOF')
+        self.assertFalse(rd.recoverable_size_mismatch(candidate, META))
+
+    def test_compact_metadata_preserves_published_page_count_guard(self):
+        self.assertEqual(lt.compact_meta(dict(META, page_range='10-20'), DOI)['page_range'], '10-20')
+
     def test_dois_deduplicate_and_validate_limits(self):
         self.assertEqual(lt.parse_dois(DOI+'\nhttps://doi.org/'+DOI),[DOI])
         for value in ('bad', '', [], [DOI]*101, [f'10.1234/{i}' for i in range(11)]):
