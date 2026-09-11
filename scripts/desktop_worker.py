@@ -67,7 +67,7 @@ class DesktopWorker:
         self.controls = queue.Queue(maxsize=32)
         self.mcp_server = None
         self.mcp_enabled = False
-        self.mcp_remaining = 0
+        self.mcp_request_settings = None
         self.library_retry_at = 0
 
     def library_engine(self):
@@ -108,7 +108,8 @@ class DesktopWorker:
                 args = command['command'].get('arguments', {})
                 library_mcp.validate_tool(name, args)
                 if name == 'status':
-                    result = dict(logged_in=bool(self.site), account=self.owner, remaining_points_authorization=self.mcp_remaining)
+                    result = dict(logged_in=bool(self.site), account=self.owner,
+                                  request_settings=self.mcp_request_settings, budget_scope='per_submission_batch')
                 elif name == 'list_collections':
                     info = zotero_bridge.Client().probe()
                     result = dict(collections=info['targets'], version=info['version'])
@@ -119,18 +120,8 @@ class DesktopWorker:
                     self.library_engine().cancel(args['task_id'], self.owner)
                     result = dict(cancelled=args['task_id'])
                 else:
-                    paid = args.get('enable_request', False)
-                    cap = args.get('batch_cap', 50)
-                    if paid and cap > self.mcp_remaining:
-                        raise personal_download.DownloadError('mcp_budget_exceeded')
-                    settings = dict(args, enable_request=paid, destination_mode='zotero',
-                                    zotero_collection=args['collection'], reward=args.get('reward',10),
-                                    point_cap=args.get('point_cap',50), batch_cap=cap, wait_minutes=5,
-                                    fast=False, auto_reward=False)
+                    settings = self.mcp_submission(args)
                     result = self.submit_library(settings)
-                    if paid:
-                        self.mcp_remaining -= cap
-                        self.emit('mcp_configured', enabled=True, remaining=self.mcp_remaining)
             elif action == 'library_submit':
                 result = self.submit_library(command)
                 self.emit('library_submitted', scope='request', **result)
@@ -141,24 +132,55 @@ class DesktopWorker:
                 self.library_engine().retry(command['task_id'], self.owner)
                 result = dict(retried=command['task_id'])
             elif action == 'mcp_config':
-                if type(command.get('enabled')) is not bool or type(command.get('budget')) is not int or not 0 <= command['budget'] <= 10000:
+                # Fail closed on invalid UI edits; never keep stale paid settings active.
+                self.mcp_enabled = False
+                self.mcp_request_settings = None
+                if type(command.get('enabled')) is not bool:
                     raise personal_download.DownloadError('invalid_request_options')
+                if command['enabled']:
+                    policy=command.get('request_settings')
+                    if not isinstance(policy,dict):
+                        raise personal_download.DownloadError('invalid_request_options')
+                    request_download.options(policy)
+                    if (type(policy.get('enable_request')) is not bool or type(policy.get('batch_cap')) is not int
+                            or not 10 <= policy['batch_cap'] <= 10000):
+                        raise personal_download.DownloadError('invalid_request_options')
+                    self.mcp_request_settings={k:policy[k] for k in ('enable_request','reward','point_cap','batch_cap','wait_minutes','fast','auto_reward')}
                 if command['enabled'] and self.mcp_server is None:
                     self.mcp_server = library_mcp.LocalServer(self.root/'control.sock', self.mcp_call)
                 self.mcp_enabled = command['enabled']
-                self.mcp_remaining = command['budget'] if command['enabled'] else 0
-                result = dict(enabled=self.mcp_enabled, remaining=self.mcp_remaining)
+                result = dict(enabled=self.mcp_enabled)
                 self.emit('mcp_configured', **result)
             else:
                 raise personal_download.DownloadError('unknown_command')
             if response:
                 response.put_nowait(result)
         except Exception as exc:
+            if command.get('action') == 'mcp_config':
+                self.emit('mcp_configured', enabled=False)
             reason = str(exc) if isinstance(exc, (personal_download.DownloadError, bot.Halt)) else type(exc).__name__
             if response:
                 response.put_nowait(dict(error=reason))
             else:
                 self.emit('library_error', scope='request', reason=reason)
+
+    def mcp_submission(self, args):
+        if not self.mcp_request_settings:
+            raise personal_download.DownloadError('request_settings_required')
+        settings=dict(self.mcp_request_settings)
+        paid=args.get('enable_request',settings['enable_request'])
+        if paid and not settings['enable_request']:
+            raise personal_download.DownloadError('request_paid_disabled')
+        # Older clients may request stricter limits, but never raise the visible GUI limits.
+        for key in ('reward','point_cap','batch_cap'):
+            if key in args:
+                if args[key] > settings[key]:
+                    raise personal_download.DownloadError('request_settings_exceeded')
+                settings[key]=args[key]
+        settings.update(dois=args['dois'], enable_request=paid, destination_mode='zotero',
+                        zotero_collection=args['collection'])
+        request_download.options(settings)
+        return settings
 
     def submit_library(self, command):
         if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL','')):
@@ -229,8 +251,8 @@ class DesktopWorker:
 
     def close_account(self):
         self.mcp_enabled = False
-        self.mcp_remaining = 0
-        self.emit('mcp_configured', enabled=False, remaining=0)
+        self.mcp_request_settings = None
+        self.emit('mcp_configured', enabled=False)
         self.session_expired = False
         self.points = AccountPoints()
         self.checkin = None

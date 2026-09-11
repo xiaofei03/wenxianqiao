@@ -114,7 +114,9 @@ func reasonLabel(_ value: String) -> String {
         "zotero_item_changed":"Zotero 文库或原条目已变化，请核对；不会另建重复条目。",
         "zotero_attachment_conflict":"附件路径或内容核验不符，没有导入。",
         "mcp_not_enabled":"请先在文献桥中开启 AI 连接。",
-        "mcp_budget_exceeded":"AI 提交的任务超出本次授权积分，请在应用中调整授权。",
+        "request_settings_exceeded":"提交超出求助工作台的悬赏或预算上限，请检查求助设置。",
+        "request_settings_required":"请先检查求助设置，再开启 AI 连接。",
+        "request_paid_disabled":"求助工作台已关闭科研通求助，仅允许免费检索。",
         "request_resource_not_article":"该 DOI 对应数据集或其他非论文资源，未发起正文求助。"]
     if let message=taskReasons[value] { return message }
     let zoteroReasons = [
@@ -245,13 +247,11 @@ final class AppModel: ObservableObject {
     @Published var librarySubmitting = false
     @Published var batchCap = "200"
     @Published var aiEnabled = false
-    @Published var aiBudget = "0"
-    @Published var aiRemaining = 0
     @Published var requestReward = "10"
     @Published var requestCap = "50"
     @Published var requestWait = "5"
     @Published var requestFast = true
-    @Published var requestAutoReward = false
+    @Published var requestAutoReward = true
     @Published var requestID = ""
     @Published var requestReserved = 0
     @Published var requestHandoff = false
@@ -368,7 +368,6 @@ final class AppModel: ObservableObject {
             message=reasonLabel(object["reason"] as? String ?? "unknown")
         case "mcp_configured":
             aiEnabled=object["enabled"] as? Bool ?? false
-            aiRemaining=object["remaining"] as? Int ?? 0
         case "request_handoff":
             requestHandoff=object["paused"] as? Bool ?? false
             appendLog(requestHandoff ? "应助暂停：账号交由求助使用，保留原队列及限额。" : "求助已交还账号；应助仅在原期限和剩余额度内继续。")
@@ -664,9 +663,18 @@ final class AppModel: ObservableObject {
               "wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward])
     }
     var doiCount: Int { Set(downloadDOI.components(separatedBy:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",;，；"))).filter { !$0.isEmpty }).count }
-    func configureAI() {
-        guard let budget=Int(aiBudget), (0...10000).contains(budget) else { return }
-        send(["action":"mcp_config","enabled":aiEnabled,"budget":budget])
+    func configureAI(from source:AppModel) {
+        if !aiEnabled { send(["action":"mcp_config","enabled":false]); return }
+        guard let reward=Int(source.requestReward), let cap=Int(source.requestCap),
+              let total=Int(source.batchCap), let wait=Double(source.requestWait),
+              10 <= reward, reward <= cap, cap <= 10000, (10...10000).contains(total),
+              wait.isFinite, wait > 0, wait <= 1440 else {
+            aiEnabled=false; send(["action":"mcp_config","enabled":false])
+            source.message="求助设置无效，AI 连接已关闭；修正后可重新开启。"; return
+        }
+        send(["action":"mcp_config","enabled":true,"request_settings":[
+            "enable_request":source.enableRequest,"reward":reward,"point_cap":cap,"batch_cap":total,
+            "wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward]])
     }
     func showZoteroExtension() {
         if let file=Bundle.main.resourceURL?.appendingPathComponent("wenxianqiao-zotero.xpi") {
@@ -1068,7 +1076,6 @@ struct PersonalDownloadView: View {
     @ObservedObject var accountModel: AppModel
     var embedded = false
     @State private var advanced=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "library-options"
-    @State private var aiPopover=false
     @State private var resultExpanded=false
     var active: AppModel { model }
     var requestValid: Bool {
@@ -1087,7 +1094,13 @@ struct PersonalDownloadView: View {
             HStack {
                 Text("求助工作台").font(.system(size:24,weight:.semibold))
                 Spacer()
-                Button("AI 连接") { aiPopover=true }.popover(isPresented:$aiPopover) { aiSettings.padding(20).frame(width:420) }
+                Toggle("AI 连接",isOn:Binding(get:{accountModel.aiEnabled},set:{ value in
+                    accountModel.aiEnabled=value; accountModel.configureAI(from:model)
+                })).toggleStyle(.switch).controlSize(.small).fixedSize()
+                    .accessibilityIdentifier("ai-connection-toggle")
+                    .help("本次运行允许本地 MCP 连接，共用下方求助设置；每批按单篇和整批上限执行。关闭应用后连接失效，不开放公网端口。")
+                Button(action:accountModel.copyMCPCommand) { Image(systemName:"doc.on.doc") }
+                    .accessibilityLabel("复制本地 MCP 配置").help("复制本地 MCP 配置")
             }
             Divider()
             ScrollView {
@@ -1115,7 +1128,7 @@ struct PersonalDownloadView: View {
             HStack(alignment:.center) {
                 VStack(alignment:.leading,spacing:3) {
                     if model.enableRequest {
-                        Text("悬赏 \(model.requestReward) · 单篇上限 \(model.requestCap)" + (model.doiCount > 1 ? " · 整批上限 \(model.batchCap) 分" : " 分"))
+                        Text("悬赏 \(model.requestReward) · 单篇上限 \(model.requestCap)" + (model.doiCount > 1 || accountModel.aiEnabled ? " · 整批上限 \(model.batchCap) 分" : " 分"))
                             .font(.callout).fixedSize(horizontal:false,vertical:true)
                         Text("加入即授权限额内发帖与下载；不自动采纳。").font(.caption).foregroundStyle(Theme.muted)
                     } else { Text("仅免费渠道，不发帖、不消耗积分。").font(.callout).foregroundStyle(Theme.muted) }
@@ -1145,6 +1158,10 @@ struct PersonalDownloadView: View {
         }.padding(20)
         }
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .onChange(of:[model.requestReward,model.requestCap,model.batchCap,model.requestWait,
+                      String(model.enableRequest),String(model.requestFast),String(model.requestAutoReward)]) { _,_ in
+            if accountModel.aiEnabled { accountModel.configureAI(from:model) }
+        }
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
     var doiInput: some View {
@@ -1201,7 +1218,7 @@ struct PersonalDownloadView: View {
                         VStack(alignment:.leading) { Text("本篇累计上限"); TextField("50",text:$model.requestCap).accessibilityIdentifier("request-cap") }
                         VStack(alignment:.leading) { Text("等待分钟"); TextField("5",text:$model.requestWait).accessibilityIdentifier("request-wait") }
                     }.textFieldStyle(.roundedBorder).disabled(active.busy)
-                    if model.doiCount > 1 {
+                    if model.doiCount > 1 || accountModel.aiEnabled {
                         HStack { Text("整批累计上限"); TextField("200",text:$model.batchCap).textFieldStyle(.roundedBorder).frame(width:100); Text("积分") }
                         if (accountModel.currentPoints ?? 0) <= 1000 {
                             Text("批量科研通求助需现有积分大于 1000；可关闭求助，仅检索免费渠道。").font(.callout).foregroundStyle(.red)
@@ -1221,18 +1238,6 @@ struct PersonalDownloadView: View {
                     Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
                 }
             }
-    }
-    var aiSettings: some View {
-                VStack(alignment:.leading,spacing:10) {
-                    Toggle("允许本次运行连接 AI",isOn:$accountModel.aiEnabled)
-                    HStack { Text("本次 AI 积分授权"); TextField("0",text:$accountModel.aiBudget).textFieldStyle(.roundedBorder).frame(width:90); Text("分，0 仅免费渠道") }
-                    HStack {
-                        Button("应用授权",action:accountModel.configureAI)
-                        Button("复制本地 MCP 配置",action:accountModel.copyMCPCommand)
-                    }
-                    Text("剩余授权 \(accountModel.aiRemaining) 分。关闭应用后授权失效；已经批准的等待任务保留。网页端另需安全隧道，应用不会自动开放公网端口。")
-                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-                }.padding(.top,8)
     }
     var downloadResults: some View {
             VStack(alignment:.leading,spacing:10) {
@@ -1260,7 +1265,7 @@ struct PersonalDownloadView: View {
                 if !active.zoteroRecoveryPath.isEmpty {
                     Button("查看待恢复 PDF") { NSWorkspace.shared.open(URL(fileURLWithPath:active.zoteroRecoveryPath)) }
                 }
-                DisclosureGroup("任务日志") {
+                if !active.logs.isEmpty {
                     VStack(alignment:.leading,spacing:6) {
                         ForEach(Array(active.logs.suffix(8))) { line in
                             Text(line.text).font(.system(size:12)).textSelection(.enabled)
@@ -1415,7 +1420,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.state="running"
             checks["personal_during_help"] = personalModel.canDownload
             checks["request_default_on"] = personalModel.enableRequest
-            checks["automatic_reward_default_off"] = !personalModel.requestAutoReward
+            checks["automatic_reward_default_on"] = personalModel.requestAutoReward
             checks["local_destination_default"] = personalModel.destinationMode == "local"
             personalModel.destinationMode="zotero"
             checks["zotero_requires_collection"] = !personalModel.canDownload
@@ -1481,7 +1486,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["batch_submit_debounced"] = !requestView.canBegin
             personalModel.librarySubmitting=false
             personalModel.downloadDOI="10.1234/example"
-            checks["ai_disabled_by_default"] = !model.aiEnabled && model.aiBudget == "0"
+            checks["ai_disabled_by_default"] = !model.aiEnabled
+            let aiTest=AppModel(launch:false), aiSource=AppModel(launch:false,personal:true)
+            var aiCommand:[String:Any]=[:]
+            aiTest.testCommandObserver={ aiCommand=$0 }
+            aiTest.aiEnabled=true; aiSource.requestReward="10"; aiSource.requestCap="40"; aiSource.batchCap="120"
+            aiSource.requestAutoReward=true; aiSource.requestFast=false
+            aiTest.configureAI(from:aiSource)
+            let shared=aiCommand["request_settings"] as? [String:Any] ?? [:]
+            checks["ai_uses_workbench_limits"] = shared["point_cap"] as? Int == 40 && shared["batch_cap"] as? Int == 120 && shared["auto_reward"] as? Bool == true && aiCommand["budget"] == nil
+            aiSource.requestCap="bad"; aiTest.configureAI(from:aiSource)
+            checks["ai_invalid_edit_disables"] = !aiTest.aiEnabled && aiCommand["enabled"] as? Bool == false
             model.receive(["type":"library_tasks","scope":"request","tasks":[["id":"fixture","doi":"10.1234/example","state":"awaiting_pdf"]]])
             checks["library_queue_separate_from_help"] = personalModel.libraryJobs.count == 1 && model.libraryJobs.isEmpty
             model.receive(["type":"state","scope":"request","state":"downloading","logged_in":true,"account":"ME"])

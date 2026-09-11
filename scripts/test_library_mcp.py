@@ -51,23 +51,68 @@ class MCPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             w=DesktopWorker(tmp,emit=lambda _:None)
             self.assertEqual(w.mcp_call(dict(name='status'))['error'],'mcp_not_enabled')
-    def test_ai_budget_enforced_in_app_not_model(self):
+    def test_shared_workbench_settings_enforced_in_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             import queue
             w=DesktopWorker(tmp,emit=lambda _:None)
-            w.mcp_enabled=True; w.mcp_remaining=20
+            w.mcp_enabled=True
+            w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=30,batch_cap=40,wait_minutes=3,fast=True,auto_reward=True)
             w.submit_library=Mock(return_value=dict(task_ids=['one']))
             response=queue.Queue()
             args=dict(dois=['10.1234/a'],collection='KEY',enable_request=True,batch_cap=50)
             w.controls.put(dict(action='mcp_call',command=dict(name='submit_dois',arguments=args),response=response))
             w.service_controls()
-            self.assertEqual(response.get()['error'],'mcp_budget_exceeded')
+            self.assertEqual(response.get()['error'],'request_settings_exceeded')
             w.submit_library.assert_not_called()
             args['batch_cap']=10
             w.controls.put(dict(action='mcp_call',command=dict(name='submit_dois',arguments=args),response=response))
             w.service_controls()
             self.assertEqual(response.get()['task_ids'],['one'])
-            self.assertEqual(w.mcp_remaining,10)
+            settings=w.submit_library.call_args.args[0]
+            self.assertEqual(settings['point_cap'],30)
+            self.assertEqual(settings['batch_cap'],10)
+            self.assertEqual(settings['wait_minutes'],3)
+            self.assertTrue(settings['fast'])
+            self.assertTrue(settings['auto_reward'])
+            self.assertEqual(w.mcp_request_settings['batch_cap'],40) # A per-batch cap, not duplicate AI accounting.
+
+    def test_shared_policy_defaults_and_free_only_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=50,batch_cap=200,wait_minutes=5,fast=False,auto_reward=True)
+            args=dict(dois=['10.1234/a'],collection='KEY')
+            self.assertTrue(w.mcp_submission(args)['enable_request'])
+            self.assertFalse(w.mcp_submission(dict(args,enable_request=False))['enable_request'])
+            w.mcp_request_settings['enable_request']=False
+            self.assertFalse(w.mcp_submission(args)['enable_request'])
+            with self.assertRaisesRegex(DownloadError,'request_paid_disabled'):
+                w.mcp_submission(dict(args,enable_request=True))
+            for key,value in [('reward',11),('point_cap',51),('batch_cap',201)]:
+                with self.assertRaisesRegex(DownloadError,'request_settings_exceeded'):
+                    w.mcp_submission(dict(args,**{key:value}))
+
+    def test_invalid_policy_edit_disables_connection_and_clears_stale_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events=[]; w=DesktopWorker(tmp,emit=events.append)
+            w.mcp_enabled=True; w.mcp_request_settings={'batch_cap':500}
+            w.controls.put(dict(action='mcp_config',enabled=True,request_settings={}))
+            w.service_controls()
+            self.assertFalse(w.mcp_enabled)
+            self.assertIsNone(w.mcp_request_settings)
+            self.assertTrue(any(e['type']=='mcp_configured' and not e['enabled'] for e in events))
+
+    def test_ui_policy_update_and_disable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None); w.mcp_server=Mock()
+            settings=dict(enable_request=True,reward=10,point_cap=50,batch_cap=200,wait_minutes=5,fast=False,auto_reward=True)
+            w.controls.put(dict(action='mcp_config',enabled=True,request_settings=settings)); w.service_controls()
+            self.assertTrue(w.mcp_enabled)
+            self.assertEqual(w.mcp_request_settings,settings)
+            settings=dict(settings,point_cap=20,batch_cap=40,auto_reward=False)
+            w.controls.put(dict(action='mcp_config',enabled=True,request_settings=settings)); w.service_controls()
+            self.assertEqual(w.mcp_request_settings,settings)
+            w.controls.put(dict(action='mcp_config',enabled=False)); w.service_controls()
+            self.assertFalse(w.mcp_enabled); self.assertIsNone(w.mcp_request_settings)
     def test_email_required_even_for_mcp(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'SCANSCI_EMAIL':''}):
             w=DesktopWorker(tmp,emit=lambda _:None)

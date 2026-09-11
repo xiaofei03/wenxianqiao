@@ -20,12 +20,12 @@ def schema(properties=None, required=None):
 
 
 TOOLS = [
-    dict(name='status', description='Read app connection/login state and remaining AI points authorization. Does not expose credentials.', inputSchema=schema()),
+    dict(name='status', description='Read app connection/login state and shared request-workbench settings. Budget applies to each submitted batch, not an AI currency. Does not expose credentials.', inputSchema=schema()),
     dict(name='list_collections', description='List personal Zotero collections with unique keys and hierarchical names.', inputSchema=schema()),
     dict(name='list_tasks', description='Read pending and recent literature tasks for the current account.', inputSchema=schema()),
-    dict(name='submit_dois', description='Queue 1–30 DOIs to a Zotero collection (app queue limit, not website bulk posting). Free lookup first; paid fallback only within app-authorized budget. Metadata after five minutes, late PDF attached to the same item. Returns task IDs, not a claim of completed downloads. Batch paid requests require >1000 current points.',
+    dict(name='submit_dois', description='Queue 1–30 DOIs to a Zotero collection (app queue limit, not website bulk posting). Uses the current request-workbench reward, per-paper/batch caps, waiting, fast-download and minimum-reward options. Free lookup first. Optional budget arguments may only lower GUI settings. Omitted enable_request follows the GUI; false forces free-only. Caps apply to each submitted batch, including manual submissions, not a lifetime allowance. Metadata after five minutes, late PDF attached to the same item. Returns task IDs, not completed downloads. Batch paid requests require >1000 current points.',
          inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=30),
-            collection=dict(type='string'), enable_request=dict(type='boolean', default=False),
+            collection=dict(type='string'), enable_request=dict(type='boolean'),
             reward=dict(type='integer', minimum=10, maximum=10000), point_cap=dict(type='integer', minimum=10, maximum=10000),
             batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois','collection'])),
     dict(name='cancel_task', description='Stop local follow-up for a task. Does NOT remove Zotero items, withdraw website posts, or refund points.',
@@ -66,6 +66,8 @@ class LocalServer:
             def handle(self):
                 self.request.settimeout(90)
                 raw = self.rfile.readline(131073)
+                if not raw:
+                    return  # Connection-liveness probe, not an RPC request.
                 try:
                     if len(raw) > 131072 or not raw.endswith(b'\n'):
                         raise ValueError('command_too_large')
@@ -74,7 +76,10 @@ class LocalServer:
                     response = outer.callback(command)
                 except Exception:
                     response = dict(error='request_failed_or_not_authorized')
-                self.wfile.write(json.dumps(response, ensure_ascii=False).encode()+b'\n')
+                try:
+                    self.wfile.write(json.dumps(response, ensure_ascii=False).encode()+b'\n')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Caller may leave after a timeout; never re-execute its command.
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Never unlink a pre-existing socket owned by a running app.
         if self.path.exists():

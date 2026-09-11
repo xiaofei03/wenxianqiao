@@ -35,14 +35,17 @@ fallback after five minutes, ten-minute late-file checks and restart reconciliat
 During the initial wait, target three seconds between completed checks; slow site
 requests remain serial and rate-limit/network failures retain backoff. No catch-up bursts.
 The personal workbench keeps submit/budget summary and task list outside the bounded
-form scroller, with optional settings and AI popover. Sidebar can be resized/collapsed;
+form scroller, with optional settings and an inline top-right AI switch. Sidebar can be resized/collapsed;
 helping logs start collapsed and their upper edge resizes the panel when expanded.
 Paid batch admission and every new post require balance >1000 plus per-item/batch
 budgets. Default is free lookup with AbleSci fallback enabled, not paid-first lookup.
 A separately installed, loopback-authenticated Zotero extension provides stable
 existing-item attachment writes; the app never writes Zotero's database directly.
 An opt-in local stdio MCP adapter exposes narrow tools to the running app. Only the
-GUI can authorize its session spending envelope; no public listener is opened.
+GUI can enable the connection. It shares current request-workbench settings and per-paper/
+per-batch caps, without a second AI currency or allowance. Model arguments may only lower
+those limits. Minimum-site-reward adaptation defaults on but never exceeds caps; one
+disclosure contains both download results and logs. No public listener is opened.
 
 ## Brand Personality
 
@@ -56,8 +59,9 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 ## Design Principles
 
 - Contact email is required for GUI helping and DOI requests; API keys are optional.
-- One account for both workbenches. Opt-in remembered session uses macOS Keychain,
-  never plaintext password/cookie storage, and never restarts upload authority.
+- One account for both workbenches. Opt-in remembered credentials use device-local
+  AES-GCM files and a local key (0700/0600); no Keychain dependency. This does not
+  defend against same-user programs or copied directories; never restarts upload authority.
 - Account balance and pending rewards are separate; unknown stays unknown, updates
   are bounded polling and estimated total is not guaranteed income.
 
