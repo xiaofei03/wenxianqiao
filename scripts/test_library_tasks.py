@@ -110,8 +110,21 @@ class TasksTests(unittest.TestCase):
 
     def test_dois_deduplicate_and_validate_limits(self):
         self.assertEqual(lt.parse_dois(DOI+'\nhttps://doi.org/'+DOI),[DOI])
-        for value in ('bad', '', [], [DOI]*101, [f'10.1234/{i}' for i in range(11)]):
+        self.assertEqual(len(lt.parse_dois([f'10.1234/{i}' for i in range(30)])),30)
+        for value in ('bad', '', [], [DOI]*101, [f'10.1234/{i}' for i in range(31)]):
             with self.assertRaises(pd.DownloadError): lt.parse_dois(value)
+    def test_fast_poll_failure_still_backs_off(self):
+        task=self.seed('waiting')
+        self.q._error(task,pd.DownloadError('site_http_429'))
+        self.assertEqual(self.job()['next_check'],self.clock+600)
+        self.q._error(self.job(),pd.DownloadError('site_http_429'))
+        self.assertEqual(self.job()['next_check'],self.clock+1200)
+
+    def test_thirty_free_jobs_do_not_expand_concurrency(self):
+        self.q.submit(dict(self.command,enable_request=False,dois=[f'10.1234/{i}' for i in range(30)]),None)
+        self.assertEqual(len(self.q.store.rows()),30)
+        self.assertEqual(self.q.pool._max_workers,2)
+
     def test_submit_idempotent_preserves_budget(self):
         first=self.submit()
         self.assertEqual(self.submit(point_cap=1000),first)
@@ -138,6 +151,11 @@ class TasksTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.job()['state'],'waiting')
         self.assertEqual(self.bridge.items,{})
+        self.tick()
+        self.assertEqual(self.job()['next_check'],self.clock+3)
+        calls=len(self.site.calls)
+        self.tick(2)
+        self.assertEqual(len(self.site.calls),calls)
         self.tick(300)
         self.assertEqual(self.job()['state'],'awaiting_pdf')
         self.assertEqual(self.job()['next_check'],self.clock+600)

@@ -22,6 +22,8 @@ from paper_core import cached_crossref, doi_normalize, validate_pdf
 from zotero_durable import DurableZotero
 
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
+MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
+FAST_POLL_SECONDS = 3
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
              'zotero_connection_failed', 'download_filesystem_error'}
@@ -35,7 +37,7 @@ def parse_dois(value):
         result = list(dict.fromkeys(doi_normalize(v) for v in values if v))
     except (ValueError, TypeError):
         raise pd.DownloadError('batch_doi_invalid') from None
-    if not 1 <= len(result) <= 10 or any(len(v) > 512 for v in result):
+    if not 1 <= len(result) <= MAX_BATCH_DOIS or any(len(v) > 512 for v in result):
         raise pd.DownloadError('batch_doi_invalid')
     return result
 
@@ -307,7 +309,8 @@ class LibraryTasks:
                 task.update(state='awaiting_pdf', next_check=self.clock()+600, reason='')
                 self.store.save(task)
             else:
-                task['next_check'] = min(self.clock()+15, task['wait_until'])
+                # Schedule from completion, never overlap reads or catch up in bursts.
+                task['next_check'] = min(self.clock()+FAST_POLL_SECONDS, task['wait_until'])
                 self.store.save(task)
         finally:
             # Transfer/POST errors still leave conservative per-task reservations visible.

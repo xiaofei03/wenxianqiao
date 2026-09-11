@@ -375,7 +375,7 @@ class Requests:
             remaining = deadline - self.clock()
             if remaining <= 0:
                 raise pd.DownloadError('request_wait_expired')
-            if stop.wait(min(15, remaining)):
+            if stop.wait(min(3, remaining)):
                 raise pd.DownloadError('download_cancelled')
 
     def receive(self, cache, path, job, meta, settings):

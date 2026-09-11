@@ -23,8 +23,8 @@ TOOLS = [
     dict(name='status', description='Read app connection/login state and remaining AI points authorization. Does not expose credentials.', inputSchema=schema()),
     dict(name='list_collections', description='List personal Zotero collections with unique keys and hierarchical names.', inputSchema=schema()),
     dict(name='list_tasks', description='Read pending and recent literature tasks for the current account.', inputSchema=schema()),
-    dict(name='submit_dois', description='Submit 1–10 DOIs to a Zotero collection. Free lookup first; paid fallback only within app-authorized budget. Metadata after five minutes, late PDF attached to the same item. Returns task IDs, not a claim of completed downloads. Batch paid requests require >1000 current points.',
-         inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=10),
+    dict(name='submit_dois', description='Queue 1–30 DOIs to a Zotero collection (app queue limit, not website bulk posting). Free lookup first; paid fallback only within app-authorized budget. Metadata after five minutes, late PDF attached to the same item. Returns task IDs, not a claim of completed downloads. Batch paid requests require >1000 current points.',
+         inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=30),
             collection=dict(type='string'), enable_request=dict(type='boolean', default=False),
             reward=dict(type='integer', minimum=10, maximum=10000), point_cap=dict(type='integer', minimum=10, maximum=10000),
             batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois','collection'])),
@@ -53,7 +53,7 @@ def validate_tool(name, arguments):
             raise ValueError('invalid_arguments')
         if type(value) is int and not field['minimum'] <= value <= field['maximum']:
             raise ValueError('invalid_arguments')
-        if isinstance(value, list) and (not 1 <= len(value) <= 10 or any(type(v) is not str or len(v) > 512 for v in value)):
+        if isinstance(value, list) and (not 1 <= len(value) <= field['maxItems'] or any(type(v) is not str or len(v) > 512 for v in value)):
             raise ValueError('invalid_arguments')
 
 
@@ -65,9 +65,9 @@ class LocalServer:
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
                 self.request.settimeout(90)
-                raw = self.rfile.readline(16385)
+                raw = self.rfile.readline(131073)
                 try:
-                    if len(raw) > 16384 or not raw.endswith(b'\n'):
+                    if len(raw) > 131072 or not raw.endswith(b'\n'):
                         raise ValueError('command_too_large')
                     command = json.loads(raw)
                     validate_tool(command.get('name'), command.get('arguments', {}))

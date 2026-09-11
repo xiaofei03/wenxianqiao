@@ -135,7 +135,7 @@ func logValue(_ key: String, _ value: Any) -> String {
 func reasonLabel(_ value: String) -> String {
     let taskReasons = [
         "batch_balance_required":"批量科研通求助要求现有积分大于 1000。已发布任务仍会继续跟踪。",
-        "batch_doi_invalid":"请输入 1–10 个有效 DOI，每行一个。重复 DOI 会自动合并。",
+        "batch_doi_invalid":"请输入 1–30 个有效 DOI，每行一个。重复 DOI 会自动合并。",
         "batch_budget_invalid":"整批预算请输入 10–10000 的整数。",
         "task_destination_conflict":"该 DOI 已有任务且目标不同，请先核对已有分类；不会重复建条目。",
         "task_queue_full":"等待任务过多，请先处理或取消现有任务。",
@@ -493,7 +493,7 @@ final class AppModel: ObservableObject {
                 downloadPhase="已按授权将悬赏从 \(object["previous"] as? Int ?? 0) 分调整为 \(object["reward"] as? Int ?? 0) 分，再次预检查通过。"
                 appendLog(downloadPhase); return
             }
-            downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…", "free_sources_exhausted":"免费渠道未取得全文，开始科研通补缺…", "checking_existing_requests":"正在核对已有求助，避免重复发帖…", "posting_request":"正在发布求助…", "waiting_for_file":"正在等待他人应助，每 15 秒检查一次…", "requesting_download":"已发现附件，正在申请下载…", "receiving_pdf":"正在接收 PDF…"][phase] ?? phase
+            downloadPhase=["finding_pdf":"正在检索并尝试下载全文…","validating_pdf":"正在核验 DOI、题名与 PDF 完整性…","saving_pdf":"核验通过，正在保存…", "free_sources_exhausted":"免费渠道未取得全文，开始科研通补缺…", "checking_existing_requests":"正在核对已有求助，避免重复发帖…", "posting_request":"正在发布求助…", "waiting_for_file":"正在等待他人应助，目标每3秒检查；网络异常时退避…", "requesting_download":"已发现附件，正在申请下载…", "receiving_pdf":"正在接收 PDF…"][phase] ?? phase
             if let id=object["request_id"] as? String { requestID=id }
             if let reserved=object["reserved"] as? Int { requestReserved=reserved }
             if let remaining=object["remaining"] as? Int { downloadPhase += " 剩余 \(remaining) 秒" }
@@ -690,19 +690,53 @@ struct ContentView: View {
         let value=ProcessInfo.processInfo.environment["HELPER_TEST_THEME"] ?? appearanceMode
         return value == "dark" ? .dark : value == "light" ? .light : nil
     }
-    @State private var logExpanded=true
+    @State private var logExpanded=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"]?.hasPrefix("logs-") == true
+    @AppStorage("sidebarVisible") private var sidebarVisible=true
+    @AppStorage("sidebarWidth") private var sidebarWidth=268.0
+    @AppStorage("runtimeLogHeight") private var logHeight=180.0
+    @State private var sidebarDragStart: Double?
+    @State private var logDragStart: Double?
     @State private var showDetails=false
     @State private var followLogs=true
     @State private var searchText=""
+    var sidebarShown: Bool { ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "sidebar-hidden" ? false : sidebarVisible }
+    var effectiveSidebarWidth: Double { ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "sidebar-wide" ? 400 : sidebarWidth }
     var filteredJobs: [Job] {
         let query=searchText.trimmingCharacters(in:.whitespacesAndNewlines)
         return query.isEmpty ? model.jobs : model.jobs.filter { ($0.title+" "+$0.doi+" "+$0.id).localizedCaseInsensitiveContains(query) }
     }
     var visibleLogs: [LogLine] { showDetails ? model.logs : model.logs.filter { !$0.detailOnly } }
     var body: some View {
-        HStack(spacing:0) {
-            sidebar.frame(width:268)
+        GeometryReader { geometry in
+        VStack(spacing:0) {
+            HStack(spacing:12) {
+                Button { sidebarVisible.toggle() } label: { Image(systemName:"sidebar.left") }
+                    .buttonStyle(.plain).help(sidebarVisible ? "收起侧边栏" : "展开侧边栏")
+                    .accessibilityLabel(sidebarVisible ? "收起侧边栏" : "展开侧边栏")
+                    .accessibilityIdentifier("sidebar-toggle").keyboardShortcut("s",modifiers:[.command,.control])
+                if !sidebarShown {
+                    Button("应助工作台") { model.showingRequest=false }
+                    Button("求助工作台") { model.showingRequest=true }
+                    Button("配置渠道") { model.showSettings=true }.disabled(!model.canConfigure)
+                }
+                Spacer()
+            }.padding(.horizontal,16).frame(height:30)
             Divider()
+        HStack(spacing:0) {
+            if sidebarShown {
+                sidebar.frame(width:LayoutBounds.sidebar(effectiveSidebarWidth,total:geometry.size.width))
+                Rectangle().fill(Theme.muted.opacity(0.15)).frame(width:6).contentShape(Rectangle())
+                    .help("拖动调整侧边栏宽度")
+                    .onHover { hovering in (hovering ? NSCursor.resizeLeftRight : NSCursor.arrow).set() }
+                    .accessibilityLabel("侧边栏宽度").accessibilityIdentifier("sidebar-resizer")
+                    .accessibilityAdjustableAction { direction in
+                        sidebarWidth=LayoutBounds.sidebar(sidebarWidth + (direction == .increment ? 20 : -20),total:geometry.size.width)
+                    }
+                    .gesture(DragGesture(minimumDistance:0,coordinateSpace:.global).onChanged { value in
+                        if sidebarDragStart == nil { sidebarDragStart=LayoutBounds.sidebar(sidebarWidth,total:geometry.size.width) }
+                        sidebarWidth=LayoutBounds.sidebar(sidebarDragStart! + value.translation.width,total:geometry.size.width)
+                    }.onEnded { _ in sidebarDragStart=nil })
+            }
             if model.showingRequest {
                 PersonalDownloadView(model:personalModel,accountModel:model,embedded:true)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -751,6 +785,20 @@ struct ContentView: View {
                     }.accessibilityIdentifier("jobs-table")
                 }
                 Divider()
+                if logExpanded {
+                    Capsule().fill(Theme.muted.opacity(0.45)).frame(width:32,height:3)
+                        .frame(maxWidth:.infinity).frame(height:9).contentShape(Rectangle())
+                        .help("拖动上边缘调整日志高度")
+                        .onHover { hovering in (hovering ? NSCursor.resizeUpDown : NSCursor.arrow).set() }
+                        .accessibilityLabel("实时日志高度").accessibilityIdentifier("log-resizer")
+                        .accessibilityAdjustableAction { direction in
+                            logHeight=LayoutBounds.log(logHeight + (direction == .increment ? 20 : -20),total:geometry.size.height)
+                        }
+                        .gesture(DragGesture(minimumDistance:0,coordinateSpace:.global).onChanged { value in
+                            if logDragStart == nil { logDragStart=LayoutBounds.log(logHeight,total:geometry.size.height) }
+                            logHeight=LayoutBounds.log(logDragStart! - value.translation.height,total:geometry.size.height)
+                        }.onEnded { _ in logDragStart=nil })
+                }
                 DisclosureGroup(isExpanded:$logExpanded) {
                     HStack(spacing:20) {
                         Toggle("网络明细",isOn:$showDetails)
@@ -768,7 +816,7 @@ struct ContentView: View {
                                     }.font(.system(size:13)).id(line.id)
                                 }
                             }.padding(.vertical,8)
-                        }.frame(height:180)
+                        }.frame(height:LayoutBounds.log(ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "logs-tall" ? 420 : logHeight,total:geometry.size.height))
                         .onChange(of:visibleLogs.last?.id) { _, id in if followLogs, let id { reader.scrollTo(id,anchor:.bottom) } }
                     }
                 } label: { Text("实时日志").font(.headline) }
@@ -777,6 +825,8 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
             }
+        }
+        }
         }
         .frame(minWidth:880,minHeight:660)
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
@@ -944,6 +994,11 @@ struct ContentView: View {
     }
 }
 
+enum LayoutBounds {
+    static func sidebar(_ value:Double,total:Double)->Double { min(max(240,value),min(400,max(240,total-556))) }
+    static func log(_ value:Double,total:Double)->Double { min(max(80,value),max(80,min(420,total-440))) }
+}
+
 struct ProviderSettingsView: View {
     @ObservedObject var model: AppModel
     @State private var email = ""
@@ -982,33 +1037,96 @@ struct PersonalDownloadView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
     var embedded = false
+    @State private var advanced=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "library-options"
+    @State private var aiPopover=false
+    @State private var resultExpanded=false
     var active: AppModel { model }
     var requestValid: Bool {
         guard let reward=Int(model.requestReward), let cap=Int(model.requestCap),
               let wait=Double(model.requestWait) else { return false }
         return reward >= 10 && cap >= reward && cap <= 10000 && wait.isFinite && wait > 0 && wait <= 1440
     }
-    var canBegin: Bool { model.canDownload && !model.librarySubmitting && (1...10).contains(model.doiCount) && requestValid &&
+    var canBegin: Bool { model.canDownload && !model.librarySubmitting && (1...30).contains(model.doiCount) && requestValid &&
         (model.doiCount == 1 || (Int(model.batchCap).map { (10...10000).contains($0) } ?? false)) &&
         (!model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) &&
          (model.doiCount == 1 || (accountModel.currentPoints ?? 0) > 1000))) }
     func begin() { if canBegin { accountModel.submitLibrary(from:model) } }
     var body: some View {
-        ScrollView {
-        VStack(alignment:.leading,spacing:22) {
-            VStack(alignment:.leading,spacing:8) {
-                Text("求助工作台").font(.system(size:26,weight:.semibold))
-                Text("先检索全文；可选科研通补缺；核验后保存或导入 Zotero")
-                    .font(.callout).foregroundStyle(Theme.muted)
+        GeometryReader { geometry in
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("求助工作台").font(.system(size:24,weight:.semibold))
+                Spacer()
+                Button("AI 连接") { aiPopover=true }.popover(isPresented:$aiPopover) { aiSettings.padding(20).frame(width:420) }
             }
             Divider()
+            ScrollView {
+                VStack(alignment:.leading,spacing:16) {
+                    if geometry.size.width >= 700 {
+                        HStack(alignment:.top,spacing:20) {
+                            doiInput.frame(maxWidth:.infinity)
+                            destination.frame(maxWidth:.infinity)
+                        }
+                    } else {
+                        doiInput
+                        destination
+                    }
+                    requestSettings
+                }.padding(.trailing,4)
+            }.frame(height:min(advanced ? 330 : (geometry.size.width >= 700 ? 160 : 270),max(180,geometry.size.height-310)))
+                .accessibilityIdentifier("request-form")
+            HStack {
+                Toggle("启用科研通求助",isOn:$model.enableRequest)
+                    .disabled(model.busy || accountModel.state == "downloading" || accountModel.state == "stopping")
+                    .accessibilityIdentifier("enable-request")
+                Spacer()
+                Button(advanced ? "收起设置" : "求助设置") { advanced.toggle() }.accessibilityIdentifier("request-options-toggle")
+            }
+            HStack(alignment:.center) {
+                VStack(alignment:.leading,spacing:3) {
+                    if model.enableRequest {
+                        Text("悬赏 \(model.requestReward) · 单篇上限 \(model.requestCap)" + (model.doiCount > 1 ? " · 整批上限 \(model.batchCap) 分" : " 分"))
+                            .font(.callout).fixedSize(horizontal:false,vertical:true)
+                        Text("加入即授权限额内发帖与下载；不自动采纳。").font(.caption).foregroundStyle(Theme.muted)
+                    } else { Text("仅免费渠道，不发帖、不消耗积分。").font(.callout).foregroundStyle(Theme.muted) }
+                }
+                Spacer(minLength:8)
+                if active.state == "downloading" || active.state == "stopping" {
+                    Button("停止本次任务") {
+                        if model.enableRequest { accountModel.send(["action":"stop_request"]) } else { model.stop() }
+                    }.disabled(active.state != "downloading")
+                } else {
+                    Button(model.librarySubmitting ? "正在加入…" : "加入检索队列",action:begin).buttonStyle(.borderedProminent)
+                        .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
+                }
+            }
+            if model.enableRequest && !accountModel.loggedIn { Text("请先登录科研通，或关闭科研通求助。").font(.caption).foregroundStyle(.red) }
+            if model.enableRequest && model.doiCount > 1 && (accountModel.currentPoints ?? 0) <= 1000 {
+                Text("批量科研通求助需现有积分大于1000；免费检索不受此限制。").font(.caption).foregroundStyle(.red)
+            }
+            if !requestValid { Text("请展开求助设置，检查悬赏、预算上限与等待时间。").font(.caption).foregroundStyle(.red) }
+            if model.doiCount > 30 { Text("本次最多加入30篇，请分批输入。").font(.caption).foregroundStyle(.red) }
+            Divider()
+            LibraryQueueView(model:model, accountModel:accountModel).frame(maxHeight:.infinity,alignment:.top)
+            if !active.message.isEmpty { Text(active.message).font(.callout).lineLimit(3).textSelection(.enabled).help(active.message) }
+            DisclosureGroup("下载结果与任务日志",isExpanded:$resultExpanded) {
+                ScrollView { downloadResults }.frame(height:100)
+            }
+        }.padding(20)
+        }
+        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
+    }
+    var doiInput: some View {
             VStack(alignment:.leading,spacing:8) {
-                HStack { Text("论文 DOI").font(.headline); Spacer(); Text("\(model.doiCount) / 10 篇").font(.callout).foregroundStyle(Theme.muted) }
+                HStack { Text("论文 DOI").font(.headline); Spacer(); Text("\(model.doiCount) / 30 篇").font(.callout).foregroundStyle(Theme.muted) }
                 TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
                     .frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))
-                    .accessibilityLabel("论文 DOI，每行一个，最多十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
-                Text("每行一个 DOI 或 doi.org 链接；先查免费渠道，仅对缺失全文求助。").font(.caption).foregroundStyle(Theme.muted)
+                    .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
+                Text("每行一个 DOI 或链接；先查免费全文。").font(.caption).foregroundStyle(Theme.muted)
             }
+    }
+    var destination: some View {
             VStack(alignment:.leading,spacing:8) {
                 Text("文献去向").font(.headline)
                 Picker("文献去向",selection:$model.destinationMode) {
@@ -1029,7 +1147,10 @@ struct PersonalDownloadView: View {
                     HStack {
                         Text(model.zoteroStatus).font(.callout).textSelection(.enabled).help(model.zoteroAppPath)
                         Spacer()
-                        Button("打开 Zotero",action:model.openZotero)
+                        Menu("连接帮助") {
+                            Button("打开 Zotero",action:model.openZotero)
+                            Button("显示 Zotero 连接器安装文件…",action:accountModel.showZoteroExtension)
+                        }.fixedSize()
                         Button("刷新分类",action:model.connectZotero)
                     }.disabled(active.busy || model.zoteroConnecting)
                     Picker("我的文库分类",selection:$model.zoteroTarget) {
@@ -1038,18 +1159,13 @@ struct PersonalDownloadView: View {
                             Text(target["name"] ?? "").tag(target["id"] ?? "")
                         }
                     }.disabled(active.busy || model.zoteroConnecting).accessibilityIdentifier("zotero-collection")
-                    Button("显示 Zotero 连接器安装文件…",action:accountModel.showZoteroExtension)
-                    Text("在 Zotero 的插件管理中从文件安装连接器。等待超时先入库元数据；全文到达后补到原条目。")
-                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                 }
             }
+    }
+    var requestSettings: some View {
             VStack(alignment:.leading,spacing:12) {
-                Toggle("启用科研通求助",isOn:$model.enableRequest)
-                    .disabled(model.busy || accountModel.state == "downloading" || accountModel.state == "stopping")
-                    .accessibilityIdentifier("enable-request")
                 if model.enableRequest {
-                    Text(accountModel.loggedIn ? "使用主窗口已登录账号：\(accountModel.account)" : "请先在主窗口登录科研通")
-                        .font(.callout).foregroundStyle(accountModel.loggedIn ? Theme.muted : .red)
+                    if advanced {
                     HStack(alignment:.top,spacing:16) {
                         VStack(alignment:.leading) { Text("悬赏积分"); TextField("10",text:$model.requestReward).accessibilityIdentifier("request-reward") }
                         VStack(alignment:.leading) { Text("本篇累计上限"); TextField("50",text:$model.requestCap).accessibilityIdentifier("request-cap") }
@@ -1064,34 +1180,19 @@ struct PersonalDownloadView: View {
                     Toggle("优先高速下载（最多额外 2 积分，计入本篇上限）",isOn:$model.requestFast).disabled(active.busy)
                     Toggle("允许按网站最低要求提高悬赏（不超过本篇累计上限）",isOn:$model.requestAutoReward)
                         .disabled(active.busy).accessibilityIdentifier("auto-request-reward")
-                    Text("加入队列即授权在限额内发帖和下载。前 5 分钟约每 15 秒检查，之后每 10 分钟检查；重启后恢复。不自动采纳或重复发帖。")
+                    Text("短等待期间目标每3秒检查；默认5分钟，之后每10分钟检查。网络慢或限流时退避；重启后恢复，不重复发帖。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
                     if accountModel.runActive {
                         Text("免费检索并发运行；网站操作在应助安全节点穿插，等待期间不持续占用账号。").font(.caption).foregroundStyle(Theme.muted)
                     }
+                    }
                 } else {
                     Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
                 }
             }
-            HStack {
-                if !embedded {
-                    Button("配置免费渠道…") { model.showSettings=true }.disabled(!model.canConfigure)
-                }
-                Spacer()
-                if active.state == "downloading" || active.state == "stopping" {
-                    Button("停止本次任务") {
-                        if model.enableRequest { accountModel.send(["action":"stop_request"]) }
-                        else { model.stop() }
-                    }.disabled(active.state != "downloading")
-                } else {
-                    Button(model.librarySubmitting ? "正在加入队列…" : "加入检索队列",action:begin).buttonStyle(.borderedProminent)
-                        .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
-                }
-            }
-            Divider()
-            LibraryQueueView(model:model, accountModel:accountModel)
-            DisclosureGroup("AI 连接（MCP）") {
+    }
+    var aiSettings: some View {
                 VStack(alignment:.leading,spacing:10) {
                     Toggle("允许本次运行连接 AI",isOn:$accountModel.aiEnabled)
                     HStack { Text("本次 AI 积分授权"); TextField("0",text:$accountModel.aiBudget).textFieldStyle(.roundedBorder).frame(width:90); Text("分，0 仅免费渠道") }
@@ -1102,7 +1203,8 @@ struct PersonalDownloadView: View {
                     Text("剩余授权 \(accountModel.aiRemaining) 分。关闭应用后授权失效；已经批准的等待任务保留。网页端另需安全隧道，应用不会自动开放公网端口。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                 }.padding(.top,8)
-            }
+    }
+    var downloadResults: some View {
             VStack(alignment:.leading,spacing:10) {
                 HStack(spacing:10) {
                     if active.state == "downloading" { ProgressView().controlSize(.small) }
@@ -1136,13 +1238,6 @@ struct PersonalDownloadView: View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
-            Spacer(minLength:0)
-            Text("免费检索最多 90 秒，科研通等待另计。仅保存或导入可核验的 PDF；不会绕过访问控制。应用关闭后不继续轮询。")
-                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-        }.padding(24).frame(minWidth:embedded ? 550 : 620,minHeight:530)
-        }
-            .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
-            .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
     }
 }
 
@@ -1181,7 +1276,7 @@ struct LibraryQueueView: View {
                             }
                         }
                     }
-                }.frame(maxHeight:260)
+                }.frame(maxHeight:.infinity)
             }
         }
     }
@@ -1231,6 +1326,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
             checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["sidebar_bounds_at_min_window"] = LayoutBounds.sidebar(400,total:880) == 324
+            checks["sidebar_min_width"] = LayoutBounds.sidebar(100,total:1080) == 240
+            checks["sidebar_max_width"] = LayoutBounds.sidebar(900,total:1400) == 400
+            checks["log_resizing_keeps_records_visible"] = LayoutBounds.log(800,total:660) == 220
+            checks["log_min_height"] = LayoutBounds.log(-1,total:660) == 80
             checks["auto_checkin_default_enabled"] = model.autoCheckin
             checks["sharing_default_off"] = !model.allowUnverifiedSharing
             model.requestSharingChange(true)
@@ -1305,6 +1405,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["batch_1000_not_enough"] = !requestView.canBegin
             model.currentPoints=1001
             checks["batch_1001_allowed"] = requestView.canBegin
+            personalModel.downloadDOI=(0..<30).map { "10.1234/test\($0)" }.joined(separator:"\n")
+            checks["batch_thirty_allowed"] = requestView.canBegin
+            personalModel.downloadDOI += "\n10.1234/overflow"
+            checks["batch_thirty_one_rejected"] = !requestView.canBegin
+            personalModel.downloadDOI="10.1234/one\n10.1234/two"
             personalModel.librarySubmitting=true
             checks["batch_submit_debounced"] = !requestView.canBegin
             personalModel.librarySubmitting=false
@@ -1357,7 +1462,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
-            if scene == "library" || scene == "library-compact" || scene == "library-dark" {
+            if scene.hasPrefix("library") {
                 model.showingRequest=true; model.loggedIn=true; model.account="DEMO"; model.state="ready"; model.currentPoints=1200
                 personalModel.enableRequest=true; personalModel.destinationMode="zotero"
                 personalModel.downloadDOI="10.1234/example\n10.1234/another"
@@ -1366,6 +1471,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     ["id":"two","doi":"10.1234/another","title":"示例：开放获取全文已导入","state":"complete","item_key":"ITEMKEY2"]]])
                 if scene == "library-compact" { window.setContentSize(NSSize(width:880,height:660)) }
                 if scene == "library-dark" { window.appearance=NSAppearance(named:.darkAqua) }
+                if scene == "library-wide" { window.setContentSize(NSSize(width:1400,height:800)) }
             }
             if scene == "providers" {
                 model.contactEmail="reader@example.org"; model.rememberProviders=true

@@ -10,6 +10,19 @@ from personal_download import DownloadError
 
 
 class MCPTests(unittest.TestCase):
+    def test_thirty_doi_limit_and_long_socket_payload(self):
+        args=dict(dois=['10.1234/'+str(i)+'x'*450 for i in range(30)],collection='KEY')
+        mcp.validate_tool('submit_dois',args)
+        with self.assertRaises(ValueError):
+            mcp.validate_tool('submit_dois',dict(args,dois=args['dois']+['10.1234/extra']))
+        with tempfile.TemporaryDirectory(dir='/tmp',prefix='wxq-') as tmp:
+            path=Path(tmp)/'c.sock'
+            server=mcp.LocalServer(path,lambda c:dict(count=len(c['arguments']['dois'])))
+            try:
+                self.assertEqual(mcp.call_app(path,'submit_dois',args),dict(count=30))
+            finally:
+                server.close()
+
     def test_initialize_and_tool_annotations(self):
         r=mcp.rpc(dict(jsonrpc='2.0',id=1,method='initialize',params=dict(protocolVersion='2025-06-18')),None)
         self.assertEqual(r['result']['protocolVersion'],'2025-06-18')

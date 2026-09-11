@@ -28,9 +28,15 @@ helping are serialized; free-only downloads retain their independent worker.
 Expose polling, retained original requests, point reservations and stop controls.
 Never label a local fixture test as verified live paid-request completion.
 
-Version 0.2 introduces durable personal tasks: up to ten DOI inputs, two free lookup
+Version 0.2.2 accepts up to thirty DOI inputs (an app queue limit, NOT a verified
+AbleSci native batch-post limit), two free lookup
 slots, serialized website steps at helping safe checkpoints, metadata-first Zotero
 fallback after five minutes, ten-minute late-file checks and restart reconciliation.
+During the initial wait, target three seconds between completed checks; slow site
+requests remain serial and rate-limit/network failures retain backoff. No catch-up bursts.
+The personal workbench keeps submit/budget summary and task list outside the bounded
+form scroller, with optional settings and AI popover. Sidebar can be resized/collapsed;
+helping logs start collapsed and their upper edge resizes the panel when expanded.
 Paid batch admission and every new post require balance >1000 plus per-item/batch
 budgets. Default is free lookup with AbleSci fallback enabled, not paid-first lookup.
 A separately installed, loopback-authenticated Zotero extension provides stable
