@@ -133,6 +133,20 @@ func logValue(_ key: String, _ value: Any) -> String {
 }
 
 func reasonLabel(_ value: String) -> String {
+    let taskReasons = [
+        "batch_balance_required":"批量科研通求助要求现有积分大于 1000。已发布任务仍会继续跟踪。",
+        "batch_doi_invalid":"请输入 1–10 个有效 DOI，每行一个。重复 DOI 会自动合并。",
+        "batch_budget_invalid":"整批预算请输入 10–10000 的整数。",
+        "task_destination_conflict":"该 DOI 已有任务且目标不同，请先核对已有分类；不会重复建条目。",
+        "task_queue_full":"等待任务过多，请先处理或取消现有任务。",
+        "task_queue_failed":"任务队列暂时无法读取，将在一分钟后再检查；应助功能不受此错误中止。",
+        "zotero_extension_required":"请先在 Zotero 安装文献桥连接器，然后刷新分类。长期补附件需要此扩展。",
+        "zotero_item_changed":"Zotero 文库或原条目已变化，请核对；不会另建重复条目。",
+        "zotero_attachment_conflict":"附件路径或内容核验不符，没有导入。",
+        "mcp_not_enabled":"请先在文献桥中开启 AI 连接。",
+        "mcp_budget_exceeded":"AI 提交的任务超出本次授权积分，请在应用中调整授权。",
+        "request_resource_not_article":"该 DOI 对应数据集或其他非论文资源，未发起正文求助。"]
+    if let message=taskReasons[value] { return message }
     let zoteroReasons = [
         "zotero_connection_failed":"无法连接 Zotero。请打开桌面版，并在设置中允许本机应用通信与本地 API。若已下载，临时 PDF 保留供重试。",
         "zotero_api_required":"请在 Zotero 设置中启用本地 API，然后刷新分类。",
@@ -250,7 +264,13 @@ final class AppModel: ObservableObject {
     @Published var zoteroRecoveryPath = ""
     @Published var zoteroAppPath = ""
     @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
-    @Published var enableRequest = false
+    @Published var enableRequest = true
+    @Published var libraryJobs: [[String:Any]] = []
+    @Published var librarySubmitting = false
+    @Published var batchCap = "200"
+    @Published var aiEnabled = false
+    @Published var aiBudget = "0"
+    @Published var aiRemaining = 0
     @Published var requestReward = "10"
     @Published var requestCap = "50"
     @Published var requestWait = "5"
@@ -362,6 +382,17 @@ final class AppModel: ObservableObject {
             return
         }
         switch object["type"] as? String {
+        case "library_tasks":
+            libraryJobs=object["tasks"] as? [[String:Any]] ?? []
+        case "library_submitted":
+            librarySubmitting=false; message=""
+            downloadPhase="已加入任务队列。等待结束后保留任务，稍后自动补全文。"
+        case "library_error":
+            librarySubmitting=false
+            message=reasonLabel(object["reason"] as? String ?? "unknown")
+        case "mcp_configured":
+            aiEnabled=object["enabled"] as? Bool ?? false
+            aiRemaining=object["remaining"] as? Int ?? 0
         case "request_handoff":
             requestHandoff=object["paused"] as? Bool ?? false
             appendLog(requestHandoff ? "应助暂停：账号交由求助使用，保留原队列及限额。" : "求助已交还账号；应助仅在原期限和剩余额度内继续。")
@@ -595,6 +626,32 @@ final class AppModel: ObservableObject {
         send(["action":"queue_request","doi":source.downloadDOI,"destination":source.downloadDirectory,
               "destination_mode":source.destinationMode,"zotero_target":source.zoteroTarget,"zotero_collection":source.zoteroCollectionKey,
               "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward,"require_contact_email":true])
+    }
+    func submitLibrary(from source:AppModel) {
+        guard requireEmail(), let reward=Int(source.requestReward), let cap=Int(source.requestCap),
+              let total=Int(source.batchCap), let wait=Double(source.requestWait) else { return }
+        source.librarySubmitting=true; source.message=""
+        send(["action":"library_submit","dois":source.downloadDOI,"destination":source.downloadDirectory,
+              "destination_mode":source.destinationMode,"zotero_collection":source.zoteroCollectionKey,
+              "enable_request":source.enableRequest,"reward":reward,"point_cap":cap,"batch_cap":source.doiCount > 1 ? total : cap,
+              "wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward])
+    }
+    var doiCount: Int { Set(downloadDOI.components(separatedBy:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",;，；"))).filter { !$0.isEmpty }).count }
+    func configureAI() {
+        guard let budget=Int(aiBudget), (0...10000).contains(budget) else { return }
+        send(["action":"mcp_config","enabled":aiEnabled,"budget":budget])
+    }
+    func showZoteroExtension() {
+        if let file=Bundle.main.resourceURL?.appendingPathComponent("wenxianqiao-zotero.xpi") {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        }
+    }
+    func copyMCPCommand() {
+        guard let executable=Bundle.main.resourceURL?.appendingPathComponent("engine/helper-engine").path else { return }
+        let config:[String:Any] = ["mcpServers":["wenxianqiao":["command":executable,"args":["mcp",dataRoot.appendingPathComponent("control.sock").path]]]]
+        if let data=try? JSONSerialization.data(withJSONObject:config,options:[.prettyPrinted,.sortedKeys]), let text=String(data:data,encoding:.utf8) {
+            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text,forType:.string)
+        }
     }
     func chooseDownloadDirectory() {
         let panel=NSOpenPanel()
@@ -931,8 +988,11 @@ struct PersonalDownloadView: View {
               let wait=Double(model.requestWait) else { return false }
         return reward >= 10 && cap >= reward && cap <= 10000 && wait.isFinite && wait > 0 && wait <= 1440
     }
-    var canBegin: Bool { model.canDownload && (!model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) && requestValid)) }
-    func begin() { if canBegin { if model.enableRequest { accountModel.requestDownload(from:model) } else { model.download() } } }
+    var canBegin: Bool { model.canDownload && !model.librarySubmitting && (1...10).contains(model.doiCount) && requestValid &&
+        (model.doiCount == 1 || (Int(model.batchCap).map { (10...10000).contains($0) } ?? false)) &&
+        (!model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) &&
+         (model.doiCount == 1 || (accountModel.currentPoints ?? 0) > 1000))) }
+    func begin() { if canBegin { accountModel.submitLibrary(from:model) } }
     var body: some View {
         ScrollView {
         VStack(alignment:.leading,spacing:22) {
@@ -943,10 +1003,11 @@ struct PersonalDownloadView: View {
             }
             Divider()
             VStack(alignment:.leading,spacing:8) {
-                Text("论文 DOI").font(.headline)
-                TextField("10.1234/example 或 https://doi.org/…",text:$model.downloadDOI)
-                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("personal-doi-input")
-                    .onSubmit { begin() }.disabled(active.busy)
+                HStack { Text("论文 DOI").font(.headline); Spacer(); Text("\(model.doiCount) / 10 篇").font(.callout).foregroundStyle(Theme.muted) }
+                TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
+                    .frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))
+                    .accessibilityLabel("论文 DOI，每行一个，最多十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
+                Text("每行一个 DOI 或 doi.org 链接；先查免费渠道，仅对缺失全文求助。").font(.caption).foregroundStyle(Theme.muted)
             }
             VStack(alignment:.leading,spacing:8) {
                 Text("文献去向").font(.headline)
@@ -977,7 +1038,8 @@ struct PersonalDownloadView: View {
                             Text(target["name"] ?? "").tag(target["id"] ?? "")
                         }
                     }.disabled(active.busy || model.zoteroConnecting).accessibilityIdentifier("zotero-collection")
-                    Text("确认 Zotero 托管附件后删除临时 PDF；导入失败保留待恢复文件，不另存到下载文件夹。")
+                    Button("显示 Zotero 连接器安装文件…",action:accountModel.showZoteroExtension)
+                    Text("在 Zotero 的插件管理中从文件安装连接器。等待超时先入库元数据；全文到达后补到原条目。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                 }
             }
@@ -993,14 +1055,20 @@ struct PersonalDownloadView: View {
                         VStack(alignment:.leading) { Text("本篇累计上限"); TextField("50",text:$model.requestCap).accessibilityIdentifier("request-cap") }
                         VStack(alignment:.leading) { Text("等待分钟"); TextField("5",text:$model.requestWait).accessibilityIdentifier("request-wait") }
                     }.textFieldStyle(.roundedBorder).disabled(active.busy)
+                    if model.doiCount > 1 {
+                        HStack { Text("整批累计上限"); TextField("200",text:$model.batchCap).textFieldStyle(.roundedBorder).frame(width:100); Text("积分") }
+                        if (accountModel.currentPoints ?? 0) <= 1000 {
+                            Text("批量科研通求助需现有积分大于 1000；可关闭求助，仅检索免费渠道。").font(.callout).foregroundStyle(.red)
+                        }
+                    }
                     Toggle("优先高速下载（最多额外 2 积分，计入本篇上限）",isOn:$model.requestFast).disabled(active.busy)
                     Toggle("允许按网站最低要求提高悬赏（不超过本篇累计上限）",isOn:$model.requestAutoReward)
                         .disabled(active.busy).accessibilityIdentifier("auto-request-reward")
-                    Text("点击开始即授权本篇按上述悬赏发帖及下载。默认等待 5 分钟，每 15 秒查询；停止或超时不撤帖，再次开始检查原帖。不自动采纳或驳回附件。")
+                    Text("加入队列即授权在限额内发帖和下载。前 5 分钟约每 15 秒检查，之后每 10 分钟检查；重启后恢复。不自动采纳或重复发帖。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
                     if accountModel.runActive {
-                        Text("开始求助后，应助将在安全节点暂停；求助结束后按原剩余额度与截止时间继续。").font(.caption).foregroundStyle(Theme.muted)
+                        Text("免费检索并发运行；网站操作在应助安全节点穿插，等待期间不持续占用账号。").font(.caption).foregroundStyle(Theme.muted)
                     }
                 } else {
                     Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
@@ -1017,11 +1085,24 @@ struct PersonalDownloadView: View {
                         else { model.stop() }
                     }.disabled(active.state != "downloading")
                 } else {
-                    Button(model.enableRequest ? "开始检索 / 继续原帖" : (model.destinationMode == "zotero" ? "检索并导入" : "检索并下载"),action:begin).buttonStyle(.borderedProminent)
+                    Button(model.librarySubmitting ? "正在加入队列…" : "加入检索队列",action:begin).buttonStyle(.borderedProminent)
                         .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
                 }
             }
             Divider()
+            LibraryQueueView(model:model, accountModel:accountModel)
+            DisclosureGroup("AI 连接（MCP）") {
+                VStack(alignment:.leading,spacing:10) {
+                    Toggle("允许本次运行连接 AI",isOn:$accountModel.aiEnabled)
+                    HStack { Text("本次 AI 积分授权"); TextField("0",text:$accountModel.aiBudget).textFieldStyle(.roundedBorder).frame(width:90); Text("分，0 仅免费渠道") }
+                    HStack {
+                        Button("应用授权",action:accountModel.configureAI)
+                        Button("复制本地 MCP 配置",action:accountModel.copyMCPCommand)
+                    }
+                    Text("剩余授权 \(accountModel.aiRemaining) 分。关闭应用后授权失效；已经批准的等待任务保留。网页端另需安全隧道，应用不会自动开放公网端口。")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+                }.padding(.top,8)
+            }
             VStack(alignment:.leading,spacing:10) {
                 HStack(spacing:10) {
                     if active.state == "downloading" { ProgressView().controlSize(.small) }
@@ -1065,6 +1146,47 @@ struct PersonalDownloadView: View {
     }
 }
 
+struct LibraryQueueView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var accountModel: AppModel
+    let labels = ["queued":"等待检索","retrieving":"检索免费全文","free_miss":"等待科研通补缺","posting":"核对 / 发布原帖", "waiting":"等待应助", "awaiting_pdf":"已入库元数据，等待全文", "importing":"补入原条目", "complete":"已完成", "cancelled":"已停止跟踪", "closed":"求助已关闭", "review":"需要核对"]
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack { Text("文献任务").font(.headline); Spacer(); Text("\(model.libraryJobs.count) 条").foregroundStyle(Theme.muted) }
+            if model.libraryJobs.isEmpty { Text("任务会保留进度；重新打开后继续核对尚未完成的求助。").font(.callout).foregroundStyle(Theme.muted) }
+            else {
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:12) {
+                        ForEach(Array(model.libraryJobs.enumerated()), id:\.offset) { _, job in
+                            VStack(alignment:.leading,spacing:6) {
+                                HStack(alignment:.top) {
+                                    Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
+                                    Spacer()
+                                    Text(labels[job["state"] as? String ?? ""] ?? "等待核对").font(.callout)
+                                }
+                                Text(job["doi"] as? String ?? "").font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).textSelection(.enabled)
+                                if let reason=job["reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
+                                HStack {
+                                    if let key=job["item_key"] as? String { Link("查看 Zotero 条目",destination:URL(string:"zotero://select/library/items/\(key)")!) }
+                                    if let ident=job["request_id"] as? String { Link("查看求助",destination:URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)")!) }
+                                    Spacer()
+                                    if ["review","cancelled"].contains(job["state"] as? String ?? "") {
+                                        Button("重新核对") { accountModel.send(["action":"library_retry","task_id":job["id"] as? String ?? ""]) }
+                                    }
+                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") {
+                                        Button("停止跟踪") { accountModel.send(["action":"library_cancel","task_id":job["id"] as? String ?? ""]) }
+                                    }
+                                }.font(.caption)
+                                Divider()
+                            }
+                        }
+                    }
+                }.frame(maxHeight:260)
+            }
+        }
+    }
+}
+
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: AppModel!
     var personalModel: AppModel!
@@ -1087,8 +1209,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView=NSHostingView(rootView:root)
         window.minSize=NSSize(width:880,height:680)
         window.delegate=self
-        window.center(); window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps:true)
+        window.center()
+        if !CommandLine.arguments.contains("--self-test") {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps:true)
+        }
         if CommandLine.arguments.contains("--self-test") { selfTest() }
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
@@ -1144,7 +1269,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             personalModel.contactEmail=""
             model.state="running"
             checks["personal_during_help"] = personalModel.canDownload
-            checks["request_default_off"] = !personalModel.enableRequest
+            checks["request_default_on"] = personalModel.enableRequest
             checks["automatic_reward_default_off"] = !personalModel.requestAutoReward
             checks["local_destination_default"] = personalModel.destinationMode == "local"
             personalModel.destinationMode="zotero"
@@ -1175,6 +1300,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.loggedIn=true
             personalModel.enableRequest=true
             checks["request_editable_during_help"] = requestView.canBegin && !requestView.active.busy
+            personalModel.downloadDOI="10.1234/one\n10.1234/two"
+            model.currentPoints=1000
+            checks["batch_1000_not_enough"] = !requestView.canBegin
+            model.currentPoints=1001
+            checks["batch_1001_allowed"] = requestView.canBegin
+            personalModel.librarySubmitting=true
+            checks["batch_submit_debounced"] = !requestView.canBegin
+            personalModel.librarySubmitting=false
+            personalModel.downloadDOI="10.1234/example"
+            checks["ai_disabled_by_default"] = !model.aiEnabled && model.aiBudget == "0"
+            model.receive(["type":"library_tasks","scope":"request","tasks":[["id":"fixture","doi":"10.1234/example","state":"awaiting_pdf"]]])
+            checks["library_queue_separate_from_help"] = personalModel.libraryJobs.count == 1 && model.libraryJobs.isEmpty
             model.receive(["type":"state","scope":"request","state":"downloading","logged_in":true,"account":"ME"])
             checks["request_state_isolated"] = model.state == "running" && personalModel.state == "downloading"
             let previousLogs=model.logs.count
@@ -1220,6 +1357,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene == "library" || scene == "library-compact" || scene == "library-dark" {
+                model.showingRequest=true; model.loggedIn=true; model.account="DEMO"; model.state="ready"; model.currentPoints=1200
+                personalModel.enableRequest=true; personalModel.destinationMode="zotero"
+                personalModel.downloadDOI="10.1234/example\n10.1234/another"
+                personalModel.receive(["type":"library_tasks","tasks":[
+                    ["id":"one","doi":"10.1234/example","title":"示例：等待补充全文的论文","state":"awaiting_pdf","item_key":"ITEMKEY1","request_id":"REQ123"],
+                    ["id":"two","doi":"10.1234/another","title":"示例：开放获取全文已导入","state":"complete","item_key":"ITEMKEY2"]]])
+                if scene == "library-compact" { window.setContentSize(NSSize(width:880,height:660)) }
+                if scene == "library-dark" { window.appearance=NSAppearance(named:.darkAqua) }
+            }
             if scene == "providers" {
                 model.contactEmail="reader@example.org"; model.rememberProviders=true
                 window.contentView=NSHostingView(rootView:ProviderSettingsView(model:model))
@@ -1278,7 +1425,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 let app=NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--self-test") ? .prohibited : .regular)
 let delegate=Delegate()
 app.delegate=delegate
 let mainMenu=NSMenu()

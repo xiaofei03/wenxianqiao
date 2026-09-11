@@ -1,0 +1,392 @@
+"""Persistent personal library jobs. Free lookup is concurrent; site writes are serial.
+
+The desktop engine alone ticks this queue. Nothing runs while the app is closed.
+Only immutable user-approved job options survive restart, never account secrets.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import shutil
+import threading
+import time
+import uuid
+import assist_bot as bot
+
+import personal_download as pd
+import request_download as rd
+from paper_core import cached_crossref, doi_normalize, validate_pdf
+from zotero_durable import DurableZotero
+
+TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
+RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
+             'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
+             'zotero_connection_failed', 'download_filesystem_error'}
+
+
+def parse_dois(value):
+    values = value if isinstance(value, list) else re.split(r'[\s,;，；]+', value.strip()) if isinstance(value, str) else []
+    if not values or len(values) > 100:
+        raise pd.DownloadError('batch_doi_invalid')
+    try:
+        result = list(dict.fromkeys(doi_normalize(v) for v in values if v))
+    except (ValueError, TypeError):
+        raise pd.DownloadError('batch_doi_invalid') from None
+    if not 1 <= len(result) <= 10 or any(len(v) > 512 for v in result):
+        raise pd.DownloadError('batch_doi_invalid')
+    return result
+
+
+def compact_meta(meta, doi):
+    if not isinstance(meta, dict) or meta.get('doi') != doi or not meta.get('title'):
+        raise pd.DownloadError('request_metadata_failed')
+    kind = str(meta.get('resource_type', meta.get('type', 'unknown'))).lower()
+    if kind in ('dataset', 'component', 'software', 'database', 'image', 'sound', 'model', 'physicalobject'):
+        raise pd.DownloadError('request_resource_not_article')
+    return {k: meta[k] for k in ('doi', 'title', 'authors', 'creators', 'year', 'journal') if k in meta}
+
+
+class Store:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.db = sqlite3.connect(self.root / 'library-tasks.sqlite', timeout=5)
+        self.db.execute('CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, account TEXT NOT NULL, doi TEXT NOT NULL, data TEXT NOT NULL)')
+        self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS task_identity ON tasks(account,doi)')
+        self.db.commit()
+
+    def rows(self, owner=None):
+        rows = self.db.execute('SELECT data FROM tasks' + (' WHERE account=?' if owner is not None else ''),
+                               (owner,) if owner is not None else ()).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def get(self, ident):
+        row = self.db.execute('SELECT data FROM tasks WHERE id=?', (ident,)).fetchone()
+        if not row:
+            raise pd.DownloadError('task_not_found')
+        return json.loads(row[0])
+
+    def save(self, task):
+        self.db.execute('INSERT OR REPLACE INTO tasks VALUES (?,?,?,?)',
+                        (task['id'], task['account'], task['doi'], json.dumps(task, ensure_ascii=False)))
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+
+class LibraryTasks:
+    def __init__(self, root, emit, clock=time.time, bridge=None, lookup=pd.lookup):
+        self.root, self.emit, self.clock = Path(root), emit, clock
+        self.store = Store(root)
+        self.bridge = bridge or DurableZotero()
+        self.lookup = lookup
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='personal-oa')
+        self.futures = {}
+        self.next_tick = 0
+        self.last_snapshot = None
+        # Metadata/import writes use DOI/key reconciliation; never blind creation.
+        for task in self.store.rows():
+            if task['state'] == 'retrieving':
+                task['state'] = 'queued'
+            if task['state'] not in TERMINAL:
+                task['next_check'] = self.clock()
+                self.store.save(task)
+
+    def stage(self, task):
+        if not re.fullmatch(r'[0-9a-f]{32}', task['id']):
+            raise pd.DownloadError('task_not_found')
+        path = self.root / 'library-staging' / task['id']
+        if path.is_symlink() or path.parent.is_symlink():
+            raise pd.DownloadError('download_filesystem_error')
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return path
+
+    def snapshot(self, owner):
+        rows = self.store.rows(owner)
+        active = [r for r in rows if r['state'] not in TERMINAL]
+        done = sorted((r for r in rows if r['state'] in TERMINAL), key=lambda r:r['created'], reverse=True)[:100]
+        visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
+                  ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved') if k in r}
+                  for r in (active + done)[:100]]
+        fingerprint = json.dumps([owner,visible],sort_keys=True)
+        if fingerprint != self.last_snapshot:
+            self.emit('library_tasks', scope='request', tasks=visible, total=len(rows))
+            self.last_snapshot = fingerprint
+
+    def submit(self, command, owner, balance=None):
+        dois = parse_dois(command.get('dois', command.get('doi', '')))
+        paid = command.get('enable_request', True) is True
+        if paid and not owner:
+            raise pd.DownloadError('request_login_required')
+        if paid and len(dois) > 1 and (type(balance) is not int or balance <= 1000):
+            raise pd.DownloadError('batch_balance_required')
+        settings = rd.options(command)
+        total = command.get('batch_cap', settings['cap'])
+        if type(total) is not int or not 10 <= total <= 10000:
+            raise pd.DownloadError('batch_budget_invalid')
+        mode = command.get('destination_mode', 'local')
+        collection = command.get('zotero_collection', '')
+        if mode == 'zotero':
+            binding = self.bridge.probe(collection)
+        elif mode == 'local':
+            folder = Path(command.get('destination', '')).expanduser()
+            if not folder.is_absolute() or not folder.is_dir() or not os.access(folder, os.W_OK):
+                raise pd.DownloadError('invalid_download_directory')
+            binding = {}
+        else:
+            raise pd.DownloadError('invalid_destination_mode')
+        account = owner or 'local'
+        rows = self.store.rows(account)
+        if len(rows) + len(dois) > 10000 or sum(r['state'] not in TERMINAL for r in rows) + len(dois) > 1000:
+            raise pd.DownloadError('task_queue_full')
+        existing = {r['doi']:r for r in rows}
+        # Reject conflicting destinations for active/recovered records. Never silently move an existing job.
+        for doi in dois:
+            old = existing.get(doi)
+            if old and (old['mode'] != mode or old.get('collection') != collection
+                        or (mode == 'local' and old['destination'] != str(folder.resolve()))):
+                raise pd.DownloadError('task_destination_conflict')
+        batch = uuid.uuid4().hex
+        ids = []
+        for doi in dois:
+            old = existing.get(doi)
+            if old:
+                # Re-submission cannot reset a spent budget, terminal uncertainty or receipt.
+                ids.append(old['id'])
+                continue
+            now = self.clock()
+            task = dict(id=uuid.uuid4().hex, batch=batch, batch_cap=total, batch_size=len(dois),
+                        account=account, doi=doi, mode=mode, collection=collection,
+                        destination=str(folder.resolve()) if mode == 'local' else '', binding=binding,
+                        paid=paid, settings=settings, state='queued', created=now, next_check=now,
+                        reserved=0, failures=0)
+            self.store.save(task)
+            ids.append(task['id'])
+        self.snapshot(account)
+        return ids
+
+    def cancel(self, ident, owner):
+        task = self.store.get(ident)
+        if task['account'] != (owner or 'local'):
+            raise pd.DownloadError('task_not_found')
+        if task['state'] in TERMINAL:
+            return
+        if ident in self.futures:
+            self.futures[ident][1].set()
+        task.update(state='cancelled', reason='download_cancelled')
+        self.store.save(task)
+        self.snapshot(task['account'])
+
+    def retry(self, ident, owner):
+        task = self.store.get(ident)
+        if task['account'] != (owner or 'local'):
+            raise pd.DownloadError('task_not_found')
+        if task['state'] not in ('review','cancelled'):
+            return
+        task['state'] = ('importing' if task.get('pdf') else 'waiting' if task.get('request_id')
+                         else 'free_miss' if task.get('metadata') and task['paid'] else 'queued')
+        task.update(next_check=self.clock(), reason='', failures=0)
+        self.store.save(task)
+        self.snapshot(task['account'])
+
+    def _lookup(self, task, stop):
+        cache = self.stage(task)
+        if task['mode'] == 'zotero' and hasattr(self.bridge, 'existing_pdf'):
+            meta, _ = cached_crossref(cache, task['doi'])
+            compact_meta(meta, task['doi'])
+            found = self.bridge.existing_pdf(meta)
+            if found:
+                target = cache/'existing.pdf'
+                shutil.copyfile(found['path'], target)
+                return dict(result=dict(pdf=str(target),metadata=meta), metadata=compact_meta(meta,task['doi']))
+        try:
+            result = self.lookup(cache, task['doi'], stop)
+            return dict(result=result, metadata=compact_meta(result['metadata'], task['doi']))
+        except pd.DownloadError as exc:
+            if str(exc) not in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed'):
+                raise
+            if stop.is_set():
+                raise pd.DownloadError('download_cancelled')
+            meta, _ = cached_crossref(cache, task['doi'])
+            return dict(result=None, metadata=compact_meta(meta, task['doi']))
+
+    def _binding(self, task):
+        current = self.bridge.probe(task['collection'])
+        if current.get('instance') != task['binding'].get('instance'):
+            raise pd.DownloadError('zotero_item_changed')
+
+    def _ensure_metadata(self, task):
+        if task['mode'] == 'zotero':
+            self._binding(task)
+            task['item_key'] = self.bridge.ensure(task['metadata'], task['collection'], task.get('item_key'))
+            self.store.save(task)
+
+    def _deliver(self, task, result):
+        source = Path(result['pdf']).resolve()
+        if not source.is_relative_to(self.stage(task).resolve()) or result['metadata']['doi'] != task['doi']:
+            raise pd.DownloadError('download_identity_failed')
+        validation = validate_pdf(source, task['metadata'])
+        if validation['status'] not in ('verified', 'probably_correct'):
+            raise pd.DownloadError('download_identity_failed')
+        task.update(state='importing', pdf=str(source))
+        self.store.save(task)
+        if task['mode'] == 'zotero':
+            self._ensure_metadata(task)
+            delivered = self.bridge.attach(source, task['metadata'], task['collection'], task['item_key'])
+            task['attachment_key'] = delivered['zotero_attachment']
+            task['path'] = delivered['path']
+        else:
+            target, _ = pd.save_verified(source, Path(task['destination']), task['doi'], validation['sha256'])
+            task['path'] = str(target)
+        task.update(state='complete', reason='', pages=validation['pages'])
+        self.store.save(task)  # Commit destination receipt BEFORE removing staging.
+        self._cleanup(task)
+
+    def _cleanup(self, task):
+        # Only exact, app-owned per-task files. No user PDFs, library files or records.
+        folder = self.stage(task)
+        paths = [p for p in folder.rglob('*') if p.is_file() and not p.is_symlink()]
+        self.emit('library_cleanup', scope='request', task_id=task['id'],
+                  paths=[str(p) for p in paths], count=len(paths), bytes=sum(p.stat().st_size for p in paths))
+        for path in paths:
+            path.unlink()
+
+    def _settings(self, task, requests):
+        # Sum the authoritative request ledger, including writes whose replies were lost.
+        other = sum(requests.load(r['doi'])['reserved'] for r in self.store.rows(task['account'])
+                    if r['batch'] == task['batch'] and r['id'] != task['id'])
+        settings = dict(task['settings'], batch=task['batch_size'] > 1)
+        settings['cap'] = min(settings['cap'], task['batch_cap'] - other)
+        return settings
+
+    def _site_step(self, task, site, owner, stop):
+        if not site or owner != task['account']:
+            raise pd.DownloadError('request_login_required')
+        requests = rd.Requests(self.root/'accounts'/owner/'personal-requests', site, owner, stop)
+        try:
+            settings = self._settings(task, requests)
+            if task['state'] in ('free_miss', 'posting'):
+                task['state'] = 'posting'
+                self.store.save(task)
+                job = requests.ensure(task['metadata'], settings)
+                task.update(request_id=job['request_id'], reserved=job['reserved'], state='waiting',
+                            wait_until=self.clock() + task['settings']['seconds'], next_check=self.clock())
+                self.store.save(task)
+                return
+            job = requests.load(task['doi'])
+            # Never create new posts in a poll, even if a local receipt is damaged.
+            if not job.get('request_id') or job['request_id'] != task.get('request_id'):
+                raise pd.DownloadError('request_identity_mismatch')
+            # Metadata import does not depend on the website answering the deadline poll.
+            if self.clock() >= task['wait_until'] and not task.get('item_key'):
+                self._ensure_metadata(task)
+            self._cleanup_partial_transfer(task)
+            result = requests.poll_once(self.stage(task), job, task['metadata'], settings)
+            task['reserved'] = job['reserved']
+            if result:
+                self._deliver(task, result)
+            elif self.clock() >= task['wait_until']:
+                if not task.get('item_key'):
+                    self._ensure_metadata(task)
+                task.update(state='awaiting_pdf', next_check=self.clock()+600, reason='')
+                self.store.save(task)
+            else:
+                task['next_check'] = min(self.clock()+15, task['wait_until'])
+                self.store.save(task)
+        finally:
+            # Transfer/POST errors still leave conservative per-task reservations visible.
+            task['reserved'] = requests.load(task['doi'])['reserved']
+            self.store.save(task)
+            requests.close()
+
+    def _cleanup_partial_transfer(self, task):
+        for path in self.stage(task).glob('ablesci-*.pdf'):
+            if task.get('pdf') == str(path):
+                continue
+            self.emit('library_cleanup', scope='request', paths=[str(path)], count=1, bytes=path.stat().st_size)
+            path.unlink()
+
+    def _error(self, task, exc):
+        reason = str(exc) if isinstance(exc, (pd.DownloadError, bot.Halt)) else type(exc).__name__
+        task['reason'] = reason[:100]
+        task['failures'] += 1
+        if reason == 'request_closed_without_pdf':
+            task['state'] = 'closed'
+        elif reason == 'download_cancelled':
+            task['state'] = 'cancelled'
+        elif reason in RETRYABLE or reason.startswith('site_') or reason == 'request_login_required':
+            # Keep phase + bounded backoff; no reset of POST/token uncertainty receipts.
+            task['next_check'] = self.clock()+min(3600, 600 * 2**min(task['failures']-1, 3))
+            if task['state'] == 'retrieving':
+                task['state'] = 'queued'
+        else:
+            task['state'] = 'review'
+        self.store.save(task)
+
+    def tick(self, site=None, owner=None, stopped=None):
+        if self.clock() < self.next_tick:
+            return
+        self.next_tick = self.clock()+1
+        # Drain completed free lookups. Never mutate SQLite from child threads.
+        for ident, (future, event) in list(self.futures.items()):
+            if not future.done():
+                continue
+            del self.futures[ident]
+            task = self.store.get(ident)
+            if task['state'] == 'cancelled':
+                self._cleanup(task)
+                continue
+            try:
+                outcome = future.result()
+                task['metadata'] = outcome['metadata']
+                task['title'] = outcome['metadata']['title']
+                if outcome['result']:
+                    self._deliver(task, outcome['result'])
+                elif task['paid']:
+                    task.update(state='free_miss', next_check=self.clock())
+                    self.store.save(task)
+                else:
+                    self._ensure_metadata(task)
+                    task.update(state='review', reason='no_verified_pdf')
+                    self.store.save(task)
+            except Exception as exc:
+                self._error(task, exc)
+        eligible = sorted((r for r in self.store.rows() if r['state'] not in TERMINAL
+                           and r['account'] in ('local', owner) and r.get('next_check', 0) <= self.clock()),
+                          key=lambda r:r.get('next_check', 0))
+        # Free lookup can run in parallel with assisting; TWO bounded subprocesses.
+        for task in eligible:
+            if task['state'] != 'queued' or len(self.futures) >= 2:
+                continue
+            if sum(p.stat().st_size for p in (self.root/'library-staging').rglob('*') if p.is_file()) > 256*1024*1024:
+                self._error(task, pd.DownloadError('zotero_recovery_full'))
+                continue
+            task['state'] = 'retrieving'
+            self.store.save(task)
+            event = threading.Event()
+            self.futures[task['id']] = (self.pool.submit(self._lookup, task, event), event)
+        # One bounded site step at a safe checkpoint, not a five-minute blocking loop.
+        for task in eligible:
+            if stopped and stopped.is_set():
+                break
+            try:
+                if task['state'] == 'importing':
+                    self._deliver(task, dict(pdf=task['pdf'], metadata=task['metadata']))
+                elif task['state'] in ('free_miss', 'posting', 'waiting', 'awaiting_pdf'):
+                    self._site_step(task, site, owner, stopped or threading.Event())
+                else:
+                    continue
+            except Exception as exc:
+                self._error(task, exc)
+            break
+        self.snapshot(owner or 'local')
+
+    def close(self):
+        for _, event in self.futures.values():
+            event.set()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.store.close()

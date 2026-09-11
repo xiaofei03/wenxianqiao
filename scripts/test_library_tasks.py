@@ -1,0 +1,258 @@
+import hashlib
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from reportlab.pdfgen import canvas
+import library_tasks as lt
+import request_download as rd
+import personal_download as pd
+from test_request_download import FakeSite, CREATE, META, DOI, detail
+
+
+class Bridge:
+    def __init__(self):
+        self.items = {}
+        self.attached = {}
+        self.instance = 'isolated-library'
+        self.fail_after_attach = False
+    def probe(self, collection):
+        if collection != 'TESTKEY1':
+            raise pd.DownloadError('zotero_collection_changed')
+        return dict(instance=self.instance)
+    def ensure(self, meta, collection, item_key=None):
+        if item_key and self.items.get(meta['doi']) != item_key:
+            raise pd.DownloadError('zotero_item_changed')
+        return self.items.setdefault(meta['doi'], 'ITEMKEY1')
+    def attach(self, file, meta, collection, item_key):
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        self.attached[(item_key,digest)] = 'ATTACH01'
+        if self.fail_after_attach:
+            self.fail_after_attach = False
+            raise pd.DownloadError('zotero_connection_failed')
+        return dict(zotero_attachment='ATTACH01',path='/mock-zotero/storage/paper.pdf')
+
+
+def make_pdf(path, doi=DOI):
+    c = canvas.Canvas(str(path))
+    c.drawString(20,800,META['title'] + ' Smith ' + doi)
+    for _ in range(2):
+        for y in range(40,750,20):
+            c.drawString(20,y,'Methods results discussion references. '*3)
+        c.showPage()
+    c.save()
+
+
+class TasksTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.clock = 1000.
+        self.events = []
+        self.bridge = Bridge()
+        self.q = lt.LibraryTasks(self.root, lambda *a,**kw:self.events.append((a,kw)), clock=lambda:self.clock, bridge=self.bridge)
+        self.site = FakeSite()
+        original = self.site.call
+        self.site.call = lambda p,f=None: original(p,f).replace('671','1200') if p == '/assist/create' and f is None else original(p,f)
+        self.command = dict(doi=DOI, destination_mode='zotero',zotero_collection='TESTKEY1',enable_request=True,
+                            reward=10,point_cap=50,batch_cap=200,wait_minutes=5,fast=False)
+    def tearDown(self):
+        self.q.close()
+        self.temp.cleanup()
+    def job(self):
+        return self.q.store.rows()[0]
+    def submit(self, **updates):
+        return self.q.submit(dict(self.command,**updates),'owner1',1200)
+    def seed(self, state='free_miss'):
+        self.submit()
+        task = self.job()
+        task.update(metadata=META,state=state,title=META['title'])
+        self.q.store.save(task)
+        return task
+    def tick(self, seconds=1):
+        self.clock += seconds
+        self.q.tick(self.site,'owner1')
+
+    def test_dois_deduplicate_and_validate_limits(self):
+        self.assertEqual(lt.parse_dois(DOI+'\nhttps://doi.org/'+DOI),[DOI])
+        for value in ('bad', '', [], [DOI]*101, [f'10.1234/{i}' for i in range(11)]):
+            with self.assertRaises(pd.DownloadError): lt.parse_dois(value)
+    def test_submit_idempotent_preserves_budget(self):
+        first=self.submit()
+        self.assertEqual(self.submit(point_cap=1000),first)
+        self.assertEqual(len(self.q.store.rows()),1)
+        self.assertEqual(self.job()['settings']['cap'],50)
+    def test_batch_gate_strict_greater_than_1000(self):
+        for balance in (None,0,1000,True):
+            with self.assertRaisesRegex(pd.DownloadError,'batch_balance_required'):
+                self.q.submit(dict(self.command,dois=[DOI,'10.1234/second']),'owner1',balance)
+        self.q.submit(dict(self.command,dois=[DOI,'10.1234/second']),'owner1',1001)
+    def test_batch_free_only_works_without_balance_or_login(self):
+        self.q.submit(dict(self.command,enable_request=False,dois=[DOI,'10.1234/second']),None)
+        self.assertEqual(len(self.q.store.rows('local')),2)
+    def test_no_login_paid_no_jobs(self):
+        with self.assertRaisesRegex(pd.DownloadError,'login_required'): self.q.submit(self.command,None)
+        self.assertEqual(self.q.store.rows(),[])
+    def test_missing_extension_before_any_paid_action(self):
+        self.bridge.probe=Mock(side_effect=pd.DownloadError('zotero_extension_required'))
+        with self.assertRaisesRegex(pd.DownloadError,'extension_required'): self.submit()
+        self.assertEqual(self.site.calls,[])
+    def test_metadata_after_five_minutes_ten_minute_poll_and_restart(self):
+        self.seed()
+        self.site.html=detail(files=False)
+        self.tick()
+        self.assertEqual(self.job()['state'],'waiting')
+        self.assertEqual(self.bridge.items,{})
+        self.tick(300)
+        self.assertEqual(self.job()['state'],'awaiting_pdf')
+        self.assertEqual(self.job()['next_check'],self.clock+600)
+        item_key=self.job()['item_key']
+        count=len(self.site.calls)
+        self.tick(599)
+        self.assertEqual(len(self.site.calls),count)
+        self.q.close()
+        self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
+        self.tick()
+        self.assertEqual(self.job()['item_key'],item_key)
+        self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
+    def test_late_pdf_attaches_original_and_cleans_only_stage(self):
+        self.seed()
+        self.site.html=detail(files=False)
+        self.tick(); self.tick(300)
+        original_key=self.job()['item_key']
+        user_file=self.root/'keep.pdf'; user_file.write_bytes(b'user-owned')
+        def receive(store, cache, path, job, meta, settings):
+            pdf=cache/'late.pdf'; make_pdf(pdf)
+            return dict(pdf=str(pdf),metadata=meta)
+        self.site.html=detail(files=True)
+        with patch.object(rd.Requests,'receive',receive): self.tick(600)
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['item_key'],original_key)
+        self.assertEqual(len(self.bridge.items),1)
+        self.assertEqual(len(self.bridge.attached),1)
+        self.assertEqual(list(self.q.stage(self.job()).rglob('*.pdf')),[])
+        self.assertEqual(user_file.read_bytes(),b'user-owned')
+    def test_import_ack_lost_reconciles_without_duplicate(self):
+        task=self.seed('importing')
+        pdf=self.q.stage(task)/'paper.pdf'; make_pdf(pdf)
+        task['pdf']=str(pdf); self.q.store.save(task)
+        self.bridge.fail_after_attach=True
+        self.tick()
+        self.assertEqual(self.job()['state'],'importing')
+        self.assertTrue(pdf.exists())
+        self.q.close()
+        self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
+        self.tick()
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(len(self.bridge.items),1)
+        self.assertEqual(len(self.bridge.attached),1)
+    def test_post_receipt_lost_never_reposts(self):
+        self.seed(); self.site.post_error=True; self.tick()
+        self.assertEqual(self.job()['state'],'review')
+        self.assertEqual(self.job()['reserved'],10)
+        self.q.close(); self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
+        self.tick(600)
+        self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
+    def test_closed_post_does_not_repost(self):
+        self.seed(); self.site.html=detail(files=False); self.tick()
+        self.site.html=detail(files=False,waiting=False); self.tick()
+        self.assertEqual(self.job()['state'],'closed')
+        self.tick(600)
+        self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
+    def test_account_switch_never_uses_other_session(self):
+        self.seed(); self.q.tick(self.site,'another')
+        self.assertEqual(self.site.calls,[])
+    def test_cancel_preserves_original_request_and_metadata(self):
+        self.seed(); self.site.html=detail(files=False); self.tick(); self.tick(300)
+        self.q.cancel(self.job()['id'],'owner1'); count=len(self.site.calls)
+        self.tick(600)
+        self.assertEqual(len(self.site.calls),count)
+        self.assertTrue(self.bridge.items)
+        self.assertEqual(self.job()['state'],'cancelled')
+    def test_changed_library_does_not_create_duplicate(self):
+        self.seed(); self.site.html=detail(files=False); self.tick()
+        self.bridge.instance='another-library'; self.tick(300)
+        self.assertEqual(self.job()['state'],'review')
+        self.assertEqual(self.bridge.items,{})
+    def test_budget_counts_uncertain_other_posts(self):
+        ids=self.submit(dois=[DOI,'10.1234/second'],batch_cap=15)
+        task=self.q.store.get(ids[0]); task.update(metadata=META,state='free_miss'); self.q.store.save(task)
+        store=rd.Requests(self.root/'accounts/owner1/personal-requests',self.site,'owner1',threading.Event())
+        store.save(dict(doi='10.1234/second',reserved=10,files={},state='posting_uncertain')); store.close()
+        self.tick()
+        self.assertEqual(self.q.store.get(ids[0])['reason'],'request_budget_exceeded')
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+    def test_balance_drop_blocks_new_batch_posts(self):
+        self.submit(dois=[DOI,'10.1234/second'])
+        task=self.job(); task.update(metadata=META,state='free_miss'); self.q.store.save(task)
+        original=self.site.call
+        self.site.call=lambda p,f=None: original(p,f).replace('1200','1000') if p=='/assist/create' and f is None else original(p,f)
+        self.tick()
+        self.assertEqual(self.q.store.get(task['id'])['reason'],'batch_balance_required')
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+    def test_free_pdf_no_website_requests(self):
+        def lookup(cache,doi,stop):
+            file=cache/'oa.pdf'; make_pdf(file)
+            return dict(pdf=str(file),metadata=META)
+        self.q.lookup=lookup; self.submit()
+        self.tick()
+        for f,_ in self.q.futures.values(): f.result(timeout=2)
+        self.tick()
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.site.calls,[])
+    def test_lookup_pool_bounded_to_two(self):
+        barrier=threading.Event()
+        self.q.lookup=lambda *args: barrier.wait(2)
+        self.submit(dois=[f'10.1234/p{i}' for i in range(10)])
+        self.tick()
+        self.assertEqual(len(self.q.futures),2)
+        barrier.set()
+    def test_snapshot_not_repeated_without_change(self):
+        self.submit(); n=len(self.events)
+        self.q.snapshot('owner1'); self.q.snapshot('owner1')
+        self.assertEqual(len(self.events),n)
+    def test_duplicate_destination_is_not_silently_changed(self):
+        self.submit()
+        with self.assertRaisesRegex(pd.DownloadError,'destination_conflict'):
+            self.submit(destination_mode='local',destination=str(self.root))
+    def test_dataset_metadata_rejected(self):
+        with self.assertRaisesRegex(pd.DownloadError,'not_article'):
+            lt.compact_meta(dict(META,type='dataset'),DOI)
+
+    def test_ten_dois_four_free_only_six_posted(self):
+        dois=[f'10.1234/p{i}' for i in range(10)]
+        posted=[]
+        def lookup(cache,doi,stop):
+            meta=dict(META,doi=doi)
+            if int(doi.rsplit('p',1)[1]) >= 4:
+                raise pd.DownloadError('no_verified_pdf')
+            file=cache/'oa.pdf'; make_pdf(file,doi)
+            return dict(pdf=str(file),metadata=meta)
+        def ensure(store,meta,settings):
+            posted.append(meta['doi'])
+            job=dict(doi=meta['doi'],reserved=10,files={},request_id='REQ'+str(len(posted)),state='waiting')
+            store.save(job)
+            return job
+        self.q.lookup=lookup
+        self.submit(dois=dois)
+        with patch('library_tasks.cached_crossref',side_effect=lambda cache,doi:(dict(META,doi=doi),False)), \
+             patch.object(rd.Requests,'ensure',ensure), patch.object(rd.Requests,'poll_once',return_value=None):
+            for _ in range(30):
+                self.tick()
+                for f,_ in list(self.q.futures.values()): f.result(timeout=2)
+        self.assertEqual(set(posted),set(dois[4:]))
+        self.assertEqual(len(posted),6)
+        self.assertEqual(sum(r['state']=='complete' for r in self.q.store.rows()),4)
+
+    def test_expiry_imports_metadata_even_when_site_poll_fails(self):
+        self.seed(); self.site.html=detail(files=False); self.tick()
+        with patch.object(rd.Requests,'poll_once',side_effect=pd.DownloadError('request_transfer_failed')):
+            self.tick(300)
+        self.assertEqual(self.job()['item_key'],'ITEMKEY1')
+        self.assertEqual(len(self.bridge.items),1)
+
+
+if __name__=='__main__': unittest.main()

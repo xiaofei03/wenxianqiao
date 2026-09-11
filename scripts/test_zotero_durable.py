@@ -1,0 +1,43 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+from zotero_durable import DurableZotero
+from personal_download import DownloadError
+
+class DurableTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
+        self.token=self.root/'token'; self.token.write_text('a'*64); self.token.chmod(0o600)
+        self.client=Mock(); self.bridge=DurableZotero(self.client,self.token)
+    def tearDown(self): self.tmp.cleanup()
+    def test_missing_extension_token_does_not_call_network(self):
+        self.bridge.token_path=self.root/'missing'
+        with self.assertRaisesRegex(DownloadError,'extension_required'): self.bridge.probe('TESTKEY1')
+        self.client.call.assert_not_called()
+    def test_world_readable_or_symlink_token_rejected(self):
+        self.token.chmod(0o644)
+        with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
+        self.token.chmod(0o600)
+        link=self.root/'link'; link.symlink_to(self.token); self.bridge.token_path=link
+        with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
+        self.client.call.assert_not_called()
+    def test_token_in_header_not_payload(self):
+        self.client.call.return_value=dict(version='0.2.0')
+        self.bridge.probe('TESTKEY1')
+        args=self.client.call.call_args
+        self.assertNotIn('a'*64,str(args.args))
+        self.assertEqual(args.kwargs['headers']['X-Wenxianqiao-Token'],'a'*64)
+    def test_error_allowlist(self):
+        self.client.call.return_value={'error':'SECRET unsafe internal error'}
+        with self.assertRaisesRegex(DownloadError,'^zotero_import_pending$'): self.bridge.probe('TESTKEY1')
+    def test_existing_duplicates_never_reused(self):
+        self.client.matches.return_value=[{},{}]
+        with self.assertRaisesRegex(DownloadError,'duplicates_review'): self.bridge.existing_pdf({})
+    def test_ensure_reads_back_exact_membership(self):
+        self.client.call.side_effect=[dict(item_key='ITEMKEY1'),dict(data=dict(collections=['OTHERKEY']))]
+        with self.assertRaisesRegex(DownloadError,'collection_changed'):
+            self.bridge.ensure(dict(doi='10.1234/a'),'TESTKEY1')
+
+if __name__=='__main__': unittest.main()

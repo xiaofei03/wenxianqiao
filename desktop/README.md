@@ -373,3 +373,60 @@ tiny receipt, expose a recovery-folder button, and reuse the file on retry. New 
 transactions stop once retained files exceed 256 MiB; completed staging is cleaned.
 This threshold is an admission gate, not a hard byte quota. User downloads and Zotero
 managed files are never cleanup targets. Settings are per-session; no auto-import on launch.
+# 0.2.0 待安装测试版：持久任务、批量补缺与本地 MCP
+
+本节优先于后面的旧版本说明。本版只生成独立安装包，不自动替换运行中的旧版本。
+
+## 求助任务
+
+- 每次输入 1–10 个 DOI，重复 DOI 自动合并；同账号、同 DOI 的任务复用，不自动改目标。
+- 科研通补缺默认勾选，仍先检索免费来源；免费检索最多两路并行。仅对缺失全文发帖。
+- 单篇和整批预算独立，未知回执仍保守占用预算。批量付费提交需要实时余额严格 >1000；
+  每篇新发帖再次核查门槛。不是原生网站批量接口，而是自动排队逐篇提交，遵守站点节奏。
+- 前 5 分钟约每 15 秒检查（可调整首次等待分钟）；之后每 10 分钟检查。网站操作与应助
+  在同一账号的安全节点串行，等待本身不占住应助。网络耗时/安全交接可能延迟检查。
+- 选择 Zotero 时，等待到期把核实元数据导入所选分类，后补 PDF 挂回同一条目。
+  登录、目标或元数据无法核实时明确报错，不捏造条目、不自动换文库。
+- 待完成任务、原帖编号、预算、Zotero library/collection/item 身份写入轻量 SQLite；
+  重启后有登录/渠道配置时恢复，分批检查。应用关闭、睡眠或断网时不能继续本机轮询。
+- 明确关闭的求助停止跟踪；回执未知需要核对，不自动重发或再次付费。可手动“重新核对”，
+  但不会重置预算/原帖回执。取消只停止本地跟踪，不撤帖、退款或删除 Zotero 条目。
+- 只显示最近/活动 100 条；最多 1000 活动任务、10000 条身份记录，不能无限增长。
+  完成后核验托管附件和字节哈希再清理本任务临时文件；导入失败保留恢复文件。
+  256 MiB 是新下载准入门槛，并非硬字节配额（已有并行下载仍可能暂时超出）。
+
+## Zotero 连接器（新增依赖）
+
+跨重启补附件不能依赖临时 Connector 会话。因此新增小型文献桥 Zotero 扩展，
+安装文件随应用打包。点击“显示 Zotero 连接器安装文件”，在 Zotero 插件管理中
+从文件安装 `wenxianqiao-zotero.xpi`，再刷新分类。**当前版本开发不会安装或更改
+用户正在运行的 Zotero。** 扩展针对 Zotero 7–9 API 编写，实机兼容性需安装后验证。
+
+仅个人文库，基于 DOI 查重并保存 item key，给既有缺附件条目补 PDF；禁止写入
+Zotero 数据库文件。通过本机端口、0600 配对 token 和严格操作白名单通信，拒绝
+浏览器 Origin。附件只允许来自应用私有 library-staging，检查路径/哈希，不提供
+远程下载、任意 JS 执行或删除接口。不同 Zotero 数据目录不自动复用旧任务绑定。
+
+## AI 连接
+
+应用“AI 连接（MCP）”默认关闭，只能在 GUI 中开启并设置本次运行的积分授权，
+0 分仅允许免费渠道。付费任务按整批预算保守预占 AI 授权；重试不会自动释放额度。
+退出/换账号撤销新任务授权，已经批准的持久任务仍按原预算恢复。
+
+仅本机 Unix socket，权限 0600，不开放 TCP、公网、账号/密码或任意命令执行。
+工具：status、list_collections、submit_dois、list_tasks、cancel_task。
+复制按钮提供常见客户端 JSON 配置；Codex 可在 MCP 配置中指定：
+
+```toml
+[mcp_servers.wenxianqiao]
+command = "/Users/xiaofei/Applications/文献桥.app/Contents/Resources/engine/helper-engine"
+args = ["mcp"]
+```
+
+路径须对应安装后的新版。应用保持运行并开启 AI 连接，选择分类以 key 为准。
+MCP 返回任务 ID 不代表 PDF 已导入，应调用 list_tasks 核对状态。
+**ChatGPT 网页端的公网/OAuth或安全隧道部署不在此包中自动配置**，需另行接入与授权；
+不能把本地 MCP 自检称作 ChatGPT 实际联通测试。
+
+本版验证区分 Python 本地回归、模拟站点批量/恢复、Zotero JS 契约测试、打包引擎/UI
+测试与真实平台联调。未进行真实发帖、扣积分、安装 Zotero 扩展或向用户文库写入。

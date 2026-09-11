@@ -233,6 +233,8 @@ class Requests:
         balance = bot.one(n for n in root.all() if n.attrs.get('id') == 'point-has').text().strip()
         if not balance.isdigit() or settings['reward'] > int(balance):
             raise pd.DownloadError('request_insufficient_points')
+        if settings.get('batch') and int(balance) <= 1000:
+            raise pd.DownloadError('batch_balance_required')
         # Use the website's current close-date default, not a guessed site lifetime.
         dates = re.findall(r"\$\('#Assist-close_at'\)\.val\('([0-9 :\-]+)'\)", html)
         if len(dates) != 1:
@@ -291,11 +293,9 @@ class Requests:
         job.update(state='waiting', request_id=ident)
         self.save(job)
 
-    def acquire(self, cache, doi, stop, settings):
-        meta, _ = cached_crossref(cache, doi)
-        if meta.get('doi') != doi or not meta.get('title'):
-            raise pd.DownloadError('request_metadata_failed')
-        job = self.load(doi)
+    def ensure(self, meta, settings):
+        """Create/reconcile once; the durable scheduler owns subsequent polling."""
+        job = self.load(meta['doi'])
         if not job.get('request_id'):
             self.progress('checking_existing_requests')
             ident = self.existing(meta)
@@ -306,6 +306,28 @@ class Requests:
                 raise pd.DownloadError('request_post_uncertain')
             else:
                 self.post(job, meta, settings)
+        return job
+
+    def poll_once(self, cache, job, meta, settings):
+        self.check_stop()
+        ident = job['request_id']
+        html, item = self.detail(ident, meta)
+        links = {site_path(n.attrs['href'], '/assist/download')
+                 for n in bot.Page(html).root.all('a')
+                 if urlsplit(urljoin(bot.BASE, n.attrs.get('href', ''))).path == '/assist/download'}
+        if len(links) > 1:
+            raise pd.DownloadError('request_multiple_files_review')
+        if links:
+            return self.receive(cache, links.pop(), job, meta, settings)
+        if item['state'] != 'waiting':
+            raise pd.DownloadError('request_closed_without_pdf')
+        return None
+
+    def acquire(self, cache, doi, stop, settings):
+        meta, _ = cached_crossref(cache, doi)
+        if meta.get('doi') != doi or not meta.get('title'):
+            raise pd.DownloadError('request_metadata_failed')
+        job = self.ensure(meta, settings)
         ident = job['request_id']
         deadline = self.clock() + settings['seconds']
         while True:

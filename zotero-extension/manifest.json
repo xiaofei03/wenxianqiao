@@ -1,0 +1,13 @@
+{
+  "manifest_version": 2,
+  "name": "文献桥连接器",
+  "version": "0.2.0",
+  "description": "为文献桥提供个人文库元数据入库和跨重启 PDF 补附件。仅本机访问。",
+  "applications": {
+    "zotero": {
+      "id": "wenxianqiao-bridge@local.research",
+      "strict_min_version": "7.0",
+      "strict_max_version": "9.*"
+    }
+  }
+}

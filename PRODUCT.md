@@ -28,6 +28,16 @@ helping are serialized; free-only downloads retain their independent worker.
 Expose polling, retained original requests, point reservations and stop controls.
 Never label a local fixture test as verified live paid-request completion.
 
+Version 0.2 introduces durable personal tasks: up to ten DOI inputs, two free lookup
+slots, serialized website steps at helping safe checkpoints, metadata-first Zotero
+fallback after five minutes, ten-minute late-file checks and restart reconciliation.
+Paid batch admission and every new post require balance >1000 plus per-item/batch
+budgets. Default is free lookup with AbleSci fallback enabled, not paid-first lookup.
+A separately installed, loopback-authenticated Zotero extension provides stable
+existing-item attachment writes; the app never writes Zotero's database directly.
+An opt-in local stdio MCP adapter exposes narrow tools to the running app. Only the
+GUI can authorize its session spending envelope; no public listener is opened.
+
 ## Brand Personality
 
 Clear, restrained, reliable. Confirmed by the user on 2026-09-09.

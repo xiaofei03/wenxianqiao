@@ -26,6 +26,8 @@ import assist_bot as bot
 import personal_download
 import request_download
 import zotero_bridge
+import library_tasks
+import library_mcp
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
@@ -61,6 +63,115 @@ class DesktopWorker:
         self.request_stop = threading.Event()
         self.request_scope = False
         self.request_pending = threading.Event()
+        self.library = None
+        self.controls = queue.Queue(maxsize=32)
+        self.mcp_server = None
+        self.mcp_enabled = False
+        self.mcp_remaining = 0
+        self.library_retry_at = 0
+
+    def library_engine(self):
+        if self.library is None:
+            self.library = library_tasks.LibraryTasks(self.root, self.emit)
+        return self.library
+
+    def mcp_call(self, command):
+        if not self.mcp_enabled or self.closing.is_set():
+            return dict(error='mcp_not_enabled')
+        response = queue.Queue(maxsize=1)
+        envelope = dict(action='mcp_call', command=command, response=response, cancelled=threading.Event())
+        self.controls.put_nowait(envelope)
+        deadline = time.monotonic()+80
+        while time.monotonic() < deadline and not self.closing.is_set():
+            try:
+                return response.get(timeout=.5)
+            except queue.Empty:
+                pass
+        envelope['cancelled'].set()
+        return dict(error='command_pending_review_before_retry')
+
+    def service_controls(self):
+        try:
+            command = self.controls.get_nowait()
+        except queue.Empty:
+            return
+        response = command.get('response')
+        try:
+            if command.get('cancelled') and command['cancelled'].is_set():
+                return
+            action = command['action']
+            external = action == 'mcp_call'
+            if external:
+                if not self.mcp_enabled:
+                    raise personal_download.DownloadError('mcp_not_enabled')
+                name = command['command']['name']
+                args = command['command'].get('arguments', {})
+                library_mcp.validate_tool(name, args)
+                if name == 'status':
+                    result = dict(logged_in=bool(self.site), account=self.owner, remaining_points_authorization=self.mcp_remaining)
+                elif name == 'list_collections':
+                    info = zotero_bridge.Client().probe()
+                    result = dict(collections=info['targets'], version=info['version'])
+                elif name == 'list_tasks':
+                    result = dict(tasks=[{k:r[k] for k in ('id','doi','state','reason','title','item_key','request_id','next_check','reserved') if k in r}
+                                        for r in self.library_engine().store.rows(self.owner or 'local')][-1000:])
+                elif name == 'cancel_task':
+                    self.library_engine().cancel(args['task_id'], self.owner)
+                    result = dict(cancelled=args['task_id'])
+                else:
+                    paid = args.get('enable_request', False)
+                    cap = args.get('batch_cap', 50)
+                    if paid and cap > self.mcp_remaining:
+                        raise personal_download.DownloadError('mcp_budget_exceeded')
+                    settings = dict(args, enable_request=paid, destination_mode='zotero',
+                                    zotero_collection=args['collection'], reward=args.get('reward',10),
+                                    point_cap=args.get('point_cap',50), batch_cap=cap, wait_minutes=5,
+                                    fast=False, auto_reward=False)
+                    result = self.submit_library(settings)
+                    if paid:
+                        self.mcp_remaining -= cap
+                        self.emit('mcp_configured', enabled=True, remaining=self.mcp_remaining)
+            elif action == 'library_submit':
+                result = self.submit_library(command)
+                self.emit('library_submitted', scope='request', **result)
+            elif action == 'library_cancel':
+                self.library_engine().cancel(command['task_id'], self.owner)
+                result = dict(cancelled=command['task_id'])
+            elif action == 'library_retry':
+                self.library_engine().retry(command['task_id'], self.owner)
+                result = dict(retried=command['task_id'])
+            elif action == 'mcp_config':
+                if type(command.get('enabled')) is not bool or type(command.get('budget')) is not int or not 0 <= command['budget'] <= 10000:
+                    raise personal_download.DownloadError('invalid_request_options')
+                if command['enabled'] and self.mcp_server is None:
+                    self.mcp_server = library_mcp.LocalServer(self.root/'control.sock', self.mcp_call)
+                self.mcp_enabled = command['enabled']
+                self.mcp_remaining = command['budget'] if command['enabled'] else 0
+                result = dict(enabled=self.mcp_enabled, remaining=self.mcp_remaining)
+                self.emit('mcp_configured', **result)
+            else:
+                raise personal_download.DownloadError('unknown_command')
+            if response:
+                response.put_nowait(result)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (personal_download.DownloadError, bot.Halt)) else type(exc).__name__
+            if response:
+                response.put_nowait(dict(error=reason))
+            else:
+                self.emit('library_error', scope='request', reason=reason)
+
+    def submit_library(self, command):
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL','')):
+            raise personal_download.DownloadError('contact_email_required')
+        dois = library_tasks.parse_dois(command.get('dois', command.get('doi','')))
+        balance = None
+        if command.get('enable_request', True) and len(dois) > 1:
+            if not self.site:
+                raise personal_download.DownloadError('request_login_required')
+            from account_points import balance as read_balance
+            balance = read_balance(self.site.call('/assist/create'))
+        ids = self.library_engine().submit(command, self.owner, balance)
+        return dict(task_ids=ids)
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)
@@ -117,6 +228,9 @@ class DesktopWorker:
                   elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
 
     def close_account(self):
+        self.mcp_enabled = False
+        self.mcp_remaining = 0
+        self.emit('mcp_configured', enabled=False, remaining=0)
         self.session_expired = False
         self.points = AccountPoints()
         self.checkin = None
@@ -213,6 +327,24 @@ class DesktopWorker:
         self.emit('saved_session', session=records)  # private pipe only, never log()
 
     def maintenance_tick(self):
+        self.service_controls()
+        if not self.closing.is_set() and not self.requested_stop.is_set():
+            if self.library is None and (self.root/'library-tasks.sqlite').exists() and time.monotonic() >= self.library_retry_at:
+                try:
+                    self.library_engine()
+                except Exception:
+                    self.library_retry_at = time.monotonic()+60
+                    self.emit('library_error', scope='request', reason='task_queue_failed')
+            if self.library is not None and os.environ.get('SCANSCI_EMAIL') and time.monotonic() >= self.library_retry_at:
+                prior_scope = self.request_scope
+                self.request_scope = True
+                try:
+                    self.library.tick(self.site, self.owner, self.closing)
+                except Exception:
+                    self.library_retry_at = time.monotonic()+60
+                    self.emit('library_error', scope='request', reason='task_queue_failed')
+                finally:
+                    self.request_scope = prior_scope
         if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
             try:
                 self.points.tick(self.site, self.emit)
@@ -465,6 +597,12 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
+        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'mcp_config'):
+            try:
+                self.controls.put_nowait(command)
+            except queue.Full:
+                self.emit('library_error', scope='request', reason='worker_busy')
+            return
         if command.get('action') == 'stop_request':
             self.request_stop.set()
             return
@@ -546,12 +684,19 @@ class DesktopWorker:
                         self.close_account()
                         self.status('signed_out', 'login_required')
         finally:
+            self.mcp_enabled = False
+            if self.library:
+                self.library.close()
+            if self.mcp_server:
+                self.mcp_server.close()
             self.close_account()
             self.emit('bye')
 
 
 def main():
     os.umask(0o077)
+    if len(sys.argv) > 1 and sys.argv[1] == 'mcp':
+        return library_mcp.main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
         return bot.cli()
     if len(sys.argv) > 1 and sys.argv[1] == 'personal-resolve':
