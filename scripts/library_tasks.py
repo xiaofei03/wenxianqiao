@@ -26,7 +26,7 @@ MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
-             'zotero_connection_failed', 'download_filesystem_error'}
+             'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed'}
 
 
 def parse_dois(value):
@@ -92,6 +92,12 @@ class LibraryTasks:
         self.last_snapshot = None
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
         for task in self.store.rows():
+            # v0.2.5 treated any non-waiting badge without a link as closed.
+            # Re-read the original post once; never reset its spend or POST receipt.
+            if (task['state'] == 'closed' and task.get('reason') == 'request_closed_without_pdf'
+                    and task.get('request_id') and not task.get('closure_verified')):
+                task.update(state='waiting', reason='request_status_recheck',
+                            wait_until=task.get('wait_until', self.clock()))
             if task['state'] == 'retrieving':
                 task['state'] = 'queued'
             if task['state'] not in TERMINAL:
@@ -112,7 +118,8 @@ class LibraryTasks:
         active = [r for r in rows if r['state'] not in TERMINAL]
         done = sorted((r for r in rows if r['state'] in TERMINAL), key=lambda r:r['created'], reverse=True)[:100]
         visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
-                  ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved') if k in r}
+                  ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved',
+                   'site_status', 'site_badge') if k in r}
                   for r in (active + done)[:100]]
         fingerprint = json.dumps([owner,visible],sort_keys=True)
         if fingerprint != self.last_snapshot:
@@ -314,7 +321,12 @@ class LibraryTasks:
                 self.store.save(task)
         finally:
             # Transfer/POST errors still leave conservative per-task reservations visible.
-            task['reserved'] = requests.load(task['doi'])['reserved']
+            receipt = requests.load(task['doi'])
+            task['reserved'] = receipt['reserved']
+            observed = receipt.get('observed_status', {})
+            task['site_status'] = observed.get('status', '')
+            task['site_badge'] = observed.get('badge', '')
+            task['closure_verified'] = observed.get('status') == 'closed'
             self.store.save(task)
             requests.close()
 
@@ -333,6 +345,8 @@ class LibraryTasks:
             task['state'] = 'closed'
         elif reason == 'download_cancelled':
             task['state'] = 'cancelled'
+        elif reason == 'request_status_unconfirmed':
+            task['next_check'] = self.clock()+min(60, 15 * 2**min(task['failures']-1, 2))
         elif reason in RETRYABLE or reason.startswith('site_') or reason == 'request_login_required':
             # Keep phase + bounded backoff; no reset of POST/token uncertainty receipts.
             task['next_check'] = self.clock()+min(3600, 600 * 2**min(task['failures']-1, 3))

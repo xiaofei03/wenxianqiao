@@ -1,5 +1,41 @@
 # Verification record, 2026-09-09
 
+## 0.2.6 candidate, 2026-09-11 (not installed)
+
+Live read-only sampling of 0.2.5 PID98400 showed ~100% CPU, 6.3GB physical
+footprint and repeated main-thread SwiftUI graph/layout/SelectionOverlay work.
+The independent engine remained responsive: the paid literature batch continued
+to import files while the foreground app was unresponsive. This is not evidence
+that a three-second network timer itself freezes the UI.
+
+Changed the bounded personal task list from lazy, index-identified SwiftUI rows
+to eager rows with stable task IDs and a native selectable single-line DOI field.
+Native text values update only when changed; text selection/copy is retained.
+Added a no-login, no-foreground 30-row update/reorder/resize stress test in
+`desktop/ui_performance.py`. The old UI ALSO passes this synthetic scenario;
+therefore this is a targeted mitigation, not proof of the exact live hang's cure.
+Candidate stress: 8.89s end-to-end including boot/shutdown, peak RSS 166.91MiB,
+30 main-loop update checkpoints pass. RSS is NOT comparable to the live sample's
+physical-footprint counter. Need post-install observation with the real queue.
+
+Requester now distinguishes explicit closure from answered and unrecognized
+states. Missing links after answering do not end tracking. Unknown states retain
+the original request and back off 15/30/60s; HTTP errors retain existing backoff.
+Only explicit closure is terminal. On startup, old ambiguous closed records are
+reconciled against their original IDs without reposting or resetting budgets.
+New verified closures remain terminal across restart. Queue exposes site badge
+and status without HTML, cookies or download tokens.
+
+Final candidate: `_work/desktop-build/20260911-210208/文献桥.app`.
+320 Python tests pass; packaged engine 10 cycles, 23 native UI scenes, five
+durable queue/restart/MCP checks pass. No live site writes in these tests.
+ZIP 13,215,541 bytes, signature and zip integrity pass; no account databases,
+logs, credentials or PDFs packaged. SHA256:
+`02848de791d58308769c8ef9304d0773718cb2cfdbe64c04db76ecf1d736ffc7`.
+Current app not stopped or replaced: user requested waiting for this batch to
+finish. Safe-idle upgrade permission requested because two old closed tasks
+cannot re-enter tracking without the fix. Live closure reasons still unverified.
+
 ## 0.1.8 request workbench (2026-09-10, staged only)
 
 Implemented in-app personal request fallback independently of scansci-pdf. Reuses

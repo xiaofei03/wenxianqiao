@@ -245,9 +245,27 @@ class RequestTests(unittest.TestCase):
 
     def test_closed_without_file_no_new_request(self):
         self.store.save(dict(doi=DOI, request_id='REQ123', reserved=10, files={}))
-        self.site.html = detail(files=False, waiting=False)
+        self.site.html = detail(files=False, waiting=False).replace('>status<', '>已关闭<')
         with self.assertRaisesRegex(pd.DownloadError, 'closed_without_pdf'):
             self.acquire()
+
+    def test_answered_missing_link_is_not_closed_and_later_downloads(self):
+        job = dict(doi=DOI, request_id='REQ123', reserved=10, files={})
+        for badge in ('待确认', '已应助', '已采纳'):
+            self.site.html = detail(files=False, waiting=False).replace('>status<', '>'+badge+'<')
+            self.assertIsNone(self.store.poll_once(self.cache, job, META, SETTINGS))
+            self.assertEqual(job['observed_status']['status'], 'answered')
+        self.site.html = detail(files=True, waiting=False).replace('>status<', '>已采纳<')
+        result = self.store.poll_once(self.cache, job, META, SETTINGS)
+        self.assertTrue(Path(result['pdf']).exists())
+        self.assertFalse(any(p == '/assist/create' for p, _ in self.site.calls))
+
+    def test_unknown_badge_requires_recheck_not_closure(self):
+        job = dict(doi=DOI, request_id='REQ123', reserved=10, files={})
+        self.site.html = detail(files=False, waiting=False)
+        with self.assertRaisesRegex(pd.DownloadError, 'request_status_unconfirmed'):
+            self.store.poll_once(self.cache, job, META, SETTINGS)
+        self.assertEqual(job['observed_status']['status'], 'unknown')
 
     def test_options_invalid(self):
         for update in ({'reward': 0}, {'point_cap': 9}, {'wait_minutes': float('nan')}, {'fast': 'yes'}, {'reward': True}):

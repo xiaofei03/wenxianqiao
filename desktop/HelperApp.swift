@@ -149,6 +149,8 @@ func reasonLabel(_ value: String) -> String {
     case "request_post_uncertain": return "发帖回执未确认。已保留积分预留；再次开始只核对历史，不会自动重发。"
     case "request_token_uncertain": return "下载令牌或扣分回执未确认。请在科研通核实，该文件不会自动再次付费。"
     case "request_closed_without_pdf": return "原帖已结束且没有可下载文件。不会自动重新发帖。"
+    case "request_status_unconfirmed": return "暂时无法确认原帖状态，稍后自动重查；不会重新发帖。"
+    case "request_status_recheck": return "正在重新核对旧版标记为关闭的原帖。"
     case "request_multiple_files_review": return "原帖有多个附件，请先到科研通确认要下载的文件。"
     case "request_identity_mismatch", "request_duplicate_review": return "求助身份不一致或存在多个同名帖子，请先在科研通核实。"
     case "request_history_incomplete": return "未能完整核对求助历史，未发帖，避免重复求助。"
@@ -1276,6 +1278,32 @@ struct PersonalDownloadView: View {
     }
 }
 
+// Native single-line selection avoids SwiftUI SelectionOverlay invalidating
+// intrinsic metrics inside the live scrolling task list on macOS 26.
+struct SelectableDOILine: NSViewRepresentable {
+    let text: String
+    func makeNSView(context: Context) -> NSTextField {
+        let view=NSTextField(labelWithString:text)
+        view.isSelectable=true
+        view.font=NSFont.monospacedSystemFont(ofSize:12,weight:.regular)
+        view.textColor=NSColor.secondaryLabelColor
+        view.lineBreakMode = .byTruncatingMiddle
+        view.maximumNumberOfLines=1
+        view.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        view.setAccessibilityLabel("论文 DOI")
+        return view
+    }
+    func updateNSView(_ view: NSTextField, context: Context) {
+        if view.stringValue != text { view.stringValue=text }
+    }
+}
+
+struct LibraryRowIdentity: Identifiable {
+    let data: [String:Any]
+    var id: String { data["id"] as? String ?? "" }
+}
+
 struct LibraryQueueView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
@@ -1286,15 +1314,19 @@ struct LibraryQueueView: View {
             if model.libraryJobs.isEmpty { Text("任务会保留进度；重新打开后继续核对尚未完成的求助。").font(.callout).foregroundStyle(Theme.muted) }
             else {
                 ScrollView {
-                    LazyVStack(alignment:.leading,spacing:12) {
-                        ForEach(Array(model.libraryJobs.enumerated()), id:\.offset) { _, job in
+                    // Bounded at 100 by the engine; eager layout prevents the
+                    // lazy row/selection prefetch feedback seen in live sampling.
+                    VStack(alignment:.leading,spacing:12) {
+                        ForEach(model.libraryJobs.map { LibraryRowIdentity(data:$0) }) { row in
+                            let job=row.data
                             VStack(alignment:.leading,spacing:6) {
                                 HStack(alignment:.top) {
                                     Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
                                     Spacer()
-                                    Text(labels[job["state"] as? String ?? ""] ?? "等待核对").font(.callout)
+                                    Text(job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
+                                         ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对").font(.callout)
                                 }
-                                Text(job["doi"] as? String ?? "").font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).textSelection(.enabled)
+                                SelectableDOILine(text:job["doi"] as? String ?? "").frame(height:18)
                                 if let reason=job["reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
                                 HStack {
                                     if let key=job["item_key"] as? String { Link("查看 Zotero 条目",destination:URL(string:"zotero://select/library/items/\(key)")!) }
@@ -1346,6 +1378,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.minSize=NSSize(width:880,height:680)
         window.delegate=self
         window.center()
+        if CommandLine.arguments.contains("--self-test"), ProcessInfo.processInfo.environment["HELPER_TEST_PRESENT"] == "offscreen" {
+            window.setFrameOrigin(NSPoint(x:-20000,y:-20000))
+            window.orderBack(nil)
+        }
         if !CommandLine.arguments.contains("--self-test") {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps:true)
@@ -1554,6 +1590,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if scene == "library-compact" { window.setContentSize(NSSize(width:880,height:660)) }
                 if scene == "library-dark" { window.appearance=NSAppearance(named:.darkAqua) }
                 if scene == "library-wide" { window.setContentSize(NSSize(width:1400,height:800)) }
+                if scene == "library-stress" {
+                    window.setContentSize(NSSize(width:1080,height:760))
+                    personalModel.receive(["type":"library_tasks","tasks":(0..<30).map { index -> [String:Any] in
+                        ["id":"stress-\(index)","doi":"10.1234/stress-\(index)",
+                         "title":"The Emerging Market for Intelligence: Pricing, Supply, and Demand for Large Language Models \(index)",
+                         "state":index % 2 == 0 ? "awaiting_pdf" : "complete", "item_key":"ITEMKEY1", "request_id":"REQ123"]
+                    }])
+                    checks["thirty_library_rows"] = personalModel.libraryJobs.count == 30
+                }
             }
             if scene == "providers" {
                 model.contactEmail="reader@example.org"; model.rememberProviders=true
@@ -1595,7 +1640,28 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
             }
             window.contentView?.layoutSubtreeIfNeeded()
-            DispatchQueue.main.asyncAfter(deadline:.now()+1) { [self] in
+            let stress = scene == "library-stress"
+            var stressTicks=0
+            let stressStart=Date()
+            if stress {
+                // Real main-run-loop updates, reordering and resizing without
+                // touching a live session, foreground window or network job.
+                for tick in 1...30 {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+Double(tick)*0.1) { [self] in
+                        personalModel.libraryJobs.reverse()
+                        model.currentPoints=1200+tick
+                        personalModel.appendLog("界面压力测试 \(tick)")
+                        window.setContentSize(NSSize(width:tick % 2 == 0 ? 880 : 1080,height:760))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        stressTicks += 1
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+(stress ? 4 : 1)) { [self] in
+                if stress {
+                    checks["live_updates_remain_responsive"] = stressTicks == 30 && Date().timeIntervalSince(stressStart) < 6
+                    checks["stable_task_identity"] = Set(personalModel.libraryJobs.map { LibraryRowIdentity(data:$0).id }).count == 30
+                }
                 if let path=ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
                     let folder=URL(fileURLWithPath:path)
                     if let view=window.contentView, let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {

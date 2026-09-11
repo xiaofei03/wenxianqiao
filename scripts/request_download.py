@@ -347,8 +347,20 @@ class Requests:
             raise pd.DownloadError('request_multiple_files_review')
         if links:
             return self.receive(cache, links.pop(), job, meta, settings)
-        if item['state'] != 'waiting':
+        # An answered/accepted post may briefly have no visible download link.
+        # Only explicit website closure text proves that tracking should end.
+        status = ('closed' if item.get('inactive_reason') == 'skip_closed' else
+                  'waiting' if item['state'] == 'waiting' else
+                  'answered' if item.get('inactive_reason') == 'skip_answered' else 'unknown')
+        observed = dict(status=status, badge=item.get('badge_text', '')[:80])
+        if job.get('observed_status') != observed:
+            job['observed_status'] = observed
+            self.save(job)
+            self.progress('request_status_checked', **observed)
+        if status == 'closed':
             raise pd.DownloadError('request_closed_without_pdf')
+        if status == 'unknown':
+            raise pd.DownloadError('request_status_unconfirmed')
         return None
 
     def acquire(self, cache, doi, stop, settings):
@@ -359,19 +371,11 @@ class Requests:
         ident = job['request_id']
         deadline = self.clock() + settings['seconds']
         while True:
-            self.check_stop()
-            html, item = self.detail(ident, meta)
-            links = {site_path(n.attrs['href'], '/assist/download')
-                     for n in bot.Page(html).root.all('a')
-                     if urlsplit(urljoin(bot.BASE, n.attrs.get('href', ''))).path == '/assist/download'}
+            result = self.poll_once(cache, job, meta, settings)
             self.progress('waiting_for_file', request_id=ident, reserved=job['reserved'],
                           remaining=max(0, int(deadline-self.clock())))
-            if len(links) > 1:
-                raise pd.DownloadError('request_multiple_files_review')
-            if links:
-                return self.receive(cache, links.pop(), job, meta, settings)
-            if item['state'] != 'waiting':
-                raise pd.DownloadError('request_closed_without_pdf')
+            if result:
+                return result
             remaining = deadline - self.clock()
             if remaining <= 0:
                 raise pd.DownloadError('request_wait_expired')
