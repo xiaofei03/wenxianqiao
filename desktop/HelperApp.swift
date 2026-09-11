@@ -2,6 +2,17 @@ import AppKit
 import SwiftUI
 import Security
 
+enum VaultIO {
+    // OS authentication may wait indefinitely; it must never occupy AppKit's main thread.
+    static let queue=DispatchQueue(label:"org.ablescihelper.vault",qos:.userInitiated)
+    static func load(_ reader:@escaping ()->Data?,completion:@escaping (Data?)->Void) {
+        queue.async {
+            let data=reader()
+            DispatchQueue.main.async { completion(data) }
+        }
+    }
+}
+
 enum SessionVault {
     static var query: [String:Any] { [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.ablescihelper.session",kSecAttrAccount as String:"active"] }
     static func load() -> Data? {
@@ -416,16 +427,16 @@ final class AppModel: ObservableObject {
             if next == "ready" { appendLog("账号已确认：\(account)") }
             if next == "signed_out", !restoreAttempted, !isPersonal, rememberLogin, !CommandLine.arguments.contains("--self-test") {
                 restoreAttempted=true
-                if let data=SessionVault.load(), let session=try? JSONSerialization.jsonObject(with:data) {
-                    DispatchQueue.main.asyncAfter(deadline:.now()+0.3) {
+                message="正在读取保存的登录；如有钥匙串提示，请在系统弹窗中授权。"
+                VaultIO.load(SessionVault.load) { [weak self] data in
+                    guard let self, !self.terminating, self.rememberLogin, self.state == "signed_out", !self.busy else { return }
+                    if let data, let session=try? JSONSerialization.jsonObject(with:data) {
                         self.send(["action":"login","session":session,"remember_login":true,"auto_checkin":self.autoCheckin])
-                    }
-                } else { message="未能读取保存的登录，请重新登录。" }
+                    } else { self.message="未能读取保存的登录，请重新登录。" }
+                }
             }
         case "idle":
-            if providerRestorePending && (state == "ready" || (state == "signed_out" && (isPersonal || !rememberLogin))) {
-                providerRestorePending=false; send(providerCommand)
-            }
+            applyRestoredProvidersIfIdle()
         case "session_expired":
             message="科研通登录已失效，请重新登录。"; appendLog(message)
             loggedIn=false; currentPoints=nil; pendingPoints=nil
@@ -584,6 +595,12 @@ final class AppModel: ObservableObject {
     }
     var providerCommand: [String:String] {
         ["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier]
+    }
+    func applyRestoredProvidersIfIdle() {
+        if seenHello && providerRestorePending && !busy &&
+           (state == "ready" || (state == "signed_out" && (isPersonal || !rememberLogin))) {
+            providerRestorePending=false; send(providerCommand)
+        }
     }
     func restoreProviders(_ data: Data) -> Bool {
         guard let values=try? JSONSerialization.jsonObject(with:data) as? [String:String],
@@ -1291,11 +1308,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         personalModel=AppModel(personal:true)
         model.providerPeer=personalModel; personalModel.providerPeer=model
         if !CommandLine.arguments.contains("--self-test"), UserDefaults.standard.bool(forKey:"rememberProviders") {
-            if let data=ProviderVault.load(), model.restoreProviders(data), personalModel.restoreProviders(data) {
-                // Each engine applies its own copy after startup/login is ready.
-            } else {
-                model.providerError="无法读取保存的配置，请重新填写或允许钥匙串访问。"
-                model.showSettings=true
+            model.message="正在读取已保存配置；如有钥匙串提示，请在系统弹窗中授权。"
+            VaultIO.load(ProviderVault.load) { [weak self] data in
+                guard let self, !self.model.terminating, self.model.contactEmail.isEmpty,
+                      UserDefaults.standard.bool(forKey:"rememberProviders") else { return }
+                if let data, self.model.restoreProviders(data), self.personalModel.restoreProviders(data) {
+                    self.model.applyRestoredProvidersIfIdle()
+                    self.personalModel.applyRestoredProvidersIfIdle()
+                } else {
+                    self.model.providerError="无法读取保存的配置，请重新填写或允许钥匙串访问。"
+                    self.model.showSettings=true
+                }
             }
         }
         let root=ContentView(model:model,personalModel:personalModel)
@@ -1323,8 +1346,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.terminate(nil); return false
     }
     func selfTest() {
+        var vaultCallbackOnMain=false
+        var vaultReadOffMain=false
+        let vaultStart=Date()
+        VaultIO.load({ Thread.sleep(forTimeInterval:0.15); return Data((Thread.isMainThread ? "main" : "background").utf8) }) { data in
+            vaultCallbackOnMain=Thread.isMainThread
+            vaultReadOffMain=data == Data("background".utf8)
+        }
+        let vaultNonblocking=Date().timeIntervalSince(vaultStart) < 0.1
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
+            checks["keychain_load_nonblocking"] = vaultNonblocking && vaultReadOffMain && vaultCallbackOnMain
             checks["packaged_engine_started"] = model.state == "signed_out"
             checks["sidebar_bounds_at_min_window"] = LayoutBounds.sidebar(400,total:880) == 324
             checks["sidebar_min_width"] = LayoutBounds.sidebar(100,total:1080) == 240
