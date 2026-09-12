@@ -62,7 +62,9 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
   restores the preferred connection with current shared budgets, never starts helping.
   External clients still require configuration and an explicit destination collection.
 - Sidebar toggle lives at the trailing edge of the sidebar brand row. When hidden,
-  the workbench header retains a restore button and navigation menu.
+  a compact top navigation row exposes restore, both workbenches and provider
+  configuration directly, without an overflow menu. Helping state, elapsed time
+  and wrapped, readable notices share the upper-right header area.
 - New requests start at 10 points, with a 120-point per-paper maximum including
   fast-download reservations. Only explicit site minimum prompts can raise rewards;
   legacy lower caps and the independent batch total remain unchanged.

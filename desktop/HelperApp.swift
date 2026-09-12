@@ -770,7 +770,10 @@ struct ContentView: View {
     @State private var showDetails=false
     @State private var followLogs=true
     @State private var searchText=""
-    var sidebarShown: Bool { ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "sidebar-hidden" ? false : sidebarVisible }
+    var sidebarShown: Bool {
+        if let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] { return !scene.hasPrefix("sidebar-hidden") }
+        return sidebarVisible
+    }
     var effectiveSidebarWidth: Double { ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "sidebar-wide" ? 400 : sidebarWidth }
     var filteredJobs: [Job] {
         let query=searchText.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -794,19 +797,17 @@ struct ContentView: View {
                         sidebarWidth=LayoutBounds.sidebar(sidebarDragStart! + value.translation.width,total:geometry.size.width)
                     }.onEnded { _ in sidebarDragStart=nil })
             }
+            VStack(spacing:0) {
+            if !sidebarShown {
+                workspaceControls.padding(.horizontal,24).padding(.vertical,12)
+                Divider()
+            }
             if model.showingRequest {
-                PersonalDownloadView(model:personalModel,accountModel:model,embedded:true,navigation:AnyView(workspaceControls))
+                PersonalDownloadView(model:personalModel,accountModel:model,embedded:true)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
             VStack(alignment:.leading, spacing:0) {
                 header.padding(24)
-                if !model.message.isEmpty {
-                    Label(model.message, systemImage: model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
-                        .font(.callout).fixedSize(horizontal:false, vertical:true).padding(12)
-                        .frame(maxWidth:.infinity, alignment:.leading)
-                        .background(Color(nsColor:.controlBackgroundColor)).cornerRadius(8)
-                        .padding(.horizontal,24).padding(.bottom,16).accessibilityIdentifier("status-message")
-                }
                 HStack {
                     Text("处理记录").font(.headline)
                     Spacer()
@@ -881,6 +882,7 @@ struct ContentView: View {
                 Text(model.allowUnverifiedSharing ? "已允许上传未核查许可文件。上传成功不等于被采纳或获得积分。" : "仅上传已核实分享许可的文件。上传成功不等于被采纳或获得积分。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
+            }
             }
         }
         }
@@ -1031,24 +1033,31 @@ struct ContentView: View {
             .keyboardShortcut(request ? "2" : "1",modifiers:.command)
     }
     var header: some View {
-        HStack(alignment:.top) {
-            if !sidebarShown { workspaceControls.padding(.top,6) }
-            VStack(alignment:.leading,spacing:8) {
-                Text("应助工作台").font(.system(size:26,weight:.semibold))
-                Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
-                    .font(.callout).accessibilityIdentifier("engine-state")
-            }
-            Spacer()
-            if let start=model.started {
-                TimelineView(.periodic(from:.now,by:1)) { context in
-                    let duration=max(0,Int((model.stopped ?? context.date).timeIntervalSince(start)))
-                    VStack(alignment:.trailing,spacing:5) {
-                        Text(String(format:"%02d:%02d:%02d", duration/3600, duration/60%60, duration%60))
-                            .font(.system(.title3,design:.monospaced))
-                        Text("本轮经过时间").font(.caption).foregroundStyle(Theme.muted)
+        HStack(alignment:.top,spacing:24) {
+            Text("应助工作台").font(.system(size:26,weight:.semibold)).fixedSize()
+            Spacer(minLength:0)
+            VStack(alignment:.trailing,spacing:8) {
+                HStack(spacing:12) {
+                    Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
+                        .font(.callout).fixedSize().accessibilityIdentifier("engine-state")
+                    if let start=model.started {
+                        TimelineView(.periodic(from:.now,by:1)) { context in
+                            let duration=max(0,Int((model.stopped ?? context.date).timeIntervalSince(start)))
+                            Text(String(format:"%02d:%02d:%02d", duration/3600, duration/60%60, duration%60))
+                                .font(.system(.callout,design:.monospaced)).foregroundStyle(Theme.muted)
+                                .help("本轮经过时间").accessibilityLabel("本轮经过时间")
+                        }
                     }
                 }
-            }
+                if !model.message.isEmpty {
+                    HStack(alignment:.top,spacing:6) {
+                        Image(systemName:model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
+                        Text(model.message).multilineTextAlignment(.trailing).textSelection(.enabled)
+                    }.font(.callout).foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal:false,vertical:true)
+                        .accessibilityIdentifier("status-message")
+                }
+            }.frame(maxWidth:440,alignment:.trailing).padding(.top,4)
         }
     }
     var sidebarToggle: some View {
@@ -1063,17 +1072,27 @@ struct ContentView: View {
     var workspaceControls: some View {
         Group {
             if !sidebarShown {
-              HStack(spacing:6) {
+              HStack(spacing:12) {
                 sidebarToggle
-                Menu {
-                    Button("应助工作台") { model.showingRequest=false }
-                    Button("求助工作台") { model.showingRequest=true }
-                    Button("配置渠道") { model.showSettings=true }.disabled(!model.canConfigure)
-                } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:24)
-                    .accessibilityLabel("切换工作台与配置")
-              }
+                workspaceTab("应助工作台",icon:"arrow.up.doc",request:false)
+                workspaceTab("求助工作台",icon:"arrow.down.doc",request:true)
+                Spacer(minLength:12)
+                Button { model.showSettings=true } label: { Label("配置渠道",systemImage:"slider.horizontal.3") }
+                    .disabled(!model.canConfigure).accessibilityIdentifier("workspace-providers")
+              }.accessibilityIdentifier("expanded-workspace-navigation")
             }
         }
+    }
+    func workspaceTab(_ title:String,icon:String,request:Bool) -> some View {
+        Button { model.showingRequest=request } label: {
+            Label(title,systemImage:icon).font(.callout.weight(model.showingRequest == request ? .semibold : .regular))
+                .padding(.horizontal,12).padding(.vertical,8)
+                .background(model.showingRequest == request ? Theme.accent.opacity(0.12) : Color.clear)
+                .cornerRadius(6)
+        }.buttonStyle(.plain).foregroundStyle(model.showingRequest == request ? Theme.accent : Color.primary)
+            .accessibilityValue(model.showingRequest == request ? "当前工作台" : "")
+            .accessibilityIdentifier(request ? "workspace-request" : "workspace-help")
+            .keyboardShortcut(request ? "2" : "1",modifiers:.command)
     }
 }
 
@@ -1767,6 +1786,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_attempts":2,"jobs":[
                     ["id":"DEMO1","title":"界面自检：结果未明的上传已跳过，其他论文继续处理","doi":"10.0000/recovery","state":"upload_quarantined","acceptance":"not_verified"]]])
                 model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
+            }
+            if scene == "sidebar-hidden-error" || scene == "header-error-compact" {
+                window.setContentSize(NSSize(width:880,height:660))
+                model.showingRequest=false
+                model.receive(["type":"state","state":"needs_review","reason":"unexpected_redirect","logged_in":false])
+                model.started=Date()
+            }
+            if scene == "sidebar-hidden-request" {
+                window.setContentSize(NSSize(width:880,height:660))
+                model.showingRequest=true
             }
             window.contentView?.layoutSubtreeIfNeeded()
             let stress = scene == "library-stress"
