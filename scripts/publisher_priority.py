@@ -6,6 +6,11 @@ import time
 def publisher_key(value):
     return re.sub(r'\s+', ' ', str(value or '').strip().lower())[:120]
 
+def priority_weight(row):
+    """Small, sample-shrunk signal, not a promised probability or hard ranking."""
+    n=max(0,row.get('samples',0))
+    return max(-5,min(5,10*(row.get('pdf_rate',.5)-.5)*n/(n+30)))
+
 def lower_bound(success, total):
     if not total:
         return 0.0

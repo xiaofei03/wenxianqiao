@@ -214,10 +214,52 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(sum(p=='/assist/check-before-assist-create' for p,f in self.site.calls),2)
         self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
 
+    def adjusted_acquire(self, minimum, fast=True, cap=120):
+        original=self.site.call
+        def call(path, fields=None):
+            if path=='/assist/check-before-assist-create':
+                self.site.precheck=self.minimum_prompt(minimum) if fields['point']=='10' else dict(code=0)
+            return original(path,fields)
+        self.site.call=call
+        return self.acquire(dict(SETTINGS,cap=cap,fast=fast,auto_reward=True))
+
+    def test_118_reward_plus_fast_fits_120(self):
+        self.adjusted_acquire(118)
+        self.assertEqual(self.store.load(DOI)['reserved'],120)
+        self.assertEqual(self.store.load(DOI)['actual_reward'],118)
+
+    def test_120_reward_without_fast_fits(self):
+        # Normal-channel fixture uses an allowed normal node, not the VIP node.
+        with patch('request_download.download_url',return_value='https://filehub3.ablesci.com/download'):
+            self.adjusted_acquire(120,fast=False)
+        self.assertEqual(self.store.load(DOI)['reserved'],120)
+
+    def test_120_reward_plus_fast_never_posts(self):
+        with self.assertRaisesRegex(pd.DownloadError,'budget_exceeded'):
+            self.adjusted_acquire(120)
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+
+    def test_legacy_large_cap_cannot_post_over_120(self):
+        with self.assertRaisesRegex(pd.DownloadError,'budget_exceeded'):
+            self.adjusted_acquire(121,fast=False,cap=1000)
+        self.assertEqual(self.store.load(DOI)['reserved'],0)
+        self.assertFalse(any(p=='/assist/create' and f for p,f in self.site.calls))
+
+    def test_legacy_large_cap_cannot_reserve_fast_fee_over_120(self):
+        job=dict(doi=DOI,request_id='REQ123',reserved=120,files={})
+        with self.assertRaisesRegex(pd.DownloadError,'budget_exceeded'):
+            self.store.receive(self.cache,'/assist/download?id=FILE12',job,META,dict(SETTINGS,cap=1000))
+        self.assertFalse(any(p=='/file/request-download-token' for p,f in self.site.calls))
+
     def test_adjusted_reward_checks_balance(self):
-        self.site.precheck=self.minimum_prompt(700)
+        original=self.site.call
+        def call(path,fields=None):
+            result=original(path,fields)
+            return result.replace('>671<','>60<') if path=='/assist/create' and fields is None else result
+        self.site.call=call
+        self.site.precheck=self.minimum_prompt(100)
         with self.assertRaisesRegex(pd.DownloadError,'insufficient_points'):
-            self.acquire(dict(SETTINGS,cap=1000,auto_reward=True))
+            self.acquire(dict(SETTINGS,cap=120,auto_reward=True))
         self.assertEqual(self.store.load(DOI)['reserved'],0)
 
     def test_corrupt_token_keeps_uncertainty_no_recharge(self):
@@ -268,7 +310,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(job['observed_status']['status'], 'unknown')
 
     def test_options_invalid(self):
-        for update in ({'reward': 0}, {'point_cap': 9}, {'wait_minutes': float('nan')}, {'fast': 'yes'}, {'reward': True}):
+        for update in ({'reward': 0}, {'point_cap': 9}, {'point_cap': 121}, {'point_cap': 1000}, {'wait_minutes': float('nan')}, {'fast': 'yes'}, {'reward': True}):
             command = dict(reward=10, point_cap=50, wait_minutes=5, fast=True, **{})
             command.update(update)
             with self.assertRaisesRegex(pd.DownloadError, 'invalid_request_options'):

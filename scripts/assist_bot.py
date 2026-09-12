@@ -139,11 +139,9 @@ def scan_page(html):
         if len(icons) == 1:
             row['publisher_hint'] = icons[0].attrs.get('title', '')
         rows.append(row)
-    # Hints only prioritize retrieval; actual Crossref/file rights still gate uploads.
+    # Preserve website order. Publisher names are not fixed priority tiers.
     rows = list({r['id']: r for r in rows}.values())
-    return sorted(rows, key=lambda r: 0 if any(s in r.get('publisher_hint', '').lower()
-                                for s in ('mdpi', 'frontiers', 'plos', 'biomed central'))
-                  else 1 if 'elsevier' in r.get('publisher_hint', '').lower() else 2)
+    return rows
 
 
 def note_reason(note, title=''):
@@ -815,17 +813,25 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
     return {'id': ident, 'local_state': state, **observation}
 
 
-def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False):
+def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False):
     """Observe existing writes only. A closed request does not prove our acceptance."""
     states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
-    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states +
+    due = " AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?" if due_only else ""
+    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
-                             (limit,)).fetchall()
+                             (time.time(),limit) if due_only else (limit,)).fetchall()
     result = []
     for ident, state, payload in rows:
         if STOP.is_set():
             break
         record = json.loads(payload)
+        if due_only:
+            # Persistent cooldown survives restart. Keep all upload evidence and
+            # the non-runnable state; manual checking explicitly bypasses cooldown.
+            attempts = record.get('reconcile_attempts',0)+1
+            record.update(reconcile_attempts=attempts,
+                          reconcile_next_at=time.time()+(300 if attempts < 3 else 1800))
+            ledger.save(ident,state,record)
         result.append(reconcile_record(site, ledger, ident, state, record, own_id))
     return result
 
@@ -852,7 +858,7 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
     if time.monotonic() < next_at:
         return next_at
     progress('reconcile_started')
-    rows = reconcile(site, ledger, limit, own_id=own_id)
+    rows = reconcile(site, ledger, limit, own_id=own_id, uncertain_only=True, due_only=True)
     progress('reconcile_finished', inspected=len(rows))
     # Schedule from completion, so a slow observation cannot trigger a tight loop.
     return time.monotonic() + interval
@@ -948,7 +954,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     from paper_core import norm, validate_pdf
     ident = item['id']
     previous = ledger.state(ident)
-    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed', 'upload_quarantined'):
+    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed', 'upload_quarantined', 'skip_user_archived'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
     reason = skip_reason(current, own_id)

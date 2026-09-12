@@ -145,8 +145,21 @@ class PersonalDownloadTests(unittest.TestCase):
             with patch('personal_download.subprocess.Popen', return_value=child), \
                  self.assertRaisesRegex(pd.DownloadError, expected):
                 pd.lookup(self.cache, self.meta['doi'], self.stop, seconds=0)
-            child.terminate.assert_called_once()
-            child.wait.assert_called_once()
+            if cancelled:
+                child.terminate.assert_not_called()  # Already stopped: do not launch work.
+            else:
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
+
+    def test_metadata_child_is_cancelled_while_running(self):
+        child=Mock(); child.poll.return_value=None
+        stop=Mock(); stop.is_set.return_value=False; stop.wait.return_value=True
+        with patch('personal_download.subprocess.Popen',return_value=child) as spawn, \
+             self.assertRaisesRegex(pd.DownloadError,'download_cancelled'):
+            pd.metadata_lookup(self.cache,self.meta['doi'],stop)
+        self.assertIn('metadata-resolve',spawn.call_args.args[0])
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
 
     def test_save_permission_failure_retains_no_success_result(self):
         with patch('personal_download.rename_exclusive', side_effect=PermissionError(13, 'Denied')), \

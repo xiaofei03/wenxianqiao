@@ -97,7 +97,7 @@ class LocalServer:
                 probe.close()
         self.server = socketserver.UnixStreamServer(str(self.path), Handler)
         os.chmod(self.path, 0o600)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=lambda:self.server.serve_forever(poll_interval=.05), daemon=True)
         self.thread.start()
 
     def close(self):

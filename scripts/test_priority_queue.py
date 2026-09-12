@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import assist_bot as bot
 from help_scheduler import Scheduler
-from publisher_priority import lower_bound
+from publisher_priority import lower_bound, priority_weight
 
 class PriorityTests(unittest.TestCase):
     def setUp(self):
@@ -64,3 +64,19 @@ class PriorityTests(unittest.TestCase):
         with patch('assist_bot.lookup_child',side_effect=lookup):
             bot.process_candidates(site,self.ledger,[dict(id=str(i),lane='old') for i in range(5)],time.monotonic()+10,args)
         self.assertEqual(active[1],2)
+
+    def test_weights_are_bounded_and_shrink_small_samples(self):
+        self.assertEqual(priority_weight({}),0)
+        self.assertLess(priority_weight(dict(samples=1,pdf_rate=1)),.2)
+        self.assertLess(priority_weight(dict(samples=10000,pdf_rate=1)),5)
+        self.assertGreater(priority_weight(dict(samples=10000,pdf_rate=0)),-5)
+
+    def test_publisher_weight_does_not_override_direct_pdf_or_aging(self):
+        self.s.performance={'good':dict(samples=100,pdf_rate=1),'bad':dict(samples=100,pdf_rate=0)}
+        direct=dict(id='direct',pdf_hint=True,publisher_hint='bad',discovered_at=0)
+        favored=dict(id='favored',publisher_hint='good',discovered_at=0)
+        self.assertGreater(self.s.rank(direct),self.s.rank(favored))
+        self.now=40
+        old=dict(id='old',publisher_hint='bad',discovered_at=0)
+        fresh=dict(favored,discovered_at=40)
+        self.assertGreater(self.s.rank(old),self.s.rank(fresh))

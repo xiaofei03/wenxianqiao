@@ -19,9 +19,12 @@ from pypdf import PdfReader
 import personal_download as pd
 
 
+MAX_PAPER_POINTS = 120
+
+
 def options(command):
     reward, cap, minutes = (command.get(k) for k in ('reward', 'point_cap', 'wait_minutes'))
-    if (type(reward) is not int or type(cap) is not int or not 10 <= reward <= cap <= 10000
+    if (type(reward) is not int or type(cap) is not int or not 10 <= reward <= cap <= MAX_PAPER_POINTS
             or type(minutes) not in (int, float) or not 0 < minutes <= 1440
             or type(command.get('fast')) is not bool
             or type(command.get('auto_reward', False)) is not bool):
@@ -244,6 +247,8 @@ class Requests:
         raise pd.DownloadError('request_history_incomplete')
 
     def post(self, job, meta, settings):
+        # Also constrain restored legacy tasks; never increase their original cap.
+        settings = dict(settings, cap=min(settings['cap'], MAX_PAPER_POINTS))
         html = self.site.call('/assist/create')
         root = authenticated(html)
         if '请先处理完毕再发起新的求助' in root.text():
@@ -383,6 +388,7 @@ class Requests:
                 raise pd.DownloadError('download_cancelled')
 
     def receive(self, cache, path, job, meta, settings):
+        settings = dict(settings, cap=min(settings['cap'], MAX_PAPER_POINTS))
         ids = parse_qs(urlsplit(path).query).get('id', [])
         if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{4,20}', ids[0]):
             raise pd.DownloadError('request_download_schema_changed')

@@ -175,7 +175,7 @@ class TasksTests(unittest.TestCase):
 
     def test_submit_idempotent_preserves_budget(self):
         first=self.submit()
-        self.assertEqual(self.submit(point_cap=1000),first)
+        self.assertEqual(self.submit(point_cap=120),first)
         self.assertEqual(len(self.q.store.rows()),1)
         self.assertEqual(self.job()['settings']['cap'],50)
     def test_batch_gate_strict_greater_than_1000(self):
@@ -434,6 +434,36 @@ class TasksTests(unittest.TestCase):
         self.submit(); n=len(self.events)
         self.q.snapshot('owner1'); self.q.snapshot('owner1')
         self.assertEqual(len(self.events),n)
+
+    def test_cached_filter_reader_thread_never_reads_db_or_files(self):
+        self.seed('waiting'); self.q.snapshot('owner1')
+        before=self.q.store.rows()
+        outcome=[]
+        with patch.object(self.q.store,'rows',side_effect=AssertionError('DB on input reader')), \
+             patch.object(self.q,'missing_pdf',side_effect=AssertionError('filesystem on input reader')):
+            thread=threading.Thread(target=lambda:outcome.append(self.q.cached_view('owner1','waiting')))
+            thread.start(); thread.join(timeout=.5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome,[True])
+        self.assertEqual(self.events[-1][1]['filter'],'waiting')
+        self.assertEqual(self.q.store.rows(),before)
+        self.assertFalse(self.q.cached_view('foreign','all'))
+
+    def test_shutdown_cancellation_is_immediate_without_join(self):
+        event=threading.Event()
+        self.q.futures['test']=(Mock(),event)
+        with patch.object(self.q.pool,'shutdown',side_effect=AssertionError('blocking join')):
+            self.q.request_close()
+        self.assertTrue(event.is_set())
+        self.assertTrue(self.q.repair_stop.is_set())
+        self.q.futures.clear()
+
+    def test_shutdown_does_not_cancel_persisted_tracking(self):
+        task=self.seed('retrieving')
+        stopped=threading.Event(); stopped.set()
+        self.q.request_close()
+        self.q.tick(self.site,'owner1',stopped)
+        self.assertEqual(self.job(),task)
 
     def test_view_categories_preserve_import_and_acceptance_distinction(self):
         task=self.seed('complete')

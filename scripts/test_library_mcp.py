@@ -10,6 +10,19 @@ from personal_download import DownloadError
 
 
 class MCPTests(unittest.TestCase):
+    def test_paper_hard_cap_applies_to_mcp_and_preserves_batch_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=120,batch_cap=200,wait_minutes=5,fast=True,auto_reward=True)
+            args=dict(dois=['10.1234/a'],collection='KEY')
+            self.assertEqual(w.mcp_submission(args)['point_cap'],120)
+            self.assertEqual(w.mcp_submission(args)['batch_cap'],200)
+            with self.assertRaisesRegex(DownloadError,'request_settings_exceeded'):
+                w.mcp_submission(dict(args,point_cap=121))
+            w.mcp_request_settings['point_cap']=1000
+            with self.assertRaisesRegex(DownloadError,'invalid_request_options'):
+                w.mcp_submission(args)
+
     def test_thirty_doi_limit_and_long_socket_payload(self):
         args=dict(dois=['10.1234/'+str(i)+'x'*450 for i in range(30)],collection='KEY')
         mcp.validate_tool('submit_dois',args)

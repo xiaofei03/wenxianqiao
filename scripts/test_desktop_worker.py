@@ -15,6 +15,24 @@ from desktop_worker import DesktopWorker
 
 
 class DesktopTests(unittest.TestCase):
+    def test_filter_bypasses_busy_network_command_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock(); worker.library.cached_view.return_value=True
+            worker.owner='ME'; worker.busy.set()
+            worker.accept(dict(action='library_view',filter='waiting',page=0))
+            worker.library.cached_view.assert_called_once_with('ME','waiting',0)
+            self.assertTrue(worker.controls.empty())
+
+    def test_shutdown_signals_library_before_owner_thread_finishes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock(); worker.busy.set()
+            worker.accept(dict(action='shutdown'))
+            worker.library.request_close.assert_called_once()
+            worker.library.close.assert_not_called()
+            self.assertTrue(worker.closing.is_set())
+
     def setUp(self):
         bot.STOP.clear()
 

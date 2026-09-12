@@ -99,6 +99,9 @@ class LibraryTasks:
         self.repair_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bibliography')
         self.repair_future = None
         self.view_filter, self.view_page = 'all', 0
+        self.view_lock = threading.RLock()
+        self.view_cache = None
+        self.repair_stop = threading.Event()
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
         for task in self.store.rows():
             # v0.2.5 treated any non-waiting badge without a link as closed.
@@ -207,8 +210,20 @@ class LibraryTasks:
         # Presentation only: no retry, cancellation, website or Zotero operation.
         if category not in TASK_FILTERS or type(page) is not int or page < 0:
             raise pd.DownloadError('invalid_command')
-        self.view_filter, self.view_page = category, page
+        with self.view_lock:
+            self.view_filter, self.view_page = category, page
         self.snapshot(owner)
+
+    def cached_view(self, owner, category='all', page=0):
+        """Reader-thread fast path: immutable presentation cache, no SQLite or IO."""
+        if category not in TASK_FILTERS or type(page) is not int or page < 0:
+            raise pd.DownloadError('invalid_command')
+        with self.view_lock:
+            if self.view_cache is None or self.view_cache[0] != owner:
+                return False
+            self.view_filter, self.view_page = category, page
+            self._emit_view(owner, self.view_cache[1])
+            return True
 
     @staticmethod
     def missing_pdf(task):
@@ -218,13 +233,20 @@ class LibraryTasks:
 
     def snapshot(self, owner):
         rows = self.store.rows(owner)
+        # Filesystem checks and database reads stay on the owning worker thread.
+        rows = [dict(r, _missing_pdf=self.missing_pdf(r)) for r in rows]
+        with self.view_lock:
+            self.view_cache = (owner, rows)
+            self._emit_view(owner, rows)
+
+    def _emit_view(self, owner, rows):
         counts = {key:0 for key in TASK_FILTERS}
         counts['all'] = len(rows)
-        counts['missing_pdf'] = sum(self.missing_pdf(r) for r in rows)
+        counts['missing_pdf'] = sum(r['_missing_pdf'] for r in rows)
         for row in rows:
             counts[self.category(row)] += 1
         selected = [r for r in rows if self.view_filter == 'all' or self.category(r) == self.view_filter
-                    or (self.view_filter == 'missing_pdf' and self.missing_pdf(r))]
+                    or (self.view_filter == 'missing_pdf' and r['_missing_pdf'])]
         selected.sort(key=lambda r:(self.category(r) in ('complete','stopped','closed'), -r['created'], r['id']))
         self.view_page = min(self.view_page, max(0,(len(selected)-1)//PAGE_SIZE))
         start = self.view_page*PAGE_SIZE
@@ -383,7 +405,7 @@ class LibraryTasks:
         for task in self.store.rows(owner):
             if (task.get('mode') == 'zotero' and task.get('item_key') and task['state'] != 'cancelled'
                     and task.get('metadata_revision',0) < 3 and task.get('metadata_retry',0) <= self.clock()):
-                self.repair_future = (task['id'], self.repair_pool.submit(parallel_metadata,task['doi']))
+                self.repair_future = (task['id'], self.repair_pool.submit(pd.metadata_lookup,self.stage(task),task['doi'],self.repair_stop))
                 return
 
     def _deliver(self, task, result):
@@ -515,11 +537,15 @@ class LibraryTasks:
         self.store.save(task)
 
     def tick(self, site=None, owner=None, stopped=None):
+        if stopped and stopped.is_set():
+            return
         if self.clock() < self.next_tick:
             return
         self.next_tick = self.clock()+1
         # Drain completed free lookups. Never mutate SQLite from child threads.
         for ident, (future, event) in list(self.futures.items()):
+            if stopped and stopped.is_set():
+                break
             if not future.done():
                 continue
             del self.futures[ident]
@@ -541,12 +567,15 @@ class LibraryTasks:
                     task.update(state='review', reason='no_verified_pdf')
                     self.store.save(task)
             except Exception as exc:
-                self._error(task, exc)
+                if not (stopped and stopped.is_set()):
+                    self._error(task, exc)
         eligible = sorted((r for r in self.store.rows() if r['state'] not in TERMINAL
                            and r['account'] in ('local', owner) and r.get('next_check', 0) <= self.clock()),
                           key=lambda r:r.get('next_check', 0))
         # Free lookup can run in parallel with assisting; TWO bounded subprocesses.
         for task in eligible:
+            if stopped and stopped.is_set():
+                break
             if task['state'] != 'queued' or len(self.futures) >= 2:
                 continue
             if sum(p.stat().st_size for p in (self.root/'library-staging').rglob('*') if p.is_file()) > 256*1024*1024:
@@ -582,9 +611,14 @@ class LibraryTasks:
             break
         self.snapshot(owner or 'local')
 
-    def close(self):
-        for _, event in self.futures.values():
+    def request_close(self):
+        # No DB access or joins here: safe on the command reader thread.
+        self.repair_stop.set()
+        for _, event in list(self.futures.values()):
             event.set()
+
+    def close(self):
+        self.request_close()
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.repair_pool.shutdown(wait=True, cancel_futures=True)
         self.store.close()

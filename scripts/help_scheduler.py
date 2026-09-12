@@ -52,12 +52,11 @@ class Scheduler:
             self.aged.popitem(last=False)
 
     def rank(self, entry):
-        from publisher_priority import publisher_key
+        from publisher_priority import publisher_key, priority_weight
         row=self.performance.get(publisher_key(entry.get('publisher_hint')), {})
-        return (bool(entry.get('pdf_hint')), row.get('high_confidence',False),
-                row.get('pdf_rate',.5) if row.get('samples',0)>=10 else .5,
-                -row.get('mean_seconds',25) if row.get('samples',0)>=10 else -25,
-                entry['discovered_at'])
+        age=max(0,self.clock()-entry['discovered_at'])
+        score=(40 if entry.get('pdf_hint') else 0)+min(age,60)*.5+priority_weight(row)
+        return (score,-entry['discovered_at'])
 
     def prune_partials(self):
         for ident, (folder, expiry, size) in list(self.partial.items()):
@@ -111,9 +110,6 @@ class Scheduler:
         if self.clock()-self.stats_at>=120:
             self.performance=self.publisher_stats.summary()
             self.stats_at=self.clock()
-            for publisher,row in sorted(self.performance.items(),key=lambda x:-x[1]['samples'])[:10]:
-                bot.progress('publisher_performance',reason='%s: 样本%d, PDF成功%.1f%%, 确认上传%d, 保守下界%.1f%%' %
-                    (publisher,row['samples'],row['pdf_rate']*100,row['uploaded'],row['lower95']*100))
         self.prune_partials()
         if bot.STOP.is_set():
             return

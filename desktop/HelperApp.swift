@@ -262,7 +262,7 @@ final class AppModel: ObservableObject {
     var aiPreferred = CommandLine.arguments.contains("--self-test") ? true :
         (UserDefaults.standard.object(forKey:"aiConnectionPreferred") as? Bool ?? true)
     @Published var requestReward = "10"
-    @Published var requestCap = "50"
+    @Published var requestCap = "120"
     @Published var requestWait = "5"
     @Published var requestFast = true
     @Published var requestAutoReward = true
@@ -275,6 +275,8 @@ final class AppModel: ObservableObject {
     private var output: Pipe?
     private var errors: Pipe?
     private let readQueue = DispatchQueue(label: "org.ablescihelper.pipe-reader")
+    private let writeQueue = DispatchQueue(label: "org.ablescihelper.pipe-writer")
+    var pendingLibraryView: (filter:String,page:Int)?
     private var buffer = Data()
     private var seenHello = false
     let dataRoot: URL
@@ -374,6 +376,10 @@ final class AppModel: ObservableObject {
         }
         switch object["type"] as? String {
         case "library_tasks":
+            if let pending=pendingLibraryView {
+                guard object["filter"] as? String == pending.filter else { return }
+                pendingLibraryView=nil
+            }
             libraryJobs=object["tasks"] as? [[String:Any]] ?? []
             libraryFilter=object["filter"] as? String ?? "all"
             libraryCounts=object["counts"] as? [String:Int] ?? ["all":libraryJobs.count]
@@ -540,8 +546,14 @@ final class AppModel: ObservableObject {
         guard process?.isRunning == true, let input else { return }
         guard var data=try? JSONSerialization.data(withJSONObject:object) else { return }
         data.append(10)
-        do { try input.fileHandleForWriting.write(contentsOf:data) }
-        catch { message="引擎通信已断开，请重启应用。"; state="engine_exited"; loggedIn=false }
+        let payload=data
+        writeQueue.async { [weak self] in
+            do { try input.fileHandleForWriting.write(contentsOf:payload) }
+            catch { DispatchQueue.main.async {
+                guard let self else { return }
+                self.message="引擎通信已断开，请重启应用。"; self.state="engine_exited"; self.loggedIn=false
+            } }
+        }
     }
     func login() {
         guard canLogin else { return }
@@ -688,7 +700,7 @@ final class AppModel: ObservableObject {
         if !aiEnabled { send(["action":"mcp_config","enabled":false]); return }
         guard let reward=Int(source.requestReward), let cap=Int(source.requestCap),
               let total=Int(source.batchCap), let wait=Double(source.requestWait),
-              10 <= reward, reward <= cap, cap <= 10000, (10...10000).contains(total),
+              10 <= reward, reward <= cap, cap <= 120, (10...10000).contains(total),
               wait.isFinite, wait > 0, wait <= 1440 else {
             aiEnabled=false; send(["action":"mcp_config","enabled":false])
             source.message="求助设置无效，AI 连接已关闭；修正后可重新开启。"; return
@@ -898,6 +910,8 @@ struct ContentView: View {
                     Image(nsImage:NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? "") ?? NSImage())
                         .resizable().scaledToFit().frame(width:40,height:40).accessibilityHidden(true)
                     Text("文献桥").font(.title3.bold())
+                    Spacer(minLength:8)
+                    sidebarToggle
                 }.padding(.top,6)
                 Divider().padding(.vertical,sectionGap / 2)
                 VStack(alignment:.leading,spacing:10) {
@@ -1018,7 +1032,7 @@ struct ContentView: View {
     }
     var header: some View {
         HStack(alignment:.top) {
-            workspaceControls.padding(.top,6)
+            if !sidebarShown { workspaceControls.padding(.top,6) }
             VStack(alignment:.leading,spacing:8) {
                 Text("应助工作台").font(.system(size:26,weight:.semibold))
                 Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
@@ -1037,20 +1051,27 @@ struct ContentView: View {
             }
         }
     }
-    var workspaceControls: some View {
-        HStack(spacing:6) {
-            Button { sidebarVisible.toggle() } label: { Image(systemName:"sidebar.left") }
-                .buttonStyle(.plain).frame(width:24,height:24)
+    var sidebarToggle: some View {
+            Button { sidebarVisible.toggle() } label: {
+                Image(systemName:"sidebar.left").frame(width:28,height:28).contentShape(Rectangle())
+            }
+                .buttonStyle(.plain)
                 .help(sidebarShown ? "收起侧边栏" : "展开侧边栏")
                 .accessibilityLabel(sidebarShown ? "收起侧边栏" : "展开侧边栏")
                 .accessibilityIdentifier("sidebar-toggle").keyboardShortcut("s",modifiers:[.command,.control])
+    }
+    var workspaceControls: some View {
+        Group {
             if !sidebarShown {
+              HStack(spacing:6) {
+                sidebarToggle
                 Menu {
                     Button("应助工作台") { model.showingRequest=false }
                     Button("求助工作台") { model.showingRequest=true }
                     Button("配置渠道") { model.showSettings=true }.disabled(!model.canConfigure)
                 } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:24)
                     .accessibilityLabel("切换工作台与配置")
+              }
             }
         }
     }
@@ -1106,7 +1127,7 @@ struct PersonalDownloadView: View {
     var requestValid: Bool {
         guard let reward=Int(model.requestReward), let cap=Int(model.requestCap),
               let wait=Double(model.requestWait) else { return false }
-        return reward >= 10 && cap >= reward && cap <= 10000 && wait.isFinite && wait > 0 && wait <= 1440
+        return reward >= 10 && cap >= reward + (model.requestFast ? 2 : 0) && cap <= 120 && wait.isFinite && wait > 0 && wait <= 1440
     }
     var canBegin: Bool { model.canDownload && !model.librarySubmitting && (1...30).contains(model.doiCount) && requestValid &&
         (model.doiCount == 1 || (Int(model.batchCap).map { (10...10000).contains($0) } ?? false)) &&
@@ -1243,7 +1264,7 @@ struct PersonalDownloadView: View {
                     if advanced {
                     HStack(alignment:.top,spacing:16) {
                         VStack(alignment:.leading) { Text("悬赏积分"); TextField("10",text:$model.requestReward).accessibilityIdentifier("request-reward") }
-                        VStack(alignment:.leading) { Text("本篇累计上限"); TextField("50",text:$model.requestCap).accessibilityIdentifier("request-cap") }
+                        VStack(alignment:.leading) { Text("本篇累计上限（≤120）"); TextField("120",text:$model.requestCap).accessibilityIdentifier("request-cap") }
                         VStack(alignment:.leading) { Text("等待分钟"); TextField("5",text:$model.requestWait).accessibilityIdentifier("request-wait") }
                     }.textFieldStyle(.roundedBorder).disabled(active.busy)
                     if model.doiCount > 1 || accountModel.aiEnabled {
@@ -1257,7 +1278,7 @@ struct PersonalDownloadView: View {
                         .disabled(active.busy).accessibilityIdentifier("auto-request-reward")
                     Text("短等待期间目标每3秒检查；默认5分钟，之后每10分钟检查。网络慢或限流时退避；重启后恢复，不重复发帖。")
                         .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-                    if !requestValid { Text("悬赏至少 10 分，上限不小于悬赏；等待时间为 0–1440 分钟（不含 0）。").font(.caption).foregroundStyle(.red) }
+                    if !requestValid { Text("悬赏至少10分；单篇上限最多120分，并需覆盖悬赏及高速下载预留2分。等待时间须大于0、不超过1440分钟。").font(.caption).foregroundStyle(.red) }
                     if accountModel.runActive {
                         Text("免费检索并发运行；网站操作在应助安全节点穿插，等待期间不持续占用账号。").font(.caption).foregroundStyle(Theme.muted)
                     }
@@ -1337,6 +1358,8 @@ struct LibraryQueueView: View {
     let filters = [("all","全部"),("missing_pdf","缺少 PDF"),("processing","处理中"),("waiting","待全文"),("acceptance","待采纳"),
                    ("complete","已完成"),("review","需处理"),("stopped","已停止"),("closed","已关闭")]
     func changeView(_ filter: String, page: Int = 0) {
+        model.pendingLibraryView=(filter,page)
+        model.libraryFilter=filter
         accountModel.send(["action":"library_view","filter":filter,"page":page])
     }
     static func completionLabel(_ job: [String:Any]) -> String? {
@@ -1527,6 +1550,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             personalModel.destinationMode="local"
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
+            let filterTest=AppModel(launch:false)
+            let queueTest=LibraryQueueView(model:filterTest,accountModel:filterTest)
+            queueTest.changeView("waiting")
+            checks["filter_selection_immediate"] = filterTest.libraryFilter == "waiting"
+            filterTest.receive(["type":"library_tasks","filter":"all","tasks":[]])
+            checks["filter_ignores_stale_reply"] = filterTest.libraryFilter == "waiting" && filterTest.pendingLibraryView != nil
+            filterTest.receive(["type":"library_tasks","filter":"waiting","tasks":[],"page":0])
+            checks["filter_applies_latest_reply"] = filterTest.pendingLibraryView == nil
+            checks["request_default_ten_maximum_120"] = personalModel.requestReward == "10" && personalModel.requestCap == "120"
+            personalModel.requestCap="121"
+            checks["request_over_120_rejected"] = !requestView.requestValid
+            personalModel.requestCap="120"; personalModel.requestReward="120"
+            checks["request_fast_fee_within_cap"] = !requestView.requestValid
+            personalModel.requestReward="10"
             let configTest=AppModel(launch:false), configPeer=AppModel(launch:false,personal:true)
             configTest.providerPeer=configPeer; configPeer.providerPeer=configTest
             configTest.state="signed_out"; configPeer.state="signed_out"

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 _work/
+trash_pending_delete/
 .venv/
 *.sqlite*
 *.pdf

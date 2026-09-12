@@ -61,7 +61,11 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 - Since 0.2.9, loopback MCP defaults on; a user's off preference persists. Login
   restores the preferred connection with current shared budgets, never starts helping.
   External clients still require configuration and an explicit destination collection.
-- Sidebar toggle lives beside workbench titles, not in a separate full-width row.
+- Sidebar toggle lives at the trailing edge of the sidebar brand row. When hidden,
+  the workbench header retains a restore button and navigation menu.
+- New requests start at 10 points, with a 120-point per-paper maximum including
+  fast-download reservations. Only explicit site minimum prompts can raise rewards;
+  legacy lower caps and the independent batch total remain unchanged.
   Missing-PDF is an overlapping filter, including closed requests without attachments.
 - Bibliographic repair uses one background metadata lookup, then fill-only updates
   to the original item/collection with extension capability checking. It never
@@ -83,6 +87,17 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 - Explain state, limits and recovery actions where the user needs them.
 - No secret logging, silent upload authorization or automatic restart after ambiguity.
 - Native Mac forms and keyboard affordances over decorative web components.
+- Status filtering uses an account-scoped in-memory presentation snapshot, outside
+  the website queue. It never starts downloads, reads SQLite on the input thread,
+  or mutates tasks. UI pipe writes are ordered on a background queue.
+- Shutdown cancels OA/metadata reads immediately, then waits for serialized write
+  receipts and journals. Never force-kill a paid operation merely to close faster.
+- No fixed publisher tiers or publisher leaderboard logs. Sample-shrunk retrieval
+  history contributes at most ±5 score points; direct PDFs, age and exploration
+  keep priority. Uncertain upload records are never deleted to free the queue.
+  Automatic readback starts after discovery, skips confirmed uploads, and persists
+  a 5-minute cooldown (30 minutes after repeated unresolved attempts). This is
+  separate from the personal-request retry clock. Manual readback remains available.
 
 ## Accessibility & Inclusion
 

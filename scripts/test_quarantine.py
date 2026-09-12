@@ -94,6 +94,52 @@ class QuarantineTests(unittest.TestCase):
             site.call.assert_not_called()
             ledger.db.close()
 
+    def test_auto_reconcile_cooldown_survives_restart_and_manual_bypasses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            record=dict(artifact={'doi':'10.1234/test'},filename='x.pdf',uploader_id='ME')
+            ledger.save('ID','upload_quarantined',record)
+            ledger.save('DONE','uploaded',record)
+            site=MagicMock()
+            site.detail.return_value=dict(doi='10.1234/test',state='waiting',upload_observation={})
+            with patch('assist_bot.time.time',return_value=1000):
+                bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True)
+            self.assertEqual(site.detail.call_count,1)
+            ledger.db.close();ledger=bot.Ledger(folder)
+            with patch('assist_bot.time.time',return_value=1001):
+                self.assertEqual(bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True),[])
+            self.assertEqual(site.detail.call_count,1)
+            bot.reconcile(site,ledger,own_id='ME',uncertain_only=True)
+            self.assertEqual(site.detail.call_count,2)
+            saved=json.loads(ledger.db.execute("SELECT data FROM jobs WHERE id='ID'").fetchone()[0])
+            self.assertEqual(saved['artifact'],record['artifact'])
+            self.assertFalse(ledger.runnable('ID',True))
+            self.assertEqual(saved['reconcile_next_at'],1300)
+            for now in (1300,1600):
+                with patch('assist_bot.time.time',return_value=now):
+                    bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True)
+            saved=json.loads(ledger.db.execute("SELECT data FROM jobs WHERE id='ID'").fetchone()[0])
+            self.assertEqual(saved['reconcile_next_at'],3400)
+            ledger.db.close()
+
+    def test_user_archived_record_is_hidden_and_never_reuploaded(self):
+        from desktop_worker import DesktopWorker
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            ledger.save('REMOVED','skip_user_archived',dict(reason='user_archived'))
+            self.assertFalse(ledger.runnable('REMOVED',True))
+            self.assertEqual(ledger.candidates([dict(id='REMOVED')],True,10),[])
+            site=MagicMock()
+            with self.assertRaisesRegex(bot.Halt,'duplicate_or_uncertain_write'):
+                bot.upload(site,ledger,dict(id='REMOVED'),{},'ME',[])
+            self.assertEqual(bot.reconcile(site,ledger,own_id='ME',uncertain_only=True),[])
+            site.detail.assert_not_called()
+            events=[];worker=DesktopWorker(folder,events.append);worker.ledger=ledger
+            worker.snapshot()
+            self.assertEqual(events[-1]['jobs'],[])
+            self.assertFalse(worker.has_uncertain())
+            ledger.db.close()
+
     def test_virtual_seven_day_run_stays_bounded(self):
         # Simulated clock, not a claim of seven-day wall-clock/site stability.
         with tempfile.TemporaryDirectory() as folder:

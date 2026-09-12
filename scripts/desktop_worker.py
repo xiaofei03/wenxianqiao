@@ -237,7 +237,7 @@ class DesktopWorker:
     def snapshot(self):
         if not self.ledger:
             return
-        rows = self.ledger.db.execute('SELECT id,state,data FROM jobs ORDER BY updated DESC LIMIT 100').fetchall()
+        rows = self.ledger.db.execute("SELECT id,state,data FROM jobs WHERE state!='skip_user_archived' ORDER BY updated DESC LIMIT 100").fetchall()
         jobs = []
         for ident, state, raw in rows:
             record = json.loads(raw)
@@ -454,7 +454,9 @@ class DesktopWorker:
         args.ephemeral_papers = True
         args.continuous = True
         self.status('running')
-        next_reconcile = 0.0
+        # Discovery gets the first slot; persisted per-record cooldowns prevent
+        # repeated start/stop cycles from hammering the same uncertain uploads.
+        next_reconcile = time.monotonic()+30
         def maintenance():
             nonlocal next_reconcile
             self.service_request()
@@ -639,6 +641,13 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
+        if command.get('action') == 'library_view' and self.library is not None:
+            try:
+                if self.library.cached_view(self.owner or 'local',command.get('filter','all'),command.get('page',0)):
+                    return
+            except personal_download.DownloadError as exc:
+                self.emit('library_error',scope='request',reason=str(exc))
+                return
         if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config'):
             try:
                 self.controls.put_nowait(command)
@@ -668,6 +677,8 @@ class DesktopWorker:
         if command.get('action') in ('stop', 'shutdown'):
             if command['action'] == 'shutdown':
                 self.closing.set()
+                if self.library is not None:
+                    self.library.request_close()
             self.requested_stop.set()
             if command['action'] == 'shutdown':
                 self.request_stop.set()
@@ -743,6 +754,8 @@ def main():
         return bot.cli()
     if len(sys.argv) > 1 and sys.argv[1] == 'personal-resolve':
         return personal_download.cli(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'metadata-resolve':
+        return personal_download.cli(sys.argv[2:], metadata_only=True)
     if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
         print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
         return 2

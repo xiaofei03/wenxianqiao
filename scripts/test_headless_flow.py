@@ -165,10 +165,14 @@ class HeadlessFlowTests(unittest.TestCase):
                         # GET without posting it again. Unknown acknowledgement
                         # is not itself failure; a closed page alone is not proof.
                         self.assertEqual(rows[0][0], 'uploaded')
-                        if not desktop:
+                        if not desktop and outcome == 'uncertain':
                             observed = json.loads(rows[0][1])['remote_observation']
                             self.assertEqual(observed['upload_attribution'], 'account_and_filename_confirmed')
                             self.assertEqual(observed['acceptance'], 'pending')
+                        elif outcome == 'success':
+                            record=json.loads(rows[0][1])
+                            self.assertEqual(record['upload_method'],'md5_fast_upload')
+                            self.assertNotIn('remote_observation',record)  # No repeated polling of acknowledged uploads.
                         self.assertGreater(server_state['cookie_checks'], 0)
                     logfile = root / 'desktop/desktop.log' if desktop else root / 'runtime.jsonl'
                     stored = logs.getvalue() + logfile.read_text() + str(rows)

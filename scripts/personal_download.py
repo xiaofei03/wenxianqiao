@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from free_sources import FreeSources
-from paper_core import cached_crossref, doi_normalize, validate_pdf
+from paper_core import cached_crossref, doi_normalize, validate_pdf, parallel_metadata
 
 
 class DownloadError(Exception):
@@ -29,11 +29,17 @@ def resolve(root, doi, seconds=75):
                 version=result.get('source_version', 'unknown'))
 
 
-def lookup(root, doi, stop, seconds=90):
+def metadata_lookup(root, doi, stop):
+    return lookup(root, doi, stop, seconds=30, mode='metadata-resolve')['metadata']
+
+
+def lookup(root, doi, stop, seconds=90, mode='personal-resolve'):
+    if stop.is_set():
+        raise DownloadError('download_cancelled')
     args = [sys.executable]
     if not getattr(sys, 'frozen', False):
         args.append(str(Path(__file__).with_name('desktop_worker.py')))
-    args += ['personal-resolve', str(root), doi]
+    args += [mode, str(root), doi]
     # Output never contains credentials, signed URLs or raw server exceptions.
     with tempfile.TemporaryFile() as output:
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
@@ -141,9 +147,10 @@ def download(root, value, destination, stop, resolver=lookup, progress=lambda _:
                 seconds=round(time.monotonic()-started, 2), _metadata=meta)
 
 
-def cli(args):
+def cli(args, metadata_only=False):
     try:
-        result = resolve(Path(args[0]), doi_normalize(args[1]))
+        result = (dict(metadata=parallel_metadata(doi_normalize(args[1]))) if metadata_only
+                  else resolve(Path(args[0]), doi_normalize(args[1])))
         print(json.dumps(result))
         return 0
     except Exception as exc:

@@ -36,7 +36,7 @@ class BotTests(unittest.TestCase):
                     next_at = reconcile_due('site', 'ledger', 12, 'ME', next_at, 300)
         self.assertEqual(observe.call_count, 2)
         self.assertEqual(next_at, 600)
-        observe.assert_called_with('site', 'ledger', 12, own_id='ME')
+        observe.assert_called_with('site', 'ledger', 12, own_id='ME', uncertain_only=True, due_only=True)
 
     def test_reconciliation_interval_starts_after_slow_read_finishes(self):
         from assist_bot import reconcile_due
@@ -173,11 +173,11 @@ sys.exit(bot.cli())
             self.assertEqual(ledger.state('SLOW')[0], 'ready')
             ledger.db.close()
 
-    def test_publisher_hint_prioritizes_but_does_not_authorize(self):
+    def test_publisher_names_preserve_website_order_without_fixed_tiers(self):
         html = ''.join('<h2 class="assist-list-title"><a href="/assist/detail?id='+i+'">'+i+
                        '</a><img class="publisher-icon" title="'+p+'"></h2>'
                        for i, p in [('TEST11', 'Wiley'), ('TEST22', 'MDPI'), ('TEST33', 'Elsevier')])
-        self.assertEqual([r['id'] for r in scan_page(html)], ['TEST22', 'TEST33', 'TEST11'])
+        self.assertEqual([r['id'] for r in scan_page(html)], ['TEST11', 'TEST22', 'TEST33'])
         self.assertTrue(all('csrf' not in r for r in scan_page(html)))
 
     def test_read_timeout_retries_once_with_safe_context(self):
