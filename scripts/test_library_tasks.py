@@ -434,6 +434,75 @@ class TasksTests(unittest.TestCase):
         self.submit(); n=len(self.events)
         self.q.snapshot('owner1'); self.q.snapshot('owner1')
         self.assertEqual(len(self.events),n)
+
+    def test_view_categories_preserve_import_and_acceptance_distinction(self):
+        task=self.seed('complete')
+        self.assertEqual(self.q.category(task),'complete')
+        task.update(request_id='REQ123',attachment_key='ATTACH01')
+        self.assertEqual(self.q.category(task),'acceptance')  # legacy import receipt
+        for acceptance, expected in [('pending','acceptance'),('confirmed','complete'),('review','review')]:
+            task['acceptance']=acceptance
+            self.assertEqual(self.q.category(task),expected)
+        task.update(acceptance_reason='request_acceptance_stopped',auto_accept=False)
+        self.assertEqual(self.q.category(task),'stopped')
+        for state, expected in [('waiting','waiting'),('awaiting_pdf','waiting'),('queued','processing'),
+                                ('importing','processing'),('review','review'),('closed','closed'),('cancelled','stopped')]:
+            self.assertEqual(self.q.category(dict(state=state)),expected)
+
+    def test_filter_counts_all_history_before_paginating_without_mutation(self):
+        task=self.seed('complete')
+        for i in range(120):
+            self.q.store.save(dict(task,id=f'{i:032x}',doi=f'10.1234/history{i}',created=i))
+        pending=dict(task,id='p'*32,doi='10.1234/pending',request_id='REQ123',attachment_key='ATTACH01',created=1)
+        foreign=dict(pending,id='f'*32,doi='10.1234/foreign',account='other')
+        self.q.store.save(pending);self.q.store.save(foreign)
+        before=self.q.store.rows()
+        self.q.set_view('owner1','acceptance')
+        event=self.events[-1][1]
+        self.assertEqual(event['counts']['all'],122)
+        self.assertEqual(event['counts']['complete'],121)
+        self.assertEqual(event['filtered_total'],1)
+        self.assertEqual(event['tasks'][0]['id'],pending['id'])
+        self.assertTrue(event['tasks'][0]['tracking_acceptance'])
+        self.q.set_view('owner1','complete',1)
+        event=self.events[-1][1]
+        self.assertEqual(event['page'],1)
+        self.assertEqual(len(event['tasks']),21)
+        self.q.set_view('owner1','waiting',99)
+        event=self.events[-1][1]
+        self.assertEqual(event['page'],0)
+        self.assertEqual(event['tasks'],[])
+        self.assertEqual(before,self.q.store.rows())
+        self.assertEqual(self.site.calls,[])
+        self.assertEqual(self.bridge.attached,{})
+
+    def test_hidden_category_count_change_emits_snapshot(self):
+        task=self.seed('complete')
+        self.q.set_view('owner1','waiting');count=len(self.events)
+        self.q.store.save(dict(task,id='b'*32,doi='10.1234/extra'))
+        self.q.snapshot('owner1')
+        self.assertEqual(len(self.events),count+1)
+        self.assertEqual(self.events[-1][1]['counts']['complete'],2)
+
+    def test_invalid_filter_does_not_change_view(self):
+        for category,page in [('unknown',0),('all',-1),('all',True),('all','1')]:
+            with self.assertRaisesRegex(pd.DownloadError,'invalid_command'):
+                self.q.set_view('owner1',category,page)
+        self.assertEqual((self.q.view_filter,self.q.view_page),('all',0))
+
+    def test_legacy_completed_import_resumes_acceptance_after_restart_and_login(self):
+        task=self.seed('complete')
+        task.update(request_id='REQ123',attachment_key='ATTACH01',item_key='ITEMKEY1',
+                    pdf=str(self.q.stage(task)/'ablesci-FILE12.pdf'),path='/mock-zotero/paper.pdf')
+        self.q.store.save(task)
+        self.q.close()
+        self.q=lt.LibraryTasks(self.root,lambda *a,**kw:self.events.append((a,kw)),clock=lambda:self.clock,bridge=self.bridge)
+        self.bridge.verify_receipt=Mock(return_value='a'*64)
+        self.q.resume_after_login('owner1')
+        with patch.object(lt.ra,'confirm',return_value='confirmed') as confirm:
+            self.tick(); self.tick()
+            confirm.assert_called_once()
+        self.assertEqual(self.q.category(self.job()),'complete')
     def test_duplicate_destination_is_not_silently_changed(self):
         self.submit()
         with self.assertRaisesRegex(pd.DownloadError,'destination_conflict'):

@@ -250,6 +250,10 @@ final class AppModel: ObservableObject {
     @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
     @Published var enableRequest = true
     @Published var libraryJobs: [[String:Any]] = []
+    @Published var libraryFilter = "all"
+    @Published var libraryCounts: [String:Int] = [:]
+    @Published var libraryPage = 0
+    @Published var libraryFilteredTotal = 0
     @Published var librarySubmitting = false
     @Published var batchCap = "200"
     @Published var aiEnabled = false
@@ -366,6 +370,10 @@ final class AppModel: ObservableObject {
         switch object["type"] as? String {
         case "library_tasks":
             libraryJobs=object["tasks"] as? [[String:Any]] ?? []
+            libraryFilter=object["filter"] as? String ?? "all"
+            libraryCounts=object["counts"] as? [String:Int] ?? ["all":libraryJobs.count]
+            libraryPage=object["page"] as? Int ?? 0
+            libraryFilteredTotal=object["filtered_total"] as? Int ?? libraryJobs.count
         case "library_submitted":
             librarySubmitting=false; message=""
             downloadPhase="已加入任务队列。等待结束后保留任务，稍后自动补全文。"
@@ -1312,10 +1320,39 @@ struct LibraryQueueView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
     let labels = ["queued":"等待检索","retrieving":"检索免费全文","free_miss":"等待科研通补缺","posting":"核对 / 发布原帖", "waiting":"等待应助", "awaiting_pdf":"已入库元数据，等待全文", "importing":"补入原条目", "complete":"已完成", "cancelled":"已停止跟踪", "closed":"求助已关闭", "review":"需要核对"]
+    let filters = [("all","全部"),("processing","处理中"),("waiting","待全文"),("acceptance","待采纳"),
+                   ("complete","已完成"),("review","需处理"),("stopped","已停止"),("closed","已关闭")]
+    func changeView(_ filter: String, page: Int = 0) {
+        accountModel.send(["action":"library_view","filter":filter,"page":page])
+    }
+    static func completionLabel(_ job: [String:Any]) -> String? {
+        guard job["state"] as? String == "complete" else { return nil }
+        if job["acceptance_reason"] as? String == "request_acceptance_stopped" { return "已导入，已停止采纳" }
+        if job["acceptance"] as? String == "review" { return "已导入，采纳需处理" }
+        if job["category"] as? String == "acceptance" || job["acceptance"] as? String == "pending" { return "已导入，待采纳" }
+        return "已完成"
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            HStack { Text("文献任务").font(.headline); Spacer(); Text("\(model.libraryJobs.count) 条").foregroundStyle(Theme.muted) }
-            if model.libraryJobs.isEmpty { Text("任务会保留进度；重新打开后继续核对尚未完成的求助。").font(.callout).foregroundStyle(Theme.muted) }
+            HStack(spacing:12) {
+                Text("文献任务").font(.headline)
+                Picker("任务状态",selection:Binding(get:{model.libraryFilter},set:{changeView($0)})) {
+                    ForEach(filters,id:\.0) { key,label in Text("\(label) · \(model.libraryCounts[key] ?? 0)").tag(key) }
+                }.labelsHidden().frame(width:155).accessibilityLabel("按任务状态筛选")
+                Spacer()
+                Text("\(model.libraryFilteredTotal) 条").foregroundStyle(Theme.muted)
+            }
+            if model.libraryFilteredTotal > 100 {
+                HStack {
+                    Text("第 \(model.libraryPage + 1) / \((model.libraryFilteredTotal + 99)/100) 页").foregroundStyle(Theme.muted)
+                    Spacer()
+                    Button("上一页") { changeView(model.libraryFilter,page:model.libraryPage-1) }.disabled(model.libraryPage == 0)
+                    Button("下一页") { changeView(model.libraryFilter,page:model.libraryPage+1) }.disabled((model.libraryPage+1)*100 >= model.libraryFilteredTotal)
+                }.font(.caption)
+            }
+            if model.libraryJobs.isEmpty {
+                Text(model.libraryFilter == "all" ? "任务会保留进度；登录后继续跟踪全文与采纳。" : "此状态暂无任务；可切换为全部查看。").font(.callout).foregroundStyle(Theme.muted)
+            }
             else {
                 ScrollView {
                     // Bounded at 100 by the engine; eager layout prevents the
@@ -1327,8 +1364,8 @@ struct LibraryQueueView: View {
                                 HStack(alignment:.top) {
                                     Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
                                     Spacer()
-                                    Text(job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
-                                         ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对").font(.callout)
+                                    Text(Self.completionLabel(job) ?? (job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
+                                         ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对")).font(.callout)
                                 }
                                 SelectableDOILine(text:job["doi"] as? String ?? "").frame(height:18)
                                 if let accepted=job["acceptance"] as? String {
@@ -1344,7 +1381,7 @@ struct LibraryQueueView: View {
                                     if ["review","cancelled"].contains(job["state"] as? String ?? "") {
                                         Button("重新核对") { accountModel.send(["action":"library_retry","task_id":job["id"] as? String ?? ""]) }
                                     }
-                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") || job["acceptance"] as? String == "pending" {
+                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") || job["tracking_acceptance"] as? Bool == true || job["acceptance"] as? String == "pending" {
                                         Button("停止跟踪") { accountModel.send(["action":"library_cancel","task_id":job["id"] as? String ?? ""]) }
                                     }
                                 }.font(.caption)
@@ -1602,7 +1639,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if scene == "library-acceptance" {
                     personalModel.receive(["type":"library_tasks","tasks":[
                         ["id":"confirmed","doi":"10.1234/confirmed","title":"示例：已导入且网站确认成功","state":"complete","acceptance":"confirmed","item_key":"ITEMKEY1"],
-                        ["id":"pending","doi":"10.1234/pending","title":"示例：等待核对网站确认回执","state":"complete","acceptance":"pending","acceptance_reason":"request_acceptance_uncertain","item_key":"ITEMKEY2","request_id":"REQ123"]]])
+                        ["id":"pending","doi":"10.1234/pending","title":"示例：等待核对网站确认回执","state":"complete","acceptance":"pending","acceptance_reason":"request_acceptance_uncertain","item_key":"ITEMKEY2","request_id":"REQ123"]],"counts":["all":2,"complete":1,"acceptance":1]])
+                }
+                if scene == "library-filter" || scene == "library-filter-empty" {
+                    window.setContentSize(NSSize(width:880,height:660))
+                    let pending: [String:Any] = ["id":"legacy","doi":"10.1234/legacy","title":"历史文献：PDF 已归入指定分类，等待核验并采纳原帖文件","state":"complete","category":"acceptance","tracking_acceptance":true,"item_key":"ITEMKEY1","request_id":"REQ123"]
+                    checks["legacy_import_label_pending"] = LibraryQueueView.completionLabel(pending) == "已导入，待采纳"
+                    checks["review_not_completed"] = LibraryQueueView.completionLabel(["state":"complete","acceptance":"review"]) != "已完成"
+                    personalModel.receive(["type":"library_tasks","filter":scene == "library-filter" ? "acceptance" : "review",
+                        "counts":["all":122,"complete":121,"acceptance":1,"review":0],"page":0,
+                        "filtered_total":scene == "library-filter" ? 1 : 0,
+                        "tasks":scene == "library-filter" ? [pending] : []])
+                    checks["filter_totals_independent_from_visible_rows"] = personalModel.libraryCounts["all"] == 122 && personalModel.libraryJobs.count <= 1
                 }
                 if scene == "library-stress" {
                     window.setContentSize(NSSize(width:1080,height:760))

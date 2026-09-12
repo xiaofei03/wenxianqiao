@@ -58,6 +58,11 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 
 ## Design Principles
 
+- Task filters use full account-scoped history and counts, with 100-row pages.
+  Pending acceptance is not completed; a verified import remains intact if website
+  confirmation needs review or the user stops tracking. Filtering never changes
+  background polling, acceptance authority, budgets or task state.
+
 - Contact email is required for GUI helping and DOI requests; API keys are optional.
 - One account for both workbenches. Opt-in remembered credentials use device-local
   AES-GCM files and a local key (0700/0600); no Keychain dependency. This does not

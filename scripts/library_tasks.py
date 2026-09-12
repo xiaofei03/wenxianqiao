@@ -23,6 +23,8 @@ from paper_core import cached_crossref, doi_normalize, validate_pdf
 from zotero_durable import DurableZotero
 
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
+TASK_FILTERS = ('all', 'processing', 'waiting', 'acceptance', 'complete', 'review', 'stopped', 'closed')
+PAGE_SIZE = 100
 MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
 MAX_RETRY_SECONDS = 300
@@ -93,6 +95,7 @@ class LibraryTasks:
         self.futures = {}
         self.next_tick = 0
         self.last_snapshot = None
+        self.view_filter, self.view_page = 'all', 0
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
         for task in self.store.rows():
             # v0.2.5 treated any non-waiting badge without a link as closed.
@@ -183,17 +186,47 @@ class LibraryTasks:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         return path
 
+    @classmethod
+    def category(cls, task):
+        state = task['state']
+        if state == 'complete':
+            if task.get('acceptance_reason') == 'request_acceptance_stopped':
+                return 'stopped'
+            if task.get('acceptance') == 'review':
+                return 'review'
+            if cls.needs_acceptance(task):
+                return 'acceptance'
+            return 'complete'
+        return {'waiting':'waiting', 'awaiting_pdf':'waiting', 'review':'review',
+                'cancelled':'stopped', 'closed':'closed'}.get(state, 'processing')
+
+    def set_view(self, owner, category='all', page=0):
+        # Presentation only: no retry, cancellation, website or Zotero operation.
+        if category not in TASK_FILTERS or type(page) is not int or page < 0:
+            raise pd.DownloadError('invalid_command')
+        self.view_filter, self.view_page = category, page
+        self.snapshot(owner)
+
     def snapshot(self, owner):
         rows = self.store.rows(owner)
-        active = [r for r in rows if r['state'] not in TERMINAL]
-        done = sorted((r for r in rows if r['state'] in TERMINAL), key=lambda r:r['created'], reverse=True)[:100]
+        counts = {key:0 for key in TASK_FILTERS}
+        counts['all'] = len(rows)
+        for row in rows:
+            counts[self.category(row)] += 1
+        selected = [r for r in rows if self.view_filter == 'all' or self.category(r) == self.view_filter]
+        selected.sort(key=lambda r:(self.category(r) in ('complete','stopped','closed'), -r['created'], r['id']))
+        self.view_page = min(self.view_page, max(0,(len(selected)-1)//PAGE_SIZE))
+        start = self.view_page*PAGE_SIZE
         visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
                   ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved',
                    'site_status', 'site_badge', 'acceptance', 'acceptance_reason') if k in r}
-                  for r in (active + done)[:100]]
-        fingerprint = json.dumps([owner,visible],sort_keys=True)
+                  | {'category':self.category(r), 'tracking_acceptance':bool(self.needs_acceptance(r))}
+                  for r in selected[start:start+PAGE_SIZE]]
+        payload = dict(tasks=visible,total=len(rows),counts=counts,filter=self.view_filter,
+                       page=self.view_page,filtered_total=len(selected))
+        fingerprint = json.dumps([owner,payload],sort_keys=True)
         if fingerprint != self.last_snapshot:
-            self.emit('library_tasks', scope='request', tasks=visible, total=len(rows))
+            self.emit('library_tasks', scope='request', **payload)
             self.last_snapshot = fingerprint
 
     def submit(self, command, owner, balance=None):

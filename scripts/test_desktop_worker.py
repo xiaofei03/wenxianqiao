@@ -47,6 +47,21 @@ class DesktopTests(unittest.TestCase):
             self.assertNotIn('password', command)
             worker.close_account()
 
+    def test_library_filter_is_read_only_queued_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.owner='ME'
+            library=MagicMock()
+            with patch.object(worker,'library_engine',return_value=library):
+                worker.accept(dict(action='library_view',filter='acceptance',page=1))
+                library.set_view.assert_not_called()
+                worker.service_controls()
+                library.set_view.assert_called_once_with('ME','acceptance',1)
+                library.tick.assert_not_called()
+                library.submit.assert_not_called()
+                library.retry.assert_not_called()
+                library.cancel.assert_not_called()
+
     def test_second_instance_cannot_own_account(self):
         with tempfile.TemporaryDirectory() as folder:
             site = MagicMock()

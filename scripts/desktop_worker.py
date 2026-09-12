@@ -131,6 +131,9 @@ class DesktopWorker:
             elif action == 'library_retry':
                 self.library_engine().retry(command['task_id'], self.owner)
                 result = dict(retried=command['task_id'])
+            elif action == 'library_view':
+                self.library_engine().set_view(self.owner or 'local', command.get('filter','all'), command.get('page',0))
+                result = dict(view_updated=True)
             elif action == 'mcp_config':
                 # Fail closed on invalid UI edits; never keep stale paid settings active.
                 self.mcp_enabled = False
@@ -634,7 +637,7 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
-        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'mcp_config'):
+        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config'):
             try:
                 self.controls.put_nowait(command)
             except queue.Full:
