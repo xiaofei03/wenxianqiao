@@ -35,7 +35,27 @@ class BibliographyTests(unittest.TestCase):
 
     def test_article_number_is_not_a_fabricated_page_range(self):
         record=citation_item(dict(doi='10.1234/a',title='Fixture',article_number='108625'))
-        self.assertEqual(record['pages'],'108625')
+        self.assertEqual(record['pages'],'')
+        self.assertEqual(record['extra'],'Number: 108625')
+
+    def test_same_registry_page_and_number_are_not_duplicated(self):
+        record=citation_item(dict(doi='10.1234/a',title='Fixture',article_number='113160',page_range='113160'))
+        self.assertEqual(record['pages'],'')
+        self.assertEqual(record['extra'],'Number: 113160')
+
+    def test_page_range_and_number_can_coexist(self):
+        record=citation_item(dict(doi='10.1234/a',title='Fixture',article_number='e25',page_range='30-73'))
+        self.assertEqual(record['pages'],'30-73')
+        self.assertEqual(record['extra'],'Number: e25')
+
+    def test_large_single_page_is_not_guessed_to_be_article_number(self):
+        record=citation_item(dict(doi='10.1234/113160',title='Fixture',page_range='113160'))
+        self.assertEqual(record['pages'],'113160')
+        self.assertNotIn('extra',record)
+
+    def test_article_number_cannot_inject_extra_fields(self):
+        with self.assertRaises(ValueError):
+            citation_item(dict(doi='10.1234/a',title='Fixture',article_number='11\nDOI: other'))
 
     def test_empty_creators_fall_back(self):
         record=citation_item(dict(doi='10.1234/a',title='Fixture',creators=[],authors=['Smith']))

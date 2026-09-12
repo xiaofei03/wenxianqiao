@@ -5,6 +5,16 @@ from pathlib import Path
 from pypdf import PdfReader
 MAX_BYTES=60*1024*1024
 
+def citation_locators(meta):
+    """Do not infer article identifiers from digit count or DOI suffixes."""
+    pages = str(meta.get('page_range') or '').strip()
+    number = str(meta.get('article_number') or '').strip()
+    if '\n' in number or '\r' in number or len(number) > 160:
+        raise ValueError('invalid article number')
+    if number and pages == number:
+        pages = ''
+    return pages, number
+
 def norm(text):
     return re.sub(r'[^\w]', '', unicodedata.normalize('NFKD', text).lower())
 

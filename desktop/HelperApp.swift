@@ -115,6 +115,7 @@ func reasonLabel(_ value: String) -> String {
         "zotero_attachment_conflict":"附件路径或内容核验不符，没有导入。",
         "mcp_not_enabled":"请先在文献桥中开启 AI 连接。",
         "zotero_metadata_extension_update":"请安装新版文献桥 Zotero 连接器，以补全文献资料；现有 PDF 不受影响。",
+        "zotero_locator_conflict":"文章编号或页码存在冲突，已保留现有信息，请在 Zotero 中核对。",
         "request_settings_exceeded":"提交超出求助工作台的悬赏或预算上限，请检查求助设置。",
         "request_settings_required":"请先检查求助设置，再开启 AI 连接。",
         "request_paid_disabled":"求助工作台已关闭科研通求助，仅允许免费检索。",

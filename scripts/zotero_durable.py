@@ -6,6 +6,7 @@ No arbitrary JavaScript, SQL, web URLs, deletes or credential export are exposed
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 
@@ -36,7 +37,7 @@ class DurableZotero:
             raise DownloadError('zotero_extension_required') from None
         if not isinstance(result, dict) or result.get('error'):
             allowed = {'zotero_duplicates_review', 'zotero_collection_changed', 'zotero_item_changed',
-                       'zotero_attachment_conflict', 'zotero_extension_required'}
+                       'zotero_attachment_conflict', 'zotero_extension_required', 'zotero_locator_conflict'}
             reason = result.get('error') if isinstance(result, dict) else None
             raise DownloadError(reason if reason in allowed else 'zotero_import_pending')
         return result
@@ -45,6 +46,8 @@ class DurableZotero:
         return self.call('probe', collection=collection)
 
     def ensure(self, meta, collection, item_key=None):
+        if meta.get('article_number') and self.probe(collection).get('metadata_schema',0) < 3:
+            raise DownloadError('zotero_metadata_extension_update')
         result = self.call('ensure', metadata=meta, collection=collection, item_key=item_key)
         item = self.client.call('/api/users/0/items/' + result['item_key'])
         if collection not in item['data'].get('collections', []):
@@ -53,15 +56,23 @@ class DurableZotero:
 
     def repair(self, meta, collection, item_key):
         info = self.probe(collection)
-        if info.get('metadata_schema',0) < 2:
+        if info.get('metadata_schema',0) < 3:
             raise DownloadError('zotero_metadata_extension_update')
         result = self.call('repair',metadata=meta,collection=collection,item_key=item_key)
-        if result.get('item_key') != item_key or result.get('metadata_schema') != 2:
+        if result.get('item_key') != item_key or result.get('metadata_schema') != 3:
             raise DownloadError('zotero_import_pending')
         item = self.client.call('/api/users/0/items/' + item_key)
         data = item.get('data',{})
         if collection not in data.get('collections',[]) or data.get('DOI','').lower() != meta['doi'].lower():
             raise DownloadError('zotero_item_changed')
+        mapping = result.get('locator_mapping')
+        if isinstance(mapping, dict):
+            numbers = re.findall(r'^[ \t]*number[ \t]*:[ \t]*(.*?)[ \t]*$', data.get('extra',''), re.I|re.M)
+            if ((data.get('pages') or '') != mapping.get('pages_after')
+                    or (mapping.get('number') and numbers != [mapping['number']])):
+                raise DownloadError('zotero_locator_conflict')
+        elif data.get('itemType') == 'journalArticle':
+            raise DownloadError('zotero_import_pending')
         return result
 
     def existing_pdf(self, meta):

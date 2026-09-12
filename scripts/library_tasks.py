@@ -368,9 +368,13 @@ class LibraryTasks:
             try:
                 meta = compact_meta(future.result(), task['doi'])
                 self._binding(task)
-                self.bridge.repair(meta,task['collection'],task['item_key'])
+                receipt = self.bridge.repair(meta,task['collection'],task['item_key'])
                 # Keep validation provenance for the original downloaded PDF.
-                task.update(metadata_revision=2, metadata_reason='')
+                task.update(metadata_revision=3, metadata_reason='')
+                if isinstance(receipt,dict) and isinstance(receipt.get('locator_mapping'),dict):
+                    mapping = receipt['locator_mapping']
+                    task['locator_mapping'] = {k:str(mapping.get(k,''))[:2000]
+                        for k in ('pages_before','pages_after','number')}
             except Exception as exc:
                 reason = str(exc) if isinstance(exc,pd.DownloadError) else 'request_metadata_failed'
                 task.update(metadata_reason=reason, metadata_retry=self.clock()+MAX_RETRY_SECONDS)
@@ -378,7 +382,7 @@ class LibraryTasks:
             return
         for task in self.store.rows(owner):
             if (task.get('mode') == 'zotero' and task.get('item_key') and task['state'] != 'cancelled'
-                    and task.get('metadata_revision',0) < 2 and task.get('metadata_retry',0) <= self.clock()):
+                    and task.get('metadata_revision',0) < 3 and task.get('metadata_retry',0) <= self.clock()):
                 self.repair_future = (task['id'], self.repair_pool.submit(parallel_metadata,task['doi']))
                 return
 

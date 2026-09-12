@@ -504,7 +504,7 @@ class TasksTests(unittest.TestCase):
     def test_metadata_repair_preserves_pdf_and_budget_and_runs_once(self):
         from concurrent.futures import Future
         task=self.seed('complete')
-        task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',reserved=32)
+        task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',reserved=32,metadata_revision=2)
         self.q.store.save(task)
         self.bridge.repair=Mock()
         result=Future();result.set_result(dict(META,volume='15',issue='3',page_range='30-73'))
@@ -513,7 +513,7 @@ class TasksTests(unittest.TestCase):
         after=self.job()
         for key in ('metadata','state','attachment_key','reserved'):
             self.assertEqual(after[key],task[key])
-        self.assertEqual(after['metadata_revision'],2)
+        self.assertEqual(after['metadata_revision'],3)
         self.q.repair_metadata_tick('owner1')
         self.bridge.repair.assert_called_once()
         self.assertIsNone(self.q.repair_future)

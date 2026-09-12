@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "文献桥连接器",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "icons": {
     "48": "icons/connector-48.png",
     "96": "icons/connector-96.png",

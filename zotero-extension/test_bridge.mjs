@@ -91,6 +91,44 @@ await assert.rejects(()=>ctx.execute({action:'delete_all'}),/zotero_extension_re
 const duplicate=new Item(); duplicate.setField('DOI',meta.doi); await duplicate.saveTx();
 await assert.rejects(()=>ctx.execute({action:'ensure',metadata:meta,collection:'TESTKEY1'}),/zotero_duplicates_review/);
 
+// Dedicated article identifier mapping, exact-match legacy migration, no PDFs.
+assert.equal(probe.metadata_schema,3);
+const numbered={doi:'10.1234/numbered',title:'Numbered fixture',article_number:'113160',page_range:'113160',metadata_source:'Crossref'};
+const numberResult=await ctx.execute({action:'ensure',metadata:numbered,collection:'TESTKEY1'});
+const numberedItem=await Zotero.Items.getByLibraryAndKeyAsync(1,numberResult.item_key);
+assert.equal(numberedItem.getField('pages'),'');
+assert.equal(numberedItem.getField('extra'),'Number: 113160');
+assert.equal(numberedItem.getField('section'),'');
+numberedItem.setField('pages','113160');
+numberedItem.setField('extra','User note\nCitation Key: kept');
+const migration=await ctx.execute({action:'repair',item_key:numberedItem.key,metadata:numbered,collection:'TESTKEY1'});
+assert.equal(migration.locator_mapping.pages_before,'113160');
+assert.equal(migration.locator_mapping.pages_after,'');
+assert.equal(numberedItem.getField('extra'),'User note\nCitation Key: kept\nNumber: 113160');
+await ctx.execute({action:'repair',item_key:numberedItem.key,metadata:numbered,collection:'TESTKEY1'});
+assert.equal(numberedItem.getField('extra').match(/Number:/g).length,1);
+numberedItem.setField('pages','30-73');
+await ctx.execute({action:'repair',item_key:numberedItem.key,metadata:numbered,collection:'TESTKEY1'});
+assert.equal(numberedItem.getField('pages'),'30-73');
+numberedItem.setField('pages','113160');
+await ctx.execute({action:'repair',item_key:numberedItem.key,metadata:{...numbered,page_range:'20-25'},collection:'TESTKEY1'});
+assert.equal(numberedItem.getField('pages'),'20-25');
+for (const extra of ['Number: other','number: 113160\nNumber: 113160','{:number:other}']) {
+    numberedItem.setField('extra',extra);
+    const snapshot=JSON.stringify(numberedItem.fields);
+    await assert.rejects(()=>ctx.execute({action:'repair',item_key:numberedItem.key,metadata:numbered,collection:'TESTKEY1'}),/zotero_locator_conflict/);
+    assert.equal(JSON.stringify(numberedItem.fields),snapshot);
+}
+numberedItem.setField('extra','');numberedItem.setField('pages','113160');
+await assert.rejects(()=>ctx.execute({action:'repair',item_key:numberedItem.key,metadata:{...numbered,metadata_source:'OpenAlex'},collection:'TESTKEY1'}),/zotero_locator_conflict/);
+assert.equal(numberedItem.getField('pages'),'113160');
+assert.equal(numberedItem.getField('extra'),'');
+const unlabelled=await ctx.execute({action:'ensure',metadata:{doi:'10.1234/large',title:'Single page',page_range:'113160'},collection:'TESTKEY1'});
+const unlabelledItem=await Zotero.Items.getByLibraryAndKeyAsync(1,unlabelled.item_key);
+assert.equal(unlabelledItem.getField('pages'),'113160');
+assert.equal(unlabelledItem.getField('extra'),'');
+assert.equal(imports,1);
+
 // Verify startup endpoint auth, CSRF defense and shutdown unregister, without disk.
 let token='c'.repeat(64);
 ctx.ChromeUtils={importESModule:()=>({Zotero})};

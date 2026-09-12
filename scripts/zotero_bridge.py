@@ -15,7 +15,7 @@ import uuid
 
 from personal_download import DownloadError
 from paper_core import validate_pdf
-from paper_core import doi_normalize
+from paper_core import doi_normalize, citation_locators
 
 BASE = 'http://127.0.0.1:23119'
 
@@ -27,8 +27,11 @@ def citation_item(meta):
               creators=meta.get('creators') or [dict(creatorType='author',lastName=a) for a in meta.get('authors',[])],
               date=str(meta.get('date') or meta.get('year','')))
     if kind == 'journalArticle':
+        pages, number = citation_locators(meta)
         item.update(publicationTitle=meta.get('journal',''),volume=meta.get('volume',''),issue=meta.get('issue',''),
-                    pages=meta.get('page_range') or meta.get('article_number',''),ISSN=meta.get('issn',''))
+                    pages=pages,ISSN=meta.get('issn',''))
+        if number:
+            item['extra'] = 'Number: ' + number
     elif kind == 'report':
         item.update(institution=meta.get('publisher',''),pages=meta.get('page_range',''))
         if doi.startswith('10.3386/w'): item.update(reportNumber=doi.split('/w')[1],reportType='Working Paper')

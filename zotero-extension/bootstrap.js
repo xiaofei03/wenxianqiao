@@ -17,6 +17,24 @@ function bibliographyType(meta) {
     if (meta.resource_type === 'report') return 'report';
     return 'journalArticle';
 }
+function articleLocators(item, meta, repair) {
+    const number=String(meta.article_number || '').trim();
+    let pages=String(meta.page_range || '').trim();
+    if (/\r|\n/.test(number) || number.length > 160) fail('zotero_item_changed');
+    if (number && pages === number) pages='';
+    const before=item.getField('pages');
+    if (!number) return {pages, number, before};
+    if (repair && before === number && meta.metadata_source !== 'Crossref') fail('zotero_locator_conflict');
+    // Zotero 7-9: Number in Extra maps to CSL number. section is not an ID.
+    const extra=item.getField('extra');
+    const existing=[...extra.matchAll(/^[ \t]*number[ \t]*:[ \t]*(.*?)[ \t]*$/gim)].map(m=>m[1]);
+    if (/\{\s*:\s*number\s*:/i.test(extra) || existing.length > 1
+        || (existing.length && existing[0] !== number)) fail('zotero_locator_conflict');
+    if (!existing.length) item.setField('extra',extra+(extra && !extra.endsWith('\n') ? '\n' : '')+'Number: '+number);
+    // Only move the exact legacy identifier-as-page, with fresh registry evidence.
+    if (repair && before === number && meta.metadata_source === 'Crossref') item.setField('pages',pages);
+    return {pages, number, before};
+}
 function fillBibliography(item, meta, created, repair) {
     const wanted=bibliographyType(meta);
     // Repair only a legacy generic shell, not a user's populated journal record.
@@ -26,10 +44,11 @@ function fillBibliography(item, meta, created, repair) {
         item.setType(Zotero.ItemTypes.getID(wanted));
     }
     const type=Zotero.ItemTypes.getName(item.itemTypeID);
+    const locators=type === 'journalArticle' ? articleLocators(item,meta,repair) : null;
     const fields={title:meta.title, DOI:normalizeDOI(meta.doi), url:'https://doi.org/'+normalizeDOI(meta.doi),
         date:meta.date || meta.year, ISSN:meta.issn};
     if (type === 'journalArticle') Object.assign(fields,{publicationTitle:meta.journal,volume:meta.volume,
-        issue:meta.issue,pages:meta.page_range || meta.article_number});
+        issue:meta.issue,pages:locators.pages});
     if (type === 'report') {
         Object.assign(fields,{institution:meta.publisher,pages:meta.page_range});
         const nber=/^10\.3386\/w(\d+)$/.exec(normalizeDOI(meta.doi));
@@ -52,6 +71,7 @@ function fillBibliography(item, meta, created, repair) {
             lastName:String(c.lastName || c.name).slice(0,300),fieldMode:c.name ? 1 : 0}));
         if (creators.length) item.setCreators(creators);
     }
+    return locators ? {pages_before:locators.before,pages_after:item.getField('pages'),number:locators.number} : null;
 }
 function checkedFile(path) {
     let file = Zotero.File.pathToFile(path);
@@ -82,7 +102,7 @@ async function execute(data) {
     const libraryID = Zotero.Libraries.userLibraryID;
     const collection = await Zotero.Collections.getByLibraryAndKeyAsync(libraryID, data.collection);
     if (!collection || collection.deleted || !collection.isEditable()) fail('zotero_collection_changed');
-    if (data.action === 'probe') return {version: '0.2.3', metadata_schema:2, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
+    if (data.action === 'probe') return {version: '0.2.4', metadata_schema:3, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
     if (data.action === 'repair' && !data.item_key) fail('zotero_item_changed');
     const meta = data.metadata || {};
     const doi = normalizeDOI(meta.doi);
@@ -109,10 +129,10 @@ async function execute(data) {
         item.addTag('文献桥：等待全文');
     }
     if (!item.isRegularItem() || !item.isEditable()) fail('zotero_item_changed');
-    fillBibliography(item,meta,created,data.action === 'repair');
+    const locatorMapping=fillBibliography(item,meta,created,data.action === 'repair');
     item.addToCollection(collection.id);
     await item.saveTx();
-    if (data.action === 'ensure' || data.action === 'repair') return {item_key:item.key, library_id:libraryID,metadata_schema:2};
+    if (data.action === 'ensure' || data.action === 'repair') return {item_key:item.key, library_id:libraryID,metadata_schema:3,locator_mapping:locatorMapping};
     const source = checkedFile(data.path);
     if (!/^[0-9a-f]{64}$/.test(data.sha256) || digestFile(source) !== data.sha256) fail('zotero_attachment_conflict');
     let attachment;
