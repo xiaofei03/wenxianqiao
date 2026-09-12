@@ -1,7 +1,12 @@
 {
   "manifest_version": 2,
   "name": "文献桥连接器",
-  "version": "0.2.2",
+  "version": "0.2.3",
+  "icons": {
+    "48": "icons/connector-48.png",
+    "96": "icons/connector-96.png",
+    "256": "icons/connector-256.png"
+  },
   "description": "为文献桥提供个人文库元数据入库和跨重启 PDF 补附件。仅本机访问。",
   "applications": {
     "zotero": {

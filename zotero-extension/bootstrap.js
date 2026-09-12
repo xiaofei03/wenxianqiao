@@ -82,7 +82,7 @@ async function execute(data) {
     const libraryID = Zotero.Libraries.userLibraryID;
     const collection = await Zotero.Collections.getByLibraryAndKeyAsync(libraryID, data.collection);
     if (!collection || collection.deleted || !collection.isEditable()) fail('zotero_collection_changed');
-    if (data.action === 'probe') return {version: '0.2.2', metadata_schema:2, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
+    if (data.action === 'probe') return {version: '0.2.3', metadata_schema:2, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
     if (data.action === 'repair' && !data.item_key) fail('zotero_item_changed');
     const meta = data.metadata || {};
     const doi = normalizeDOI(meta.doi);
