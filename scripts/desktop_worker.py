@@ -380,6 +380,8 @@ class DesktopWorker:
                 self.request_scope = True
                 try:
                     self.library.tick(self.site, self.owner, self.closing)
+                    if self.site and not self.closing.is_set():
+                        self.library.repair_metadata_tick(self.owner)
                 except Exception:
                     self.library_retry_at = time.monotonic()+60
                     self.emit('library_error', scope='request', reason='task_queue_failed')

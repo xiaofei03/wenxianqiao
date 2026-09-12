@@ -37,7 +37,10 @@ def crossref(doi):
                 journal=(m.get('container-title') or [''])[0], publisher=m.get('publisher', ''),
                 year=str((m.get('published', {}).get('date-parts') or [['']])[0][0]),
                 url=m.get('resource', {}).get('primary', {}).get('URL') or m['URL'],
-                page_range=m.get('page', ''), metadata_source='Crossref',
+                page_range=m.get('page', ''), volume=m.get('volume',''), issue=m.get('issue',''),
+                article_number=m.get('article-number',''), issn=(m.get('ISSN') or [''])[0],
+                date='-'.join(str(v).zfill(2) if i else str(v) for i,v in enumerate((m.get('published',{}).get('date-parts') or [[]])[0])),
+                metadata_schema=2, metadata_source='Crossref',
                 links=m.get('link', []), licenses=m.get('license', []), resource_type=m.get('type', 'unknown'))
 
 class MetadataLookupError(Exception):
@@ -62,6 +65,9 @@ def fallback_metadata(doi, first_error, only=None):
                 m = record['data']['attributes']
                 actual = m['doi']; title = m['titles'][0]['title']
                 authors = [a.get('familyName') or a.get('name', '') for a in m.get('creators', [])]
+                creators = [dict(creatorType='author',firstName=a.get('givenName',''),lastName=a['familyName'])
+                            if a.get('familyName') else dict(creatorType='author',name=a.get('name',''))
+                            for a in m.get('creators',[]) if a.get('familyName') or a.get('name')]
                 kind = m.get('types', {}).get('resourceTypeGeneral', 'unknown')
                 landing = m.get('url') or 'https://doi.org/'+doi
                 year = str(m.get('publicationYear', ''))
@@ -71,13 +77,22 @@ def fallback_metadata(doi, first_error, only=None):
                 actual = re.sub(r'^https?://doi.org/', '', m['doi'], flags=re.I)
                 title = m.get('title') or m['display_name']
                 authors = [a['author']['display_name'] for a in m.get('authorships', [])]
+                creators = [dict(creatorType='author',name=a) for a in authors if a]
                 kind = m.get('type', 'unknown'); year = str(m.get('publication_year', ''))
                 landing = (m.get('primary_location') or {}).get('landing_page_url') or 'https://doi.org/'+doi
                 publisher = ''
             if doi_normalize(actual) != doi or not isinstance(title, str) or not title.strip():
                 raise ValueError('metadata_identity_mismatch')
-            return dict(doi=doi, title=title, authors=authors, creators=[], journal='',
-                        publisher=publisher, year=year, url=landing, page_range='',
+            container = m.get('container') or {} if source == 'DataCite' else {}
+            biblio = m.get('biblio') or {} if source == 'OpenAlex' else {}
+            first = container.get('firstPage') or biblio.get('first_page') or ''
+            last = container.get('lastPage') or biblio.get('last_page') or ''
+            return dict(doi=doi, title=title, authors=authors, creators=creators,
+                        journal=container.get('title','') if source == 'DataCite' else ((m.get('primary_location') or {}).get('source') or {}).get('display_name',''),
+                        volume=container.get('volume') or biblio.get('volume') or '',
+                        issue=container.get('issue') or biblio.get('issue') or '',
+                        publisher=publisher, year=year, date=str(m.get('publication_date') or year), url=landing,
+                        page_range=str(first)+('-'+str(last) if last and last != first else ''), metadata_schema=2,
                         metadata_source=source, resource_type=kind, links=[], licenses=[],
                         metadata_failures=failures)
         except Exception as error:

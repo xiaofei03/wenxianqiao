@@ -490,6 +490,44 @@ class TasksTests(unittest.TestCase):
                 self.q.set_view('owner1',category,page)
         self.assertEqual((self.q.view_filter,self.q.view_page),('all',0))
 
+    def test_missing_pdf_includes_closed_and_waiting_not_just_waiting_category(self):
+        task=self.seed('awaiting_pdf')
+        self.q.store.save(dict(task,id='c'*32,doi='10.1234/closed',state='closed'))
+        pdf=self.root/'managed.pdf';make_pdf(pdf)
+        self.q.store.save(dict(task,id='d'*32,doi='10.1234/done',state='complete',attachment_key='ATTACH01',path=str(pdf)))
+        self.q.set_view('owner1','missing_pdf')
+        event=self.events[-1][1]
+        self.assertEqual(event['filtered_total'],2)
+        self.assertEqual(event['counts']['waiting'],1)
+        self.assertEqual(event['counts']['closed'],1)
+
+    def test_metadata_repair_preserves_pdf_and_budget_and_runs_once(self):
+        from concurrent.futures import Future
+        task=self.seed('complete')
+        task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',reserved=32)
+        self.q.store.save(task)
+        self.bridge.repair=Mock()
+        result=Future();result.set_result(dict(META,volume='15',issue='3',page_range='30-73'))
+        self.q.repair_future=(task['id'],result)
+        self.q.repair_metadata_tick('owner1')
+        after=self.job()
+        for key in ('metadata','state','attachment_key','reserved'):
+            self.assertEqual(after[key],task[key])
+        self.assertEqual(after['metadata_revision'],2)
+        self.q.repair_metadata_tick('owner1')
+        self.bridge.repair.assert_called_once()
+        self.assertIsNone(self.q.repair_future)
+
+    def test_old_extension_repair_retries_without_changing_pdf_completion(self):
+        from concurrent.futures import Future
+        task=self.seed('complete');task.update(item_key='ITEMKEY1');self.q.store.save(task)
+        self.bridge.repair=Mock(side_effect=pd.DownloadError('zotero_metadata_extension_update'))
+        result=Future();result.set_result(META);self.q.repair_future=(task['id'],result)
+        self.q.repair_metadata_tick('owner1')
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['metadata_retry'],self.clock+300)
+        self.assertNotIn('metadata_revision',self.job())
+
     def test_legacy_completed_import_resumes_acceptance_after_restart_and_login(self):
         task=self.seed('complete')
         task.update(request_id='REQ123',attachment_key='ATTACH01',item_key='ITEMKEY1',

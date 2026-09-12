@@ -9,6 +9,50 @@ function normalizeDOI(value) {
     return String(value || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').toLowerCase();
 }
 function fail(reason) { throw new Error(reason); }
+function bibliographyType(meta) {
+    const doi=normalizeDOI(meta.doi);
+    if (/^10\.3386\/w\d+$/.test(doi)) return 'report';
+    if (/^10\.48550\/arxiv\./.test(doi) || /^10\.2139\/ssrn\./.test(doi)
+        || ['preprint','posted-content'].includes(meta.resource_type)) return 'preprint';
+    if (meta.resource_type === 'report') return 'report';
+    return 'journalArticle';
+}
+function fillBibliography(item, meta, created, repair) {
+    const wanted=bibliographyType(meta);
+    // Repair only a legacy generic shell, not a user's populated journal record.
+    if (repair && wanted !== 'journalArticle' && item.itemTypeID === Zotero.ItemTypes.getID('journalArticle')
+        && item.getField('title') === meta.title
+        && ['publicationTitle','volume','issue','pages'].every(k=>!item.getField(k))) {
+        item.setType(Zotero.ItemTypes.getID(wanted));
+    }
+    const type=Zotero.ItemTypes.getName(item.itemTypeID);
+    const fields={title:meta.title, DOI:normalizeDOI(meta.doi), url:'https://doi.org/'+normalizeDOI(meta.doi),
+        date:meta.date || meta.year, ISSN:meta.issn};
+    if (type === 'journalArticle') Object.assign(fields,{publicationTitle:meta.journal,volume:meta.volume,
+        issue:meta.issue,pages:meta.page_range || meta.article_number});
+    if (type === 'report') {
+        Object.assign(fields,{institution:meta.publisher,pages:meta.page_range});
+        const nber=/^10\.3386\/w(\d+)$/.exec(normalizeDOI(meta.doi));
+        if (nber) Object.assign(fields,{reportNumber:nber[1],reportType:'Working Paper'});
+    }
+    if (type === 'preprint') {
+        fields.repository=meta.publisher;
+        const archive=/^(?:10\.48550\/arxiv\.|10\.2139\/ssrn\.)(.+)$/.exec(normalizeDOI(meta.doi));
+        if (archive) fields.archiveID=archive[1];
+    }
+    for (const [key,value] of Object.entries(fields)) {
+        if (value == null || !String(value).trim() || !Zotero.ItemFields.isValidForType(key,item.itemTypeID)) continue;
+        if (!item.getField(key)) item.setField(key,String(value).slice(0,2000));
+    }
+    if (!item.getCreators().length) {
+        const source=Array.isArray(meta.creators) && meta.creators.length ? meta.creators
+            : (meta.authors || []).map(name=>({lastName:name,creatorType:'author'}));
+        const creators=source.filter(c=>c && (c.lastName || c.name)).slice(0,100).map(c=>({
+            creatorType:'author',firstName:String(c.firstName || '').slice(0,300),
+            lastName:String(c.lastName || c.name).slice(0,300),fieldMode:c.name ? 1 : 0}));
+        if (creators.length) item.setCreators(creators);
+    }
+}
 function checkedFile(path) {
     let file = Zotero.File.pathToFile(path);
     // Refuse symlinks at every level, including the app's storage root.
@@ -34,11 +78,12 @@ function digestFile(file) {
     } finally { stream.close(); }
 }
 async function execute(data) {
-    if (!['probe', 'ensure', 'attach'].includes(data.action)) fail('zotero_extension_required');
+    if (!['probe', 'ensure', 'attach', 'repair'].includes(data.action)) fail('zotero_extension_required');
     const libraryID = Zotero.Libraries.userLibraryID;
     const collection = await Zotero.Collections.getByLibraryAndKeyAsync(libraryID, data.collection);
     if (!collection || collection.deleted || !collection.isEditable()) fail('zotero_collection_changed');
-    if (data.action === 'probe') return {version: '0.2.0', zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
+    if (data.action === 'probe') return {version: '0.2.2', metadata_schema:2, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
+    if (data.action === 'repair' && !data.item_key) fail('zotero_item_changed');
     const meta = data.metadata || {};
     const doi = normalizeDOI(meta.doi);
     if (!/^10\.\d{4,9}\/\S+$/.test(doi) || doi.length > 512
@@ -56,23 +101,18 @@ async function execute(data) {
         if (matches.length > 1) fail('zotero_duplicates_review');
         item = matches[0];
     }
+    const created=!item;
     if (!item) {
         if (data.action !== 'ensure') fail('zotero_item_changed');
-        item = new Zotero.Item('journalArticle');
+        item = new Zotero.Item(bibliographyType(meta));
         item.libraryID = libraryID;
-        item.setField('title', meta.title);
-        item.setField('DOI', doi);
-        item.setField('url', 'https://doi.org/' + doi);
-        item.setField('publicationTitle', String(meta.journal || '').slice(0, 1000));
-        item.setField('date', String(meta.year || ''));
-        const creators = (meta.creators || (meta.authors || []).map(a => ({lastName:a, creatorType:'author'}))).slice(0, 100);
-        item.setCreators(creators);
         item.addTag('文献桥：等待全文');
     }
     if (!item.isRegularItem() || !item.isEditable()) fail('zotero_item_changed');
+    fillBibliography(item,meta,created,data.action === 'repair');
     item.addToCollection(collection.id);
     await item.saveTx();
-    if (data.action === 'ensure') return {item_key:item.key, library_id:libraryID};
+    if (data.action === 'ensure' || data.action === 'repair') return {item_key:item.key, library_id:libraryID,metadata_schema:2};
     const source = checkedFile(data.path);
     if (!/^[0-9a-f]{64}$/.test(data.sha256) || digestFile(source) !== data.sha256) fail('zotero_attachment_conflict');
     let attachment;

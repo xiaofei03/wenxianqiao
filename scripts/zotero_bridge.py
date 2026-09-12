@@ -19,6 +19,25 @@ from paper_core import doi_normalize
 
 BASE = 'http://127.0.0.1:23119'
 
+def citation_item(meta):
+    doi=meta['doi']
+    kind='report' if re.fullmatch(r'10\.3386/w\d+',doi) or meta.get('resource_type') == 'report' else (
+        'preprint' if doi.startswith(('10.48550/arxiv.','10.2139/ssrn.')) or meta.get('resource_type') in ('preprint','posted-content') else 'journalArticle')
+    item=dict(itemType=kind,title=meta['title'],DOI=doi,url='https://doi.org/'+doi,
+              creators=meta.get('creators') or [dict(creatorType='author',lastName=a) for a in meta.get('authors',[])],
+              date=str(meta.get('date') or meta.get('year','')))
+    if kind == 'journalArticle':
+        item.update(publicationTitle=meta.get('journal',''),volume=meta.get('volume',''),issue=meta.get('issue',''),
+                    pages=meta.get('page_range') or meta.get('article_number',''),ISSN=meta.get('issn',''))
+    elif kind == 'report':
+        item.update(institution=meta.get('publisher',''),pages=meta.get('page_range',''))
+        if doi.startswith('10.3386/w'): item.update(reportNumber=doi.split('/w')[1],reportType='Working Paper')
+    else:
+        item.update(repository=meta.get('publisher',''))
+        archive=re.match(r'^(?:10\.48550/arxiv\.|10\.2139/ssrn\.)(.+)$',doi)
+        if archive: item['archiveID']=archive[1]
+    return item
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -167,10 +186,7 @@ def import_pdf(root, file, meta, target_id, key, stop, client=None):
         job = dict(doi=meta['doi'], collection=key, session=str(uuid.uuid4()), connector=str(uuid.uuid4()))
         save('creating')  # No blind retry after a timeout or process death.
         client.call('/connector/saveItems', dict(sessionID=job['session'], uri='https://doi.org/' + meta['doi'], items=[dict(
-            id=job['connector'], itemType='journalArticle', title=meta['title'], DOI=meta['doi'],
-            creators=meta.get('creators') or [dict(creatorType='author', lastName=a) for a in meta.get('authors', [])],
-            date=str(meta.get('year', '')), publicationTitle=meta.get('journal', ''),
-            url='https://doi.org/' + meta['doi'], attachments=[], tags=[])]))
+            id=job['connector'], **citation_item(meta), attachments=[], tags=[])]))
         matches = client.matches(meta)
         if len(matches) != 1:
             raise DownloadError('zotero_import_pending')

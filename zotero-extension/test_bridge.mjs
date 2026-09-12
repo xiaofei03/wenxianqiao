@@ -10,10 +10,12 @@ let imports = 0;
 let nextID = 1;
 const collection = {id:29,key:'TESTKEY1',isEditable:()=>true};
 class Item {
-    constructor() { this.id=nextID++; this.key='KEY'+String(this.id).padStart(5,'0'); this.fields={}; this.tags=new Set(); this.collections=new Set(); this.attachments=[]; }
+    constructor(type='journalArticle') { this.itemTypeID=type; this.id=nextID++; this.key='KEY'+String(this.id).padStart(5,'0'); this.fields={}; this.tags=new Set(); this.collections=new Set(); this.attachments=[]; }
+    setType(type) { this.itemTypeID=type; }
     setField(k,v) { this.fields[k]=v; }
     getField(k) { return this.fields[k] || ''; }
     setCreators(v) { this.creators=v; }
+    getCreators() { return this.creators || []; }
     isEditable() { return true; }
     isRegularItem() { return !this.attachment; }
     addToCollection(id) { this.collections.add(id); }
@@ -25,6 +27,8 @@ class Item {
 const Zotero = {
     initializationPromise:Promise.resolve(), version:'9.0.6', DataDirectory:{dir:'/isolated/library'},
     Libraries:{userLibraryID:1}, Item, Server:{Endpoints:{}},
+    ItemTypes:{getID:type=>type,getName:type=>type},
+    ItemFields:{isValidForType:(key,type)=>!(['volume','issue','publicationTitle'].includes(key) && type !== 'journalArticle')},
     Collections:{getByLibraryAndKeyAsync:async (library,key)=>key===collection.key ? collection : false},
     Items:{
         getByLibraryAndKeyAsync:async (library,key)=>[...items.values()].find(i=>i.key===key),
@@ -63,6 +67,21 @@ await ctx.execute(attach);
 await ctx.execute(attach); // Lost reply/retry must not import twice.
 assert.equal(imports,1);
 assert.equal(items.size,2);
+await ctx.execute({action:'repair',item_key:first.item_key,collection:'TESTKEY1',metadata:{...meta,volume:'15',issue:'3',page_range:'30-73',creators:[]}});
+assert.equal(items.get(1).getField('pages'),'30-73');
+assert.equal(items.get(1).getField('volume'),'15');
+assert.equal(items.get(1).getCreators()[0].lastName,'Smith');
+await ctx.execute({action:'repair',item_key:first.item_key,collection:'TESTKEY1',metadata:{...meta,volume:'99',title:'Changed title',creators:[{lastName:'Other'}]}});
+assert.equal(items.get(1).getField('volume'),'15');
+assert.equal(items.get(1).getField('title'),meta.title);
+assert.equal(items.get(1).getCreators()[0].lastName,'Smith');
+assert.equal(imports,1);
+await assert.rejects(()=>ctx.execute({action:'repair',metadata:meta,collection:'TESTKEY1'}),/zotero_item_changed/);
+const preprint=new Item();preprint.setField('DOI','10.48550/arxiv.1234.56789');preprint.setField('title','Preprint fixture');await preprint.saveTx();
+await ctx.execute({action:'repair',item_key:preprint.key,collection:'TESTKEY1',metadata:{doi:preprint.getField('DOI'),title:'Preprint fixture',authors:['Example'],creators:[]}});
+assert.equal(preprint.itemTypeID,'preprint');
+assert.equal(preprint.getCreators()[0].lastName,'Example');
+assert.equal(preprint.getField('archiveID'),'1234.56789');
 assert.ok(!items.get(1).tags.has('文献桥：等待全文'));
 await assert.rejects(()=>ctx.execute({...attach,item_key:'MISSING1'}),/zotero_item_changed/);
 await assert.rejects(()=>ctx.execute({...attach,collection:'MISSING1'}),/zotero_collection_changed/);

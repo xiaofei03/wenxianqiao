@@ -19,11 +19,11 @@ import assist_bot as bot
 import personal_download as pd
 import request_download as rd
 import request_acceptance as ra
-from paper_core import cached_crossref, doi_normalize, validate_pdf
+from paper_core import cached_crossref, doi_normalize, validate_pdf, parallel_metadata
 from zotero_durable import DurableZotero
 
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
-TASK_FILTERS = ('all', 'processing', 'waiting', 'acceptance', 'complete', 'review', 'stopped', 'closed')
+TASK_FILTERS = ('all', 'missing_pdf', 'processing', 'waiting', 'acceptance', 'complete', 'review', 'stopped', 'closed')
 PAGE_SIZE = 100
 MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
@@ -53,7 +53,8 @@ def compact_meta(meta, doi):
     kind = str(meta.get('resource_type', meta.get('type', 'unknown'))).lower()
     if kind in ('dataset', 'component', 'software', 'database', 'image', 'sound', 'model', 'physicalobject'):
         raise pd.DownloadError('request_resource_not_article')
-    return {k: meta[k] for k in ('doi', 'title', 'authors', 'creators', 'year', 'journal', 'page_range') if k in meta}
+    return {k: meta[k] for k in ('doi','title','authors','creators','year','date','journal','page_range',
+            'volume','issue','article_number','issn','publisher','resource_type','metadata_source','metadata_schema') if k in meta}
 
 
 class Store:
@@ -95,6 +96,8 @@ class LibraryTasks:
         self.futures = {}
         self.next_tick = 0
         self.last_snapshot = None
+        self.repair_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bibliography')
+        self.repair_future = None
         self.view_filter, self.view_page = 'all', 0
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
         for task in self.store.rows():
@@ -207,19 +210,27 @@ class LibraryTasks:
         self.view_filter, self.view_page = category, page
         self.snapshot(owner)
 
+    @staticmethod
+    def missing_pdf(task):
+        if task.get('mode') == 'zotero':
+            return not task.get('attachment_key') or not Path(task.get('path','')).is_file()
+        return task.get('state') != 'complete' or not Path(task.get('path','')).is_file()
+
     def snapshot(self, owner):
         rows = self.store.rows(owner)
         counts = {key:0 for key in TASK_FILTERS}
         counts['all'] = len(rows)
+        counts['missing_pdf'] = sum(self.missing_pdf(r) for r in rows)
         for row in rows:
             counts[self.category(row)] += 1
-        selected = [r for r in rows if self.view_filter == 'all' or self.category(r) == self.view_filter]
+        selected = [r for r in rows if self.view_filter == 'all' or self.category(r) == self.view_filter
+                    or (self.view_filter == 'missing_pdf' and self.missing_pdf(r))]
         selected.sort(key=lambda r:(self.category(r) in ('complete','stopped','closed'), -r['created'], r['id']))
         self.view_page = min(self.view_page, max(0,(len(selected)-1)//PAGE_SIZE))
         start = self.view_page*PAGE_SIZE
         visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
                   ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved',
-                   'site_status', 'site_badge', 'acceptance', 'acceptance_reason') if k in r}
+                   'site_status', 'site_badge', 'acceptance', 'acceptance_reason', 'metadata_reason') if k in r}
                   | {'category':self.category(r), 'tracking_acceptance':bool(self.needs_acceptance(r))}
                   for r in selected[start:start+PAGE_SIZE]]
         payload = dict(tasks=visible,total=len(rows),counts=counts,filter=self.view_filter,
@@ -302,7 +313,7 @@ class LibraryTasks:
         task = self.store.get(ident)
         if task['account'] != (owner or 'local'):
             raise pd.DownloadError('task_not_found')
-        if task['state'] not in ('review','cancelled'):
+        if task['state'] not in ('review','cancelled','closed'):
             return
         task['state'] = ('importing' if task.get('pdf') else 'waiting' if task.get('request_id')
                          else 'free_miss' if task.get('metadata') and task['paid'] else 'queued')
@@ -341,6 +352,35 @@ class LibraryTasks:
             self._binding(task)
             task['item_key'] = self.bridge.ensure(task['metadata'], task['collection'], task.get('item_key'))
             self.store.save(task)
+
+    def repair_metadata_tick(self, owner):
+        # One background metadata read; all Zotero writes remain on owner thread.
+        if not owner or not hasattr(self.bridge,'repair'):
+            return
+        if self.repair_future:
+            ident, future = self.repair_future
+            if not future.done():
+                return
+            self.repair_future = None
+            task = self.store.get(ident)
+            if task['account'] != owner or task['state'] == 'cancelled':
+                return
+            try:
+                meta = compact_meta(future.result(), task['doi'])
+                self._binding(task)
+                self.bridge.repair(meta,task['collection'],task['item_key'])
+                # Keep validation provenance for the original downloaded PDF.
+                task.update(metadata_revision=2, metadata_reason='')
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc,pd.DownloadError) else 'request_metadata_failed'
+                task.update(metadata_reason=reason, metadata_retry=self.clock()+MAX_RETRY_SECONDS)
+            self.store.save(task)
+            return
+        for task in self.store.rows(owner):
+            if (task.get('mode') == 'zotero' and task.get('item_key') and task['state'] != 'cancelled'
+                    and task.get('metadata_revision',0) < 2 and task.get('metadata_retry',0) <= self.clock()):
+                self.repair_future = (task['id'], self.repair_pool.submit(parallel_metadata,task['doi']))
+                return
 
     def _deliver(self, task, result):
         source = Path(result['pdf']).resolve()
@@ -542,4 +582,5 @@ class LibraryTasks:
         for _, event in self.futures.values():
             event.set()
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.repair_pool.shutdown(wait=True, cancel_futures=True)
         self.store.close()

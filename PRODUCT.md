@@ -58,6 +58,15 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 
 ## Design Principles
 
+- Since 0.2.9, loopback MCP defaults on; a user's off preference persists. Login
+  restores the preferred connection with current shared budgets, never starts helping.
+  External clients still require configuration and an explicit destination collection.
+- Sidebar toggle lives beside workbench titles, not in a separate full-width row.
+  Missing-PDF is an overlapping filter, including closed requests without attachments.
+- Bibliographic repair uses one background metadata lookup, then fill-only updates
+  to the original item/collection with extension capability checking. It never
+  overwrites populated user fields, reimports PDFs or changes request budgets.
+
 - Task filters use full account-scoped history and counts, with 100-row pages.
   Pending acceptance is not completed; a verified import remains intact if website
   confirmation needs review or the user stops tracking. Filtering never changes

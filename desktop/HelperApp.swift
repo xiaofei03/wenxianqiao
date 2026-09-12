@@ -114,6 +114,7 @@ func reasonLabel(_ value: String) -> String {
         "zotero_item_changed":"Zotero 文库或原条目已变化，请核对；不会另建重复条目。",
         "zotero_attachment_conflict":"附件路径或内容核验不符，没有导入。",
         "mcp_not_enabled":"请先在文献桥中开启 AI 连接。",
+        "zotero_metadata_extension_update":"请安装新版文献桥 Zotero 连接器，以补全文献资料；现有 PDF 不受影响。",
         "request_settings_exceeded":"提交超出求助工作台的悬赏或预算上限，请检查求助设置。",
         "request_settings_required":"请先检查求助设置，再开启 AI 连接。",
         "request_paid_disabled":"求助工作台已关闭科研通求助，仅允许免费检索。",
@@ -256,7 +257,9 @@ final class AppModel: ObservableObject {
     @Published var libraryFilteredTotal = 0
     @Published var librarySubmitting = false
     @Published var batchCap = "200"
-    @Published var aiEnabled = false
+    @Published var aiEnabled = true
+    var aiPreferred = CommandLine.arguments.contains("--self-test") ? true :
+        (UserDefaults.standard.object(forKey:"aiConnectionPreferred") as? Bool ?? true)
     @Published var requestReward = "10"
     @Published var requestCap = "50"
     @Published var requestWait = "5"
@@ -283,6 +286,7 @@ final class AppModel: ObservableObject {
         if CommandLine.arguments.contains("--self-test"), let root = ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
             dataRoot = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(personal ? "personal" : "engine")
         } else { dataRoot = personal ? standard.appendingPathComponent("Personal Downloads",isDirectory:true) : standard }
+        aiEnabled=aiPreferred
         if launch { startEngine() }
     }
     var busy: Bool { requestHandoff || ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
@@ -388,6 +392,7 @@ final class AppModel: ObservableObject {
         case "hello":
             if object["protocol"] as? Int != 1 { protocolError(); return }
             seenHello=true
+            if !isPersonal, aiPreferred, let source=providerPeer { aiEnabled=true; configureAI(from:source) }
             appendLog("本地引擎已连接，无需 AI 或浏览器标签页")
         case "state":
             let next=object["state"] as? String ?? "needs_review"
@@ -403,6 +408,7 @@ final class AppModel: ObservableObject {
             }
             if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
             if next == "ready" {
+                if !isPersonal, loggedIn, aiPreferred, let source=providerPeer { aiEnabled=true; configureAI(from:source) }
                 appendLog("账号已确认：\(account)")
                 restoringSession=false
                 if let credentials=pendingCredentials { rememberedCredentials=credentials; pendingCredentials=nil }
@@ -760,20 +766,6 @@ struct ContentView: View {
     var visibleLogs: [LogLine] { showDetails ? model.logs : model.logs.filter { !$0.detailOnly } }
     var body: some View {
         GeometryReader { geometry in
-        VStack(spacing:0) {
-            HStack(spacing:12) {
-                Button { sidebarVisible.toggle() } label: { Image(systemName:"sidebar.left") }
-                    .buttonStyle(.plain).help(sidebarVisible ? "收起侧边栏" : "展开侧边栏")
-                    .accessibilityLabel(sidebarVisible ? "收起侧边栏" : "展开侧边栏")
-                    .accessibilityIdentifier("sidebar-toggle").keyboardShortcut("s",modifiers:[.command,.control])
-                if !sidebarShown {
-                    Button("应助工作台") { model.showingRequest=false }
-                    Button("求助工作台") { model.showingRequest=true }
-                    Button("配置渠道") { model.showSettings=true }.disabled(!model.canConfigure)
-                }
-                Spacer()
-            }.padding(.horizontal,16).frame(height:30)
-            Divider()
         HStack(spacing:0) {
             if sidebarShown {
                 sidebar.frame(width:LayoutBounds.sidebar(effectiveSidebarWidth,total:geometry.size.width))
@@ -790,7 +782,7 @@ struct ContentView: View {
                     }.onEnded { _ in sidebarDragStart=nil })
             }
             if model.showingRequest {
-                PersonalDownloadView(model:personalModel,accountModel:model,embedded:true)
+                PersonalDownloadView(model:personalModel,accountModel:model,embedded:true,navigation:AnyView(workspaceControls))
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
             VStack(alignment:.leading, spacing:0) {
@@ -877,7 +869,6 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
             }
-        }
         }
         }
         .frame(minWidth:880,minHeight:660)
@@ -1026,6 +1017,7 @@ struct ContentView: View {
     }
     var header: some View {
         HStack(alignment:.top) {
+            workspaceControls.padding(.top,6)
             VStack(alignment:.leading,spacing:8) {
                 Text("应助工作台").font(.system(size:26,weight:.semibold))
                 Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
@@ -1041,6 +1033,23 @@ struct ContentView: View {
                         Text("本轮经过时间").font(.caption).foregroundStyle(Theme.muted)
                     }
                 }
+            }
+        }
+    }
+    var workspaceControls: some View {
+        HStack(spacing:6) {
+            Button { sidebarVisible.toggle() } label: { Image(systemName:"sidebar.left") }
+                .buttonStyle(.plain).frame(width:24,height:24)
+                .help(sidebarShown ? "收起侧边栏" : "展开侧边栏")
+                .accessibilityLabel(sidebarShown ? "收起侧边栏" : "展开侧边栏")
+                .accessibilityIdentifier("sidebar-toggle").keyboardShortcut("s",modifiers:[.command,.control])
+            if !sidebarShown {
+                Menu {
+                    Button("应助工作台") { model.showingRequest=false }
+                    Button("求助工作台") { model.showingRequest=true }
+                    Button("配置渠道") { model.showSettings=true }.disabled(!model.canConfigure)
+                } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:24)
+                    .accessibilityLabel("切换工作台与配置")
             }
         }
     }
@@ -1089,6 +1098,7 @@ struct PersonalDownloadView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
     var embedded = false
+    var navigation: AnyView = AnyView(EmptyView())
     @State private var advanced=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] == "library-options"
     @State private var resultExpanded=false
     var active: AppModel { model }
@@ -1106,13 +1116,16 @@ struct PersonalDownloadView: View {
         GeometryReader { geometry in
         VStack(alignment:.leading,spacing:14) {
             HStack {
+                navigation
                 Text("求助工作台").font(.system(size:24,weight:.semibold))
                 Spacer()
                 Toggle("AI 连接",isOn:Binding(get:{accountModel.aiEnabled},set:{ value in
+                    accountModel.aiPreferred=value
+                    UserDefaults.standard.set(value,forKey:"aiConnectionPreferred")
                     accountModel.aiEnabled=value; accountModel.configureAI(from:model)
                 })).toggleStyle(.switch).controlSize(.small).fixedSize()
                     .accessibilityIdentifier("ai-connection-toggle")
-                    .help("本次运行允许本地 MCP 连接，共用下方求助设置；每批按单篇和整批上限执行。关闭应用后连接失效，不开放公网端口。")
+                    .help("默认开启本机 MCP，关闭偏好会保留。客户端需先配置连接并指定分类；共用求助预算，不开放公网端口。")
                 Button(action:accountModel.copyMCPCommand) { Image(systemName:"doc.on.doc") }
                     .accessibilityLabel("复制本地 MCP 配置").help("复制本地 MCP 配置")
             }
@@ -1320,7 +1333,7 @@ struct LibraryQueueView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
     let labels = ["queued":"等待检索","retrieving":"检索免费全文","free_miss":"等待科研通补缺","posting":"核对 / 发布原帖", "waiting":"等待应助", "awaiting_pdf":"已入库元数据，等待全文", "importing":"补入原条目", "complete":"已完成", "cancelled":"已停止跟踪", "closed":"求助已关闭", "review":"需要核对"]
-    let filters = [("all","全部"),("processing","处理中"),("waiting","待全文"),("acceptance","待采纳"),
+    let filters = [("all","全部"),("missing_pdf","缺少 PDF"),("processing","处理中"),("waiting","待全文"),("acceptance","待采纳"),
                    ("complete","已完成"),("review","需处理"),("stopped","已停止"),("closed","已关闭")]
     func changeView(_ filter: String, page: Int = 0) {
         accountModel.send(["action":"library_view","filter":filter,"page":page])
@@ -1374,11 +1387,12 @@ struct LibraryQueueView: View {
                                 }
                                 if let reason=job["acceptance_reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
                                 if let reason=job["reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
+                                if let reason=job["metadata_reason"] as? String, !reason.isEmpty { Text("资料补全：" + reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
                                 HStack {
                                     if let key=job["item_key"] as? String { Link("查看 Zotero 条目",destination:URL(string:"zotero://select/library/items/\(key)")!) }
                                     if let ident=job["request_id"] as? String { Link("查看求助",destination:URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)")!) }
                                     Spacer()
-                                    if ["review","cancelled"].contains(job["state"] as? String ?? "") {
+                                    if ["review","cancelled","closed"].contains(job["state"] as? String ?? "") {
                                         Button("重新核对") { accountModel.send(["action":"library_retry","task_id":job["id"] as? String ?? ""]) }
                                     }
                                     if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") || job["tracking_acceptance"] as? Bool == true || job["acceptance"] as? String == "pending" {
@@ -1568,10 +1582,19 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["batch_submit_debounced"] = !requestView.canBegin
             personalModel.librarySubmitting=false
             personalModel.downloadDOI="10.1234/example"
-            checks["ai_disabled_by_default"] = !model.aiEnabled
+            checks["ai_enabled_by_default"] = AppModel(launch:false).aiPreferred
             let aiTest=AppModel(launch:false), aiSource=AppModel(launch:false,personal:true)
             var aiCommand:[String:Any]=[:]
             aiTest.testCommandObserver={ aiCommand=$0 }
+            aiTest.providerPeer=aiSource
+            aiTest.receive(["type":"hello","protocol":1])
+            checks["ai_starts_without_opening_request_view"] = aiCommand["enabled"] as? Bool == true
+            aiTest.receive(["type":"mcp_configured","enabled":false])
+            aiTest.receive(["type":"state","state":"ready","logged_in":true,"account":"DEMO"])
+            checks["ai_restored_after_login"] = aiCommand["enabled"] as? Bool == true && aiTest.aiEnabled
+            aiTest.aiPreferred=false;aiTest.aiEnabled=false;aiCommand=[:]
+            aiTest.receive(["type":"state","state":"ready","logged_in":true,"account":"DEMO"])
+            checks["ai_user_off_respected"] = aiCommand["enabled"] == nil && !aiTest.aiEnabled
             aiTest.aiEnabled=true; aiSource.requestReward="10"; aiSource.requestCap="40"; aiSource.batchCap="120"
             aiSource.requestAutoReward=true; aiSource.requestFast=false
             aiTest.configureAI(from:aiSource)
@@ -1651,6 +1674,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         "filtered_total":scene == "library-filter" ? 1 : 0,
                         "tasks":scene == "library-filter" ? [pending] : []])
                     checks["filter_totals_independent_from_visible_rows"] = personalModel.libraryCounts["all"] == 122 && personalModel.libraryJobs.count <= 1
+                }
+                if scene == "library-missing" {
+                    personalModel.receive(["type":"library_tasks","filter":"missing_pdf","counts":["all":10,"missing_pdf":3,"waiting":1,"closed":2],"filtered_total":3,"tasks":[
+                        ["id":"wait","doi":"10.1234/wait","title":"等待网站应助的论文","state":"awaiting_pdf"],
+                        ["id":"closed1","doi":"10.1234/closed1","title":"求助已关闭，但尚未取得 PDF","state":"closed"],
+                        ["id":"closed2","doi":"10.1234/closed2","title":"旧条目资料补全等待连接器更新","state":"closed","metadata_reason":"zotero_metadata_extension_update"]]])
                 }
                 if scene == "library-stress" {
                     window.setContentSize(NSSize(width:1080,height:760))

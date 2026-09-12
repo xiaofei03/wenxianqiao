@@ -51,6 +51,19 @@ class DurableZotero:
             raise DownloadError('zotero_collection_changed')
         return result['item_key']
 
+    def repair(self, meta, collection, item_key):
+        info = self.probe(collection)
+        if info.get('metadata_schema',0) < 2:
+            raise DownloadError('zotero_metadata_extension_update')
+        result = self.call('repair',metadata=meta,collection=collection,item_key=item_key)
+        if result.get('item_key') != item_key or result.get('metadata_schema') != 2:
+            raise DownloadError('zotero_import_pending')
+        item = self.client.call('/api/users/0/items/' + item_key)
+        data = item.get('data',{})
+        if collection not in data.get('collections',[]) or data.get('DOI','').lower() != meta['doi'].lower():
+            raise DownloadError('zotero_item_changed')
+        return result
+
     def existing_pdf(self, meta):
         matches = self.client.matches(meta)
         if len(matches) > 1:

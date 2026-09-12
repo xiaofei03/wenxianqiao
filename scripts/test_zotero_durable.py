@@ -30,6 +30,24 @@ class DurableTests(unittest.TestCase):
             self.bridge.verify_receipt(dict(path=str(self.root/'absent.pdf')))
         self.client.call.assert_not_called()
 
+    def test_metadata_repair_requires_new_extension(self):
+        self.client.call.return_value=dict(version='0.2.0')
+        with self.assertRaisesRegex(DownloadError,'zotero_metadata_extension_update'):
+            self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+        self.client.call.assert_called_once()
+
+    def test_metadata_repair_reads_back_identity_and_membership(self):
+        self.client.call.side_effect=[dict(metadata_schema=2),dict(item_key='ITEMKEY1',metadata_schema=2),
+                                      dict(data=dict(DOI='10.1234/a',collections=['TESTKEY1']))]
+        self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+        self.assertEqual(self.client.call.call_args.args[0],'/api/users/0/items/ITEMKEY1')
+
+    def test_metadata_repair_rejects_wrong_readback(self):
+        self.client.call.side_effect=[dict(metadata_schema=2),dict(item_key='ITEMKEY1',metadata_schema=2),
+                                      dict(data=dict(DOI='10.1234/wrong',collections=['TESTKEY1']))]
+        with self.assertRaisesRegex(DownloadError,'zotero_item_changed'):
+            self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
         self.token=self.root/'token'; self.token.write_text('a'*64); self.token.chmod(0o600)
