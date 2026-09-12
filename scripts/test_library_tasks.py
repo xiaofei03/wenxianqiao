@@ -116,9 +116,57 @@ class TasksTests(unittest.TestCase):
     def test_fast_poll_failure_still_backs_off(self):
         task=self.seed('waiting')
         self.q._error(task,pd.DownloadError('site_http_429'))
-        self.assertEqual(self.job()['next_check'],self.clock+600)
+        self.assertEqual(self.job()['next_check'],self.clock+60)
         self.q._error(self.job(),pd.DownloadError('site_http_429'))
-        self.assertEqual(self.job()['next_check'],self.clock+1200)
+        self.assertEqual(self.job()['next_check'],self.clock+120)
+
+    def test_retry_never_exceeds_five_minutes(self):
+        task=self.seed('awaiting_pdf')
+        for reason in ('request_login_required', 'site_http_429', 'request_transfer_timeout', 'lookup_failed'):
+            task['failures']=0
+            for delay in (60,120,240,300,300,300):
+                self.q._error(task,pd.DownloadError(reason))
+                self.assertEqual(self.job()['next_check'],self.clock+delay)
+                self.assertEqual(self.job()['state'],'awaiting_pdf')
+
+    def test_login_wakes_original_poll_and_preserves_binding_budget(self):
+        task=self.seed('awaiting_pdf')
+        task.update(request_id='REQ123',item_key='ITEMKEY1',reserved=32,
+                    failures=12,reason='request_login_required',next_check=self.clock+3600)
+        self.q.store.save(task)
+        self.q.resume_after_login('owner1')
+        expected=dict(task,next_check=self.clock,reason='',failures=0)
+        self.assertEqual(self.job(),expected)
+        self.site.call=Mock(side_effect=AssertionError('login wake must not perform IO'))
+        self.q.resume_after_login('owner1')
+        self.site.call.assert_not_called()
+
+    def test_login_wake_is_account_and_state_scoped(self):
+        task=self.seed('waiting')
+        task.update(request_id='REQ123',reason='request_login_required',next_check=self.clock+3600)
+        self.q.store.save(task)
+        self.q.resume_after_login('different-owner')
+        self.assertEqual(self.job(),task)
+        for state in ('complete','cancelled','closed','review','posting','free_miss','importing'):
+            task['state']=state
+            self.q.store.save(task)
+            self.q.resume_after_login('owner1')
+            self.assertEqual(self.job(),task)
+        task.update(state='waiting',reason='site_http_429')
+        self.q.store.save(task)
+        self.q.resume_after_login('owner1')
+        self.assertEqual(self.job(),task)
+
+    def test_login_wakes_healthy_waiting_poll_but_not_missing_receipt(self):
+        task=self.seed('waiting')
+        task.update(reason='',next_check=self.clock+600)
+        self.q.store.save(task)
+        self.q.resume_after_login('owner1')
+        self.assertEqual(self.job(),task)
+        task['request_id']='REQ123'
+        self.q.store.save(task)
+        self.q.resume_after_login('owner1')
+        self.assertEqual(self.job(),dict(task,next_check=self.clock))
 
     def test_thirty_free_jobs_do_not_expand_concurrency(self):
         self.q.submit(dict(self.command,enable_request=False,dois=[f'10.1234/{i}' for i in range(30)]),None)
@@ -199,6 +247,93 @@ class TasksTests(unittest.TestCase):
         self.assertEqual(self.job()['state'],'complete')
         self.assertEqual(len(self.bridge.items),1)
         self.assertEqual(len(self.bridge.attached),1)
+
+    def test_login_recovery_receives_late_pdf_without_repost_or_duplicate(self):
+        self.seed()
+        self.site.html=detail(files=False)
+        self.tick(); self.tick(300)
+        before=self.job()
+        broken=dict(before,reason='request_login_required',failures=12,next_check=self.clock+3600)
+        self.q.store.save(broken)
+        self.q.resume_after_login('owner1')
+        def receive(store,cache,path,job,meta,settings):
+            pdf=cache/'late.pdf'; make_pdf(pdf)
+            return dict(pdf=str(pdf),metadata=meta)
+        self.site.html=detail(files=True)
+        with patch.object(rd.Requests,'receive',receive):
+            self.tick()
+        after=self.job()
+        self.assertEqual(after['state'],'complete')
+        for key in ('request_id','item_key','reserved','settings','batch_cap','collection'):
+            self.assertEqual(after[key],before[key])
+        self.assertEqual(len(self.bridge.items),1)
+        self.assertEqual(len(self.bridge.attached),1)
+        self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
+        self.assertEqual(list(self.q.stage(after).rglob('*.pdf')),[])
+
+    def test_successful_poll_resets_failure_streak(self):
+        self.seed(); self.site.html=detail(files=False); self.tick()
+        task=self.job(); task.update(failures=12,reason='request_login_required')
+        self.q.store.save(task)
+        self.tick()
+        self.assertEqual(self.job()['failures'],0)
+        self.assertEqual(self.job()['reason'],'')
+
+    def test_acceptance_only_after_managed_receipt_revalidated(self):
+        task=self.seed('complete')
+        task.update(request_id='REQ123',item_key='ITEMKEY1',attachment_key='ATTACH01',
+                    path='/mock-zotero/paper.pdf',pdf=str(self.q.stage(task)/'ablesci-FILE12.pdf'),reserved=32)
+        self.q.store.save(task)
+        self.bridge.verify_receipt=Mock(return_value='a'*64)
+        with patch.object(lt.ra,'confirm',return_value='confirmed') as confirm:
+            self.tick()
+            confirm.assert_called_once()
+            self.bridge.verify_receipt.assert_called_once()
+        self.assertEqual(self.job()['acceptance'],'confirmed')
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['reserved'],32)
+
+    def test_bad_managed_receipt_blocks_acceptance_but_keeps_complete_pdf_state(self):
+        task=self.seed('complete')
+        task.update(request_id='REQ123',item_key='ITEMKEY1',attachment_key='ATTACH01',
+                    pdf=str(self.q.stage(task)/'ablesci-FILE12.pdf'),reserved=32)
+        self.q.store.save(task)
+        self.bridge.verify_receipt=Mock(side_effect=pd.DownloadError('download_identity_failed'))
+        with patch.object(lt.ra,'confirm') as confirm:
+            self.tick();confirm.assert_not_called()
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['acceptance'],'review')
+
+    def test_local_or_metadata_only_never_accepted(self):
+        task=self.seed('awaiting_pdf');task.update(request_id='REQ123',item_key='ITEMKEY1')
+        self.assertFalse(self.q.needs_acceptance(task))
+        task.update(state='complete',mode='local',attachment_key='ATTACH01')
+        self.assertFalse(self.q.needs_acceptance(task))
+
+    def test_confirmed_acceptance_releases_only_pending_acceptance_gate(self):
+        task=self.seed('complete')
+        task.update(request_id='REQ123',item_key='ITEMKEY1',attachment_key='ATTACH01',
+                    path='/mock-zotero/paper.pdf',pdf=str(self.q.stage(task)/'ablesci-FILE12.pdf'),reserved=32)
+        self.q.store.save(task)
+        blocked=dict(task,id='b'*32,doi='10.1234/blocked',state='review',reason='request_pending_acceptance')
+        blocked.pop('request_id')
+        manual=dict(blocked,id='c'*32,doi='10.1234/manual',reason='request_post_uncertain')
+        self.q.store.save(blocked);self.q.store.save(manual)
+        self.bridge.verify_receipt=Mock(return_value='a'*64)
+        with patch.object(lt.ra,'confirm',return_value='confirmed'):
+            self.q.acceptance_step(task,self.site,'owner1',threading.Event())
+        resumed=self.q.store.get(blocked['id'])
+        self.assertEqual(resumed['state'],'free_miss')
+        self.assertEqual(resumed['reserved'],blocked['reserved'])
+        self.assertEqual(resumed['settings'],blocked['settings'])
+        self.assertEqual(self.q.store.get(manual['id']),manual)
+
+    def test_stopping_confirmation_preserves_completed_task(self):
+        task=self.seed('complete');task.update(request_id='REQ123',attachment_key='ATTACH01',acceptance='pending')
+        self.q.store.save(task)
+        self.q.cancel(task['id'],'owner1')
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertFalse(self.q.needs_acceptance(self.job()))
     def test_post_receipt_lost_never_reposts(self):
         self.seed(); self.site.post_error=True; self.tick()
         self.assertEqual(self.job()['state'],'review')

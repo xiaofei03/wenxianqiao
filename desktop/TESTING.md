@@ -36,6 +36,37 @@ Current app not stopped or replaced: user requested waiting for this batch to
 finish. Safe-idle upgrade permission requested because two old closed tasks
 cannot re-enter tracking without the fix. Live closure reasons still unverified.
 
+## 0.2.7 recovery and exact-file acceptance (2026-09-12, staged only)
+
+Verified login wakes existing same-account polling tasks and clears stale auth
+errors without re-posting, resetting reservations, or changing Zotero keys.
+Retryable failures back off 60/120/240/300 seconds, capped at five minutes.
+Healthy post-deadline waiting remains ten minutes; startup resumes pending jobs.
+
+After successful Zotero delivery, re-read exact managed attachment, hash and
+collection before acceptance. Match the recorded download file ID to its exact
+timeline control. POST only type=accept to the observed /assist/file-handle
+contract; no ignore_alert, reject, arbitrary note or guessed target. Persist a
+confirming receipt BEFORE writing. Lost replies only cause GET reconciliation,
+never another POST. Confirm the exact file's accepted badge AND completed request.
+Legacy app-owned completed receipts may be checked; no whole-account batch accept.
+Confirmation has independent bounded retry and preserves the completed PDF state.
+Successful confirmation releases only already-authorized requests blocked by the
+pending-acceptance gate. Unknown submission receipts stay in review.
+
+Final build: `_work/desktop-build/20260912-095018/文献桥.app`, 0.2.7/build32.
+341 tests passed, including one gate-release regression added after packaging
+(test-only, no runtime change). Packaged engine ten cycles,
+24 offscreen native UI scenes including acceptance states, and five durable queue/
+restart/cleanup/MCP checks passed. Acceptance UI image visually reviewed.
+Public website handler read-only inspection confirmed endpoint/fields; no real
+acceptance POST, live Zotero write, credential replay or app replacement occurred.
+Actual authenticated acceptance remains to be verified after authorized install.
+Running installed app remained PID13138 with its original engine PIDs.
+ZIP 13,227,934 bytes, signature and archive integrity passed, no PDFs/databases/
+logs/credentials packaged. SHA256:
+`fe97f250a0452148fb09e2ddf1aa2b2fda2e23ad1a02426407e4a50f2c1e7627`.
+
 ## 0.1.8 request workbench (2026-09-10, staged only)
 
 Implemented in-app personal request fallback independently of scansci-pdf. Reuses

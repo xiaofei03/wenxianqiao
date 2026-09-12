@@ -18,12 +18,15 @@ import assist_bot as bot
 
 import personal_download as pd
 import request_download as rd
+import request_acceptance as ra
 from paper_core import cached_crossref, doi_normalize, validate_pdf
 from zotero_durable import DurableZotero
 
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
 MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
+MAX_RETRY_SECONDS = 300
+LOGIN_ERRORS = {'request_login_required', 'login_required', 'saved_login_expired'}
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
              'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed'}
@@ -104,6 +107,73 @@ class LibraryTasks:
                 task['next_check'] = self.clock()
                 self.store.save(task)
 
+    @staticmethod
+    def needs_acceptance(task):
+        return (task['state'] == 'complete' and task.get('mode') == 'zotero'
+                and task.get('request_id') and task.get('attachment_key')
+                and task.get('auto_accept', True) is True
+                and task.get('acceptance') not in ('confirmed', 'review'))
+
+    def acceptance_step(self, task, site, owner, stop):
+        try:
+            if not site or owner != task['account']:
+                raise pd.DownloadError('request_login_required')
+            # Legacy receipts retain the original app staging path after cleanup.
+            # Never infer a file ID from DOI, title, or website ordering alone.
+            source = Path(task.get('pdf', ''))
+            expected = self.root/'library-staging'/task['id']
+            match = re.fullmatch(r'ablesci-([A-Za-z0-9]{4,20})\.pdf', source.name)
+            file_id = task.get('source_file_id')
+            if not file_id and source.parent == expected and match:
+                file_id = match[1]
+            if not file_id:
+                raise pd.DownloadError('request_acceptance_file_changed')
+            self._binding(task)
+            digest = self.bridge.verify_receipt(task)
+            requests = rd.Requests(self.root/'accounts'/owner/'personal-requests',site,owner,stop)
+            try:
+                task['acceptance'] = ra.confirm(requests,task,file_id,digest)
+            finally:
+                requests.close()
+            task.update(acceptance_reason='', acceptance_failures=0)
+            # Only a confirmed readback releases jobs blocked by this gate.
+            # Their existing request journal still prevents ambiguous re-posts.
+            for blocked in self.store.rows(owner):
+                if (blocked['state'] == 'review' and blocked.get('reason') == 'request_pending_acceptance'
+                        and not blocked.get('request_id')):
+                    blocked.update(state='free_miss',reason='',failures=0,next_check=self.clock())
+                    self.store.save(blocked)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc,(pd.DownloadError,bot.Halt)) else 'request_acceptance_review'
+            retry = reason in LOGIN_ERRORS or reason in RETRYABLE or reason.startswith('site_') or reason in (
+                'request_acceptance_uncertain','zotero_import_pending')
+            task.update(acceptance='pending' if retry else 'review', acceptance_reason=reason)
+            failures=task.get('acceptance_failures',0)+1
+            task.update(acceptance_failures=failures,
+                        acceptance_next_check=self.clock()+min(MAX_RETRY_SECONDS,60*2**min(failures-1,3)))
+        self.store.save(task)
+
+    def resume_after_login(self, owner):
+        """Wake this account's existing polls, not new posts or uncertain writes.
+
+        Keep non-authentication backoff (e.g. rate limiting) intact. Called once
+        after verified login on the owning worker thread; tick performs serial IO.
+        """
+        now = self.clock()
+        for task in self.store.rows(owner):
+            if self.needs_acceptance(task) and task.get('acceptance_reason','') in LOGIN_ERRORS | {''}:
+                task.update(acceptance_next_check=now,acceptance_reason='',acceptance_failures=0)
+                self.store.save(task)
+            if (task['state'] not in ('waiting', 'awaiting_pdf') or not task.get('request_id')
+                    or task.get('reason', '') not in LOGIN_ERRORS | {'', 'request_status_recheck'}):
+                continue
+            task['next_check'] = now
+            if task.get('reason') in LOGIN_ERRORS:
+                task.update(reason='', failures=0)
+            self.store.save(task)
+        self.next_tick = 0
+        self.snapshot(owner)
+
     def stage(self, task):
         if not re.fullmatch(r'[0-9a-f]{32}', task['id']):
             raise pd.DownloadError('task_not_found')
@@ -119,7 +189,7 @@ class LibraryTasks:
         done = sorted((r for r in rows if r['state'] in TERMINAL), key=lambda r:r['created'], reverse=True)[:100]
         visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
                   ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved',
-                   'site_status', 'site_badge') if k in r}
+                   'site_status', 'site_badge', 'acceptance', 'acceptance_reason') if k in r}
                   for r in (active + done)[:100]]
         fingerprint = json.dumps([owner,visible],sort_keys=True)
         if fingerprint != self.last_snapshot:
@@ -182,6 +252,11 @@ class LibraryTasks:
         task = self.store.get(ident)
         if task['account'] != (owner or 'local'):
             raise pd.DownloadError('task_not_found')
+        if task['state'] == 'complete' and self.needs_acceptance(task):
+            task.update(auto_accept=False, acceptance='review', acceptance_reason='request_acceptance_stopped')
+            self.store.save(task)
+            self.snapshot(task['account'])
+            return
         if task['state'] in TERMINAL:
             return
         if ident in self.futures:
@@ -241,7 +316,10 @@ class LibraryTasks:
         validation = validate_pdf(source, task['metadata'])
         if validation['status'] not in ('verified', 'probably_correct'):
             raise pd.DownloadError('download_identity_failed')
-        task.update(state='importing', pdf=str(source))
+        task.update(state='importing', pdf=str(source), source_sha256=validation['sha256'])
+        match = re.fullmatch(r'ablesci-([A-Za-z0-9]{4,20})\.pdf', source.name)
+        if match and task.get('request_id'):
+            task['source_file_id'] = match[1]
         self.store.save(task)
         if task['mode'] == 'zotero':
             self._ensure_metadata(task)
@@ -252,6 +330,8 @@ class LibraryTasks:
             target, _ = pd.save_verified(source, Path(task['destination']), task['doi'], validation['sha256'])
             task['path'] = str(target)
         task.update(state='complete', reason='', pages=validation['pages'])
+        if task['mode'] == 'zotero' and task.get('request_id'):
+            task.update(acceptance='pending', acceptance_next_check=self.clock())
         self.store.save(task)  # Commit destination receipt BEFORE removing staging.
         self._cleanup(task)
 
@@ -308,6 +388,7 @@ class LibraryTasks:
             self._cleanup_partial_transfer(task)
             result = requests.poll_once(self.stage(task), job, task['metadata'], settings)
             task['reserved'] = job['reserved']
+            task.update(failures=0, reason='')
             if result:
                 self._deliver(task, result)
             elif self.clock() >= task['wait_until']:
@@ -347,9 +428,9 @@ class LibraryTasks:
             task['state'] = 'cancelled'
         elif reason == 'request_status_unconfirmed':
             task['next_check'] = self.clock()+min(60, 15 * 2**min(task['failures']-1, 2))
-        elif reason in RETRYABLE or reason.startswith('site_') or reason == 'request_login_required':
+        elif reason in RETRYABLE or reason.startswith('site_') or reason in LOGIN_ERRORS:
             # Keep phase + bounded backoff; no reset of POST/token uncertainty receipts.
-            task['next_check'] = self.clock()+min(3600, 600 * 2**min(task['failures']-1, 3))
+            task['next_check'] = self.clock()+min(MAX_RETRY_SECONDS, 60 * 2**min(task['failures']-1, 3))
             if task['state'] == 'retrieving':
                 task['state'] = 'queued'
         else:
@@ -399,6 +480,16 @@ class LibraryTasks:
             event = threading.Event()
             self.futures[task['id']] = (self.pool.submit(self._lookup, task, event), event)
         # One bounded site step at a safe checkpoint, not a five-minute blocking loop.
+        # Completion confirmation uses its own retry clock and never changes PDF
+        # completion, import keys or budget. All operations stay on this thread.
+        if site and owner and not (stopped and stopped.is_set()):
+            completed = sorted((r for r in self.store.rows(owner) if self.needs_acceptance(r)
+                                and r.get('acceptance_next_check',0) <= self.clock()),
+                               key=lambda r:r.get('acceptance_next_check',0))
+            if completed:
+                self.acceptance_step(completed[0],site,owner,stopped or threading.Event())
+                self.snapshot(owner)
+                return
         for task in eligible:
             if stopped and stopped.is_set():
                 break

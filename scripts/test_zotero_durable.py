@@ -2,11 +2,34 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zotero_durable import DurableZotero
 from personal_download import DownloadError
 
 class DurableTests(unittest.TestCase):
+    def test_acceptance_receipt_requires_exact_attachment_hash_and_collection(self):
+        from test_library_tasks import make_pdf
+        from test_request_download import META
+        pdf=self.root/'paper.pdf';make_pdf(pdf)
+        task=dict(path=str(pdf),metadata=META,item_key='ITEMKEY1',attachment_key='ATTACH01',collection='TESTKEY1')
+        self.client.call.return_value={'data':{'collections':['TESTKEY1']}}
+        self.client.verified_attachment.return_value=dict(path=str(pdf),zotero_attachment='ATTACH01')
+        digest=self.bridge.verify_receipt(task)
+        self.assertEqual(len(digest),64)
+        task['source_sha256']='0'*64
+        with self.assertRaisesRegex(DownloadError,'identity_failed'):self.bridge.verify_receipt(task)
+        task['source_sha256']=digest
+        self.client.verified_attachment.return_value['zotero_attachment']='OTHER001'
+        with self.assertRaisesRegex(DownloadError,'import_pending'):self.bridge.verify_receipt(task)
+        self.client.verified_attachment.return_value['zotero_attachment']='ATTACH01'
+        self.client.call.return_value={'data':{'collections':[]}}
+        with self.assertRaisesRegex(DownloadError,'import_pending'):self.bridge.verify_receipt(task)
+
+    def test_missing_managed_file_blocks_confirmation_before_api(self):
+        with self.assertRaisesRegex(DownloadError,'import_pending'):
+            self.bridge.verify_receipt(dict(path=str(self.root/'absent.pdf')))
+        self.client.call.assert_not_called()
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
         self.token=self.root/'token'; self.token.write_text('a'*64); self.token.chmod(0o600)

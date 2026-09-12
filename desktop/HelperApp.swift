@@ -141,7 +141,11 @@ func reasonLabel(_ value: String) -> String {
     case "invalid_request_options": return "请检查悬赏、积分上限及等待分钟数；上限须不小于悬赏。"
     case "request_login_required": return "请先在主窗口登录科研通，再启用求助。"
     case "request_wait_expired": return "本次等待已到时。原帖保留；再次开始会检查原帖，不重复发布。"
-    case "request_pending_acceptance": return "网站要求先处理此前收到的文件。请在科研通核实并处理后继续；程序不会擅自采纳。"
+    case "request_pending_acceptance": return "网站要求先处理此前文件；已核验并导入 Zotero 的原帖会自动确认，其余需手动核实。"
+    case "request_acceptance_uncertain": return "网站确认回执不明，稍后只核对原帖，不重复提交。"
+    case "request_acceptance_file_changed": return "无法对应原帖文件与已导入附件，请在网站手动核实。"
+    case "request_acceptance_review": return "网站确认条件未满足，请查看原帖；PDF 已导入，不会重复下载。"
+    case "request_acceptance_stopped": return "已停止自动确认，已导入的 PDF 保留。"
     case "request_budget_exceeded": return "本篇累计预留积分将超出上限。请明确调整上限，或关闭高速下载后继续。"
     case "request_insufficient_points": return "当前积分不足，未发帖。请检查网站积分余额。"
     case "request_precheck_review": return "网站预检查未通过，可能要求更高悬赏或确认重复求助。未发帖；请到网站查看要求。"
@@ -1132,7 +1136,7 @@ struct PersonalDownloadView: View {
                     if model.enableRequest {
                         Text("悬赏 \(model.requestReward) · 单篇上限 \(model.requestCap)" + (model.doiCount > 1 || accountModel.aiEnabled ? " · 整批上限 \(model.batchCap) 分" : " 分"))
                             .font(.callout).fixedSize(horizontal:false,vertical:true)
-                        Text("加入即授权限额内发帖与下载；不自动采纳。").font(.caption).foregroundStyle(Theme.muted)
+                        Text("加入即授权限额内发帖与下载；核验并导入 Zotero 后自动确认原帖文件。").font(.caption).foregroundStyle(Theme.muted)
                     } else { Text("仅免费渠道，不发帖、不消耗积分。").font(.callout).foregroundStyle(Theme.muted) }
                 }
                 Spacer(minLength:8)
@@ -1327,6 +1331,11 @@ struct LibraryQueueView: View {
                                          ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对").font(.callout)
                                 }
                                 SelectableDOILine(text:job["doi"] as? String ?? "").frame(height:18)
+                                if let accepted=job["acceptance"] as? String {
+                                    Text(accepted == "confirmed" ? "已导入，网站已确认" : accepted == "pending" ? "已导入，等待网站确认" : "已导入，网站确认需核对")
+                                        .font(.caption).foregroundStyle(Theme.muted)
+                                }
+                                if let reason=job["acceptance_reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
                                 if let reason=job["reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
                                 HStack {
                                     if let key=job["item_key"] as? String { Link("查看 Zotero 条目",destination:URL(string:"zotero://select/library/items/\(key)")!) }
@@ -1335,7 +1344,7 @@ struct LibraryQueueView: View {
                                     if ["review","cancelled"].contains(job["state"] as? String ?? "") {
                                         Button("重新核对") { accountModel.send(["action":"library_retry","task_id":job["id"] as? String ?? ""]) }
                                     }
-                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") {
+                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") || job["acceptance"] as? String == "pending" {
                                         Button("停止跟踪") { accountModel.send(["action":"library_cancel","task_id":job["id"] as? String ?? ""]) }
                                     }
                                 }.font(.caption)
@@ -1590,6 +1599,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if scene == "library-compact" { window.setContentSize(NSSize(width:880,height:660)) }
                 if scene == "library-dark" { window.appearance=NSAppearance(named:.darkAqua) }
                 if scene == "library-wide" { window.setContentSize(NSSize(width:1400,height:800)) }
+                if scene == "library-acceptance" {
+                    personalModel.receive(["type":"library_tasks","tasks":[
+                        ["id":"confirmed","doi":"10.1234/confirmed","title":"示例：已导入且网站确认成功","state":"complete","acceptance":"confirmed","item_key":"ITEMKEY1"],
+                        ["id":"pending","doi":"10.1234/pending","title":"示例：等待核对网站确认回执","state":"complete","acceptance":"pending","acceptance_reason":"request_acceptance_uncertain","item_key":"ITEMKEY2","request_id":"REQ123"]]])
+                }
                 if scene == "library-stress" {
                     window.setContentSize(NSSize(width:1080,height:760))
                     personalModel.receive(["type":"library_tasks","tasks":(0..<30).map { index -> [String:Any] in

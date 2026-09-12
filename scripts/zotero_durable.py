@@ -70,3 +70,21 @@ class DurableZotero:
         if not verified or collection not in item['data'].get('collections', []):
             raise DownloadError('zotero_import_pending')
         return dict(**verified, pages=validation['pages'], validation=validation['status'])
+
+    def verify_receipt(self, task):
+        """Read back exact managed attachment/collection before website acceptance."""
+        file = Path(task['path'])
+        if not file.is_file() or file.is_symlink():
+            raise DownloadError('zotero_import_pending')
+        check = validate_pdf(file, task['metadata'])
+        if check['status'] not in ('verified', 'probably_correct'):
+            raise DownloadError('download_identity_failed')
+        digest = check['sha256']
+        if task.get('source_sha256') and digest != task['source_sha256']:
+            raise DownloadError('download_identity_failed')
+        item = self.client.call('/api/users/0/items/' + task['item_key'])
+        verified = self.client.verified_attachment(item, task['metadata'], digest)
+        if (not verified or verified['zotero_attachment'] != task['attachment_key']
+                or verified['path'] != str(file) or task['collection'] not in item['data'].get('collections', [])):
+            raise DownloadError('zotero_import_pending')
+        return digest

@@ -1,6 +1,6 @@
 """Personal request fallback using the application's in-memory AbleSci session.
 
-Website contract inspected 2026-09-10. No browser, uploads, auto-acceptance,
+Website contract inspected 2026-09-10. No browser, uploads,
 credential persistence, automatic repost or automatic replay of a paid request.
 """
 import json

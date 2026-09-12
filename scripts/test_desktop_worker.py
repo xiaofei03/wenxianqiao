@@ -61,6 +61,31 @@ class DesktopTests(unittest.TestCase):
                 a.close_account()
                 b.close_account()
 
+    def test_verified_login_wakes_queue_without_network_poll(self):
+        with tempfile.TemporaryDirectory() as folder:
+            site=MagicMock()
+            site.call.return_value='<a href="/user/home?id=ME">Account</a>'
+            worker=DesktopWorker(folder,lambda _:None,lambda:site)
+            worker.library=MagicMock()
+            worker.library_retry_at=time.monotonic()+600
+            try:
+                worker.login(dict(username='u',password='p'))
+                worker.library.resume_after_login.assert_called_once_with('ME')
+                worker.library.tick.assert_not_called()
+                self.assertEqual(worker.library_retry_at,0)
+            finally:
+                worker.close_account()
+
+    def test_failed_login_does_not_wake_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            site=MagicMock()
+            site.login.side_effect=bot.Halt('login_or_verification_required')
+            worker=DesktopWorker(folder,lambda _:None,lambda:site)
+            worker.library=MagicMock()
+            with self.assertRaises(bot.Halt):
+                worker.login(dict(username='u',password='p'))
+            worker.library.resume_after_login.assert_not_called()
+
     def test_unknown_upload_is_quarantined_and_new_run_continues(self):
         with tempfile.TemporaryDirectory() as folder:
             worker = DesktopWorker(folder, lambda _: None)

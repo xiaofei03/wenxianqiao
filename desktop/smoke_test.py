@@ -15,6 +15,7 @@ from reportlab.pdfgen import canvas
 parser=argparse.ArgumentParser()
 parser.add_argument('app',type=Path)
 parser.add_argument('--output',required=True,type=Path)
+parser.add_argument('--offscreen-window',action='store_true')
 args=parser.parse_args()
 args.output.mkdir(parents=True,exist_ok=True)
 engine=args.app/'Contents/Resources/engine/helper-engine'
@@ -96,11 +97,12 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','zotero','library','library-compact','library-dark','library-options','library-wide','library-stress','sidebar-hidden','sidebar-wide','logs-expanded','logs-tall'):
+for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','zotero','library','library-compact','library-dark','library-options','library-wide','library-stress','library-acceptance','sidebar-hidden','sidebar-wide','logs-expanded','logs-tall'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()
     run=subprocess.run([str(ui),'--self-test'],env={**env,'HELPER_TEST_DIR':str(folder),'HELPER_TEST_SCENE':scene,
+                       **({'HELPER_TEST_PRESENT':'offscreen'} if args.offscreen_window else {}),
                        'HELPER_TEST_THEME':'dark' if scene in ('dark','request-dark','library-dark') else 'light'},
                        capture_output=True,text=True,timeout=20)
     checks=json.loads((folder/'ui-checks.json').read_text())

@@ -336,6 +336,16 @@ class DesktopWorker:
         self.snapshot()
         self.status('ready')
 
+        # Login succeeds independently of queue recovery. Existing polls resume
+        # at the next serial maintenance checkpoint, without re-posting a DOI.
+        if self.library is not None or (self.root/'library-tasks.sqlite').exists():
+            try:
+                self.library_engine().resume_after_login(owner)
+                self.library_retry_at = 0
+            except Exception:
+                self.library_retry_at = time.monotonic()+60
+                self.emit('library_error', scope='request', reason='task_queue_failed')
+
         if command.get('remember_login') is True:
             self.export_session()
 
