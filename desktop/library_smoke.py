@@ -62,7 +62,9 @@ for run in range(2):
         raise TimeoutError('missing_event')
     try:
         until(lambda e:e['type']=='idle')
-        send(dict(action='configure',SCANSCI_EMAIL='fixture@example.org'))
+        send(dict(action='configure',SCANSCI_EMAIL='fixture@example.org',CORE_API_KEY='CORE_TEST_SECRET_NEVER_LOG'))
+        until(lambda e:e['type']=='configured')
+        checks['packaged_core_configuration']=True
         event=until(lambda e:e['type']=='library_tasks' and any(r['state']=='complete' for r in e['tasks']))
         checks['durable_complete_'+str(run)]=True
         send(dict(action='shutdown'))
@@ -82,6 +84,8 @@ mcp=subprocess.run([str(engine),'mcp',str(root/'unconnected.sock')],input=''.joi
 replies=[json.loads(line) for line in mcp.stdout.splitlines()]
 assert mcp.returncode==0 and len(replies)==2 and len(replies[1]['result']['tools'])==5
 checks['packaged_mcp_stdio']=True
+assert all('CORE_TEST_SECRET_NEVER_LOG' not in p.read_text() for p in root.rglob('*.log'))
+checks['core_key_not_logged']=True
 report=dict(checks=checks,live_site_writes=0,live_zotero_writes=0)
 (root/'report.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report))

@@ -26,7 +26,8 @@ import urllib.request as request
 
 CONFIG = Path.home() / '.config/ablesci-helper/config.json'
 ENV = {'email': 'SCANSCI_EMAIL', 'openalex_api_key': 'OPENALEX_API_KEY',
-       'elsevier_api_key': 'ELSEVIER_API_KEY', 'elsevier_insttoken': 'ELSEVIER_INSTTOKEN'}
+       'elsevier_api_key': 'ELSEVIER_API_KEY', 'elsevier_insttoken': 'ELSEVIER_INSTTOKEN',
+       'core_api_key': 'CORE_API_KEY'}
 SECRET_HEADERS = ('X-els-apikey', 'X-els-insttoken', 'Authorization')
 
 
@@ -73,10 +74,12 @@ def public_url(url):
 
 
 class SafeRedirect(request.HTTPRedirectHandler):
-    def __init__(self, allowed_hosts=None):
+    def __init__(self, allowed_hosts=None, on_response=None):
         self.allowed_hosts = allowed_hosts
+        self.on_response = on_response
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.on_response: self.on_response(req.full_url,code,headers)
         public_url(newurl)
         if self.allowed_hosts is not None: source_url(newurl, self.allowed_hosts)
         result = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -96,15 +99,16 @@ def source_url(url, allowed_hosts):
         raise ValueError('source_url_not_allowed')
 
 
-def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None):
+def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None, on_response=None):
     public_url(url)
     if allowed_hosts is not None: source_url(url, allowed_hosts)
     remaining = deadline - time.monotonic()
     if remaining <= 0: raise TimeoutError('lookup_deadline')
     req = request.Request(url, headers={'User-Agent': 'ScansciPDF/0.2 (personal research)', **headers})
-    handlers = [SafeRedirect(allowed_hosts)]
+    handlers = [SafeRedirect(allowed_hosts,on_response)]
     if context is not None: handlers.append(request.HTTPSHandler(context=context))
     with request.build_opener(*handlers).open(req, timeout=min(timeout, remaining)) as r:
+        if on_response: on_response(r.geturl(),r.status,r.headers)
         if 'Range' in headers:
             wanted = re.fullmatch(r'bytes=(\d+)-(\d+)', headers['Range'])
             actual = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', r.headers.get('Content-Range', ''))
@@ -132,9 +136,9 @@ def tls_record_failure(error):
             'record layer failure' in str(cause).lower())
 
 
-def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None):
+def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None, on_response=None):
     try:
-        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts)
+        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts,on_response=on_response)
     except (ssl.SSLError, urllib.error.URLError) as error:
         if not tls_record_failure(error) or time.monotonic() >= deadline: raise
         # Narrow per-request compatibility retry, no global TLS/proxy/CA change.
@@ -145,7 +149,7 @@ def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=N
         if transport_events is not None:
             transport_events.append(dict(status='tls12_retry', reason='tls_record_error'))
         # Discard any partial bytes. Same deadline/limits and safe redirect handler.
-        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts)
+        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts,on_response=on_response)
 
 
 def identity(value):
@@ -172,6 +176,10 @@ class FreeSources:
         self.challenge_hosts = set()
         from lookup_state import configured_state
         self.shared = configured_state()
+        self.core_state = self.shared
+        if self.config.get('core_api_key') and self.core_state is None:
+            from lookup_state import LookupState
+            self.core_state = LookupState(self.root.parent/'core-coordination')
 
     def fetch(self, source, url, headers, deadline, events, pdf=False):
         host = urlparse.urlsplit(url).hostname or ''
@@ -188,15 +196,21 @@ class FreeSources:
             events.append(dict(source=source, status='deadline')); return None
         transport_events = []
         lease = None
+        core_api = source == 'core' and host == 'api.core.ac.uk'
+        coordinator = self.core_state if core_api else self.shared
         try:
-            if self.shared:
+            if coordinator:
                 # Share host admission across short-lived lookup subprocesses.
                 # Busy providers yield quickly to other sources, not an 8s queue.
-                lease, reason = self.shared.admit(host, lease_seconds=max(30,deadline-time.monotonic()+5))
-                admission_end = min(deadline, start+2)
-                while reason == 'shared_host_busy' and time.monotonic() < admission_end:
+                def admit():
+                    duration=max(30,deadline-time.monotonic()+5)
+                    return (coordinator.admit_core(self.config['core_api_key'],duration) if core_api
+                            else coordinator.admit(host,lease_seconds=duration))
+                lease, reason = admit()
+                admission_end = min(deadline, start+(8 if core_api and pdf else 2))
+                while reason in ('shared_host_busy','core_rate_deferred') and time.monotonic() < admission_end:
                     time.sleep(min(.1,max(0,admission_end-time.monotonic())))
-                    lease, reason = self.shared.admit(host, lease_seconds=max(30,deadline-time.monotonic()+5))
+                    lease, reason = admit()
                 if reason:
                     events.append(dict(source=source, status=reason, host=host))
                     return None
@@ -204,13 +218,21 @@ class FreeSources:
             if source.startswith('pmc_cloud'):
                 restricted = {'pmc-oa-opendata.s3.amazonaws.com'}
                 source_url(url, restricted)
+            options={}
+            if core_api:
+                def observe(response_url,status,response_headers):
+                    if urlparse.urlsplit(response_url).hostname == 'api.core.ac.uk':
+                        coordinator.observe_core(self.config['core_api_key'],status,response_headers)
+                options['on_response']=observe
             data, final = download_bytes(url, headers, deadline, 60*1024*1024 if pdf else 4*1024*1024,
-                                         transport_events=transport_events, allowed_hosts=restricted)
+                                         transport_events=transport_events, allowed_hosts=restricted,**options)
             events.append(dict(source=source, status='received', host=host, bytes=len(data),
                                seconds=round(time.monotonic()-start, 3), phase='pdf' if pdf else 'discovery'))
             return data, final
         except Exception as e:
             code = getattr(e, 'code', None)
+            if core_api and code:
+                coordinator.observe_core(self.config['core_api_key'],code,getattr(e,'headers',{}) or {})
             reason = ({400:'bad_request', 401:'authentication_required', 403:'access_denied', 404:'not_found',
                        429:'rate_limited'}.get(code) or
                       ('server_error' if code and code >= 500 else
@@ -236,7 +258,7 @@ class FreeSources:
                     self.shared.cooldown(host, 300)
                     if final_host:
                         self.shared.cooldown(final_host, 300)
-            if code in (401, 429, 503):
+            if code in (401, 429, 503) and not core_api:
                 raw = e.headers.get('Retry-After', '') if getattr(e, 'headers', None) else ''
                 from lookup_state import retry_delay
                 delay = retry_delay(raw)
@@ -267,9 +289,12 @@ class FreeSources:
             events.extend(dict(source=source, host=host, **event) for event in transport_events)
             semaphore.release()
             if lease:
-                self.shared.release(lease)
+                coordinator.release(lease)
 
     def provider(self, source, meta, deadline):
+        if source == 'core':
+            from core_api import search_candidates
+            return search_candidates(self.fetch,meta,self.config.get('core_api_key',''),deadline)
         events, candidates = [], []
         doi = meta['doi']; cfg = self.config
         quoted = urlparse.quote(doi, safe='')
@@ -322,6 +347,8 @@ class FreeSources:
         return candidates, events
 
     def cached_provider(self, source, meta, deadline):
+        if source == 'core':
+            return self.cached_core(meta,deadline)
         key = 'candidates-v1:'+source+':'+meta['doi']
         if self.shared:
             cached = self.shared.get(key)
@@ -337,6 +364,35 @@ class FreeSources:
         if self.shared and any(e.get('status')=='candidates' for e in events) and len(safe)==len(found):
             self.shared.put(key,dict(doi=meta['doi'],candidates=safe[:64]),86400 if safe else 900)
         return found, events
+
+    def cached_core(self,meta,deadline):
+        if not self.config.get('core_api_key'): return self.provider('core',meta,deadline)
+        state=self.core_state
+        from paper_core import norm
+        cache_key='core-candidates-v2:'+meta['doi']+':'+norm(meta['title'])
+        def cached():
+            value=state.get(cache_key)
+            if value and value.get('doi')==meta['doi']:
+                return value['candidates'],[dict(source='core',status='candidate_cache_hit'),
+                         dict(source='core',status='candidates',count=len(value['candidates']))]
+        hit=cached()
+        if hit: return hit
+        token=state.claim(cache_key,15)
+        if not token:
+            end=min(deadline,time.monotonic()+2)
+            while time.monotonic()<end:
+                time.sleep(.05)
+                hit=cached()
+                if hit:return hit
+            return [],[dict(source='core',status='core_query_in_progress')]
+        try:
+            hit=cached()
+            if hit:return hit
+            found,events=self.provider('core',meta,deadline)
+            if any(e.get('status')=='candidates' for e in events):
+                state.put(cache_key,dict(doi=meta['doi'],candidates=found),86400 if found else 900)
+            return found,events
+        finally:state.release(token)
 
     def acquire(self, meta):
         from paper_core import validate_pdf
@@ -378,10 +434,12 @@ class FreeSources:
         candidates.sort(key=lambda c: c['version'] != 'publishedVersion')
         for source in sorted({c['source'] for c in candidates}):
             events.append(dict(source=source, status='candidates', count=sum(c['source']==source for c in candidates)))
-        discovery_pool = ThreadPoolExecutor(max_workers=4)
+        sources=['unpaywall','openalex','publisher_metadata','semantic_scholar']
+        if self.config.get('core_api_key'):sources.append('core')
+        discovery_pool = ThreadPoolExecutor(max_workers=len(sources))
         discovery_deadline = min(deadline, time.monotonic()+8)
         discovery_jobs = {discovery_pool.submit(self.cached_provider, source, meta, discovery_deadline)
-                          for source in ('unpaywall','openalex','publisher_metadata','semantic_scholar')}
+                          for source in sources}
         winner = []
         cancelled = threading.Event()
         def attempt(c):
@@ -389,6 +447,9 @@ class FreeSources:
                 return None
             url = c['url']
             headers = {'Accept':'application/pdf'}
+            if c['source']=='core' and urlparse.urlsplit(url).hostname=='api.core.ac.uk':
+                from core_api import api_headers
+                headers.update(api_headers(url,self.config['core_api_key'],pdf=True))
             if c['source'] == 'elsevier_api':
                 source_url(url, {'api.elsevier.com'})
                 headers['X-ELS-APIKey'] = self.config['elsevier_api_key']
@@ -397,7 +458,8 @@ class FreeSources:
                 from pmc_cloud import download_pdf
                 result = download_pdf(self, c, deadline, events)
             else:
-                result = self.fetch(c['source'], url, headers, min(deadline, time.monotonic()+12), events, pdf=True)
+                budget=25 if c['source']=='core' and urlparse.urlsplit(url).hostname=='api.core.ac.uk' else 12
+                result = self.fetch(c['source'], url, headers, min(deadline, time.monotonic()+budget), events, pdf=True)
             if not result: return None
             data, final = result
             if cancelled.is_set():
@@ -425,6 +487,7 @@ class FreeSources:
                     winner.append(result)
             return result
         seen, downloads, visited_pmc = set(), set(), set()
+        download_urls={}; finished_urls=set(); core_backups=[]
         queue = deque(candidates)
         pool = ThreadPoolExecutor(max_workers=2)
         def expand_pmc(candidate):
@@ -434,8 +497,13 @@ class FreeSources:
             return found, records
         try:
             while time.monotonic() < deadline:
+                for backup in list(core_backups):
+                    if set(backup.get('fallback_after',[]))<=finished_urls:
+                        queue.append(backup);core_backups.remove(backup)
                 while queue and len(downloads) < 2 and len(seen) < 12:
                     c = queue.popleft()
+                    if c.get('fallback_only') and not set(c.get('fallback_after',[]))<=finished_urls:
+                        core_backups.append(c);continue
                     if c.get('source') == 'pmc_cloud' and 'url' not in c:
                         if c['pmcid'] not in visited_pmc:
                             visited_pmc.add(c['pmcid'])
@@ -445,7 +513,8 @@ class FreeSources:
                     except ValueError: continue
                     if url in seen: continue
                     seen.add(url)
-                    downloads.add(pool.submit(attempt, c))
+                    future=pool.submit(attempt,c)
+                    downloads.add(future);download_urls[future]=url
                 active = downloads | discovery_jobs
                 if not active:
                     break
@@ -453,6 +522,7 @@ class FreeSources:
                 # Consume completed downloads first; discovery never delays a winner.
                 for future in done & downloads:
                     downloads.remove(future)
+                    finished_urls.add(download_urls.pop(future))
                     try:
                         result = future.result()
                     except Exception as error:

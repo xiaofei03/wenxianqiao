@@ -633,10 +633,13 @@ class DesktopWorker:
             email = command.get('SCANSCI_EMAIL', '')
             if email and (not isinstance(email, str) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email)):
                 raise bot.Halt('invalid_contact_email')
-            for key in ('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'SCANSCI_EMAIL'):
+            keys=('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'CORE_API_KEY', 'SCANSCI_EMAIL')
+            for key in keys:
                 value = command.get(key, '')
-                if not isinstance(value, str) or len(value) > 2048 or '\n' in value:
+                if not isinstance(value, str) or len(value) > 2048 or '\n' in value or '\r' in value:
                     raise bot.Halt('invalid_provider_configuration')
+            for key in keys:
+                value = command.get(key, '')
                 if value:
                     os.environ[key] = value
                 else:

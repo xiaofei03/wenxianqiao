@@ -1,6 +1,6 @@
 """CORE v3 candidate adapter. No credentials, full text or signed URLs are logged.
 
-Experimental: not enabled in the desktop scheduler. CORE access is not permission
+CORE access is not permission
 to redistribute a paper. The caller must retain PDF identity/version/license gates.
 """
 import json
@@ -97,8 +97,10 @@ def parse_outputs(payload, meta):
         direct = row.get('downloadUrl') or row.get('download_url')
         sources = row.get('sourceFulltextUrls') or row.get('source_fulltext_urls') or []
         if not isinstance(sources, list): sources = []
+        dependencies=[]
         for url, explicit in [(direct,True)] + [(u,False) for u in sources[:20]]:
             url = _original_pdf(url,explicit)
+            if url: dependencies.append(url)
             if url and url not in seen:
                 seen.add(url)
                 originals.append(dict(source='core',url=url,version='unknown',fallback_only=False))
@@ -112,7 +114,8 @@ def parse_outputs(payload, meta):
                     url = API+'/v3/outputs/'+identifier+'/download'
                     if url not in seen:
                         seen.add(url)
-                        backups.append(dict(source='core',url=url,version='unknown',fallback_only=True))
+                        backups.append(dict(source='core',url=url,version='unknown',fallback_only=True,
+                                            fallback_after=sorted(set(dependencies))))
             except (ValueError,TypeError):
                 pass
     return (originals+backups)[:12], {'matched_records':matched,'original_candidates':len(originals),
@@ -132,6 +135,8 @@ def search_candidates(fetch, meta, key, deadline):
         return [], events
     try:
         found, stats = parse_outputs(json.loads(result[0]),meta)
+        if stats['returned_records'] and not stats['matched_records']:
+            raise ValueError('core_identity_mismatch')
         events.append(dict(source='core',status='candidates',count=len(found),**stats))
         return found, events
     except (ValueError,TypeError,KeyError):

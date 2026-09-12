@@ -26,12 +26,15 @@ def summarize(events):
     promising = any(e.get('status') == 'parts_checkpoint' and e.get('completed', 0)>0 for e in events)
     promising |= any(e.get('status') == 'timeout' and e.get('phase') == 'pdf' for e in events)
     transient = any(e.get('status') in ('rate_limited','server_error','timeout','host_cooldown',
-                    'shared_host_cooldown','shared_host_busy','network_or_format_error') for e in events)
+                    'shared_host_cooldown','shared_host_busy','network_or_format_error',
+                    'core_rate_deferred','core_quota_cooldown','core_query_in_progress') for e in events)
     return dict(channels=list(sources.values()), slow_eligible=promising, transient_failure=transient)
 
 def describe(summary):
+    labels={'core_rate_deferred':'CORE频率控制，稍后重查','core_quota_cooldown':'CORE配额冷却',
+            'core_query_in_progress':'复用中的CORE查询尚未返回'}
     return '; '.join('%s: 候选%s %s%s%s' % (r['source'],r['candidates'],
-        ','.join(r['statuses']), ' HTTP '+','.join(map(str,r['http'])) if r['http'] else '',
+        ','.join(labels.get(s,s) for s in r['statuses']), ' HTTP '+','.join(map(str,r['http'])) if r['http'] else '',
         ' 核验:'+r['validation'] if r.get('validation') else '')
         for r in summary.get('channels', []))[:1200]
 

@@ -23,7 +23,7 @@ subprocess.run([python, '-m', 'PyInstaller', '--onedir', '--name', 'helper-engin
     '--distpath', str(build / 'dist'), '--workpath', str(build / 'work'),
     '--specpath', str(build), '--paths', str(root / 'scripts'),
     '--exclude-module', 'PIL',
-    '--collect-all', 'pypdf', '--hidden-import', 'free_sources', '--hidden-import', 'rights',
+    '--collect-all', 'pypdf', '--hidden-import', 'free_sources', '--hidden-import', 'core_api', '--hidden-import', 'rights',
     '--hidden-import', 'paper_core', str(root / 'scripts' / 'desktop_worker.py')], check=True)
 app = build / '文献桥.app'
 contents = app / 'Contents'
@@ -37,8 +37,8 @@ subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-m
     '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='38',
-    CFBundleShortVersionString='0.2.13', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='39',
+    CFBundleShortVersionString='0.2.14', CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')
