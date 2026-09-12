@@ -121,6 +121,9 @@ class Scheduler:
                 cursor = getattr(self.site, 'waiting_next', None)
                 self.cursor = cursor if isinstance(cursor, str) else None
                 self.page = 1
+            # One website read per tick: let newly completed PDFs be handled
+            # before reading history as well.
+            return
         if history and now - self.history_at >= 120:
             # Resume a bounded number of saved read-only failures as old work.
             self.add(self.ledger.candidates([], self.live, 20), 'old')
@@ -175,6 +178,8 @@ class Scheduler:
         state = artifact['status']
         # Never cache identity/rights decisions as positive upload permission.
         ttl = 300 if state in ('metadata_lookup_failed', 'lookup_failed', 'lookup_timeout') else 21600
+        if artifact.get('diagnostics',{}).get('transient_failure'):
+            ttl = 300
         if state not in ('no_verified_pdf', 'metadata_lookup_failed', 'lookup_failed', 'lookup_timeout'):
             return
         self.negative[doi.lower()] = (self.clock() + ttl, {'status': state, 'reason': artifact.get('reason', '')})

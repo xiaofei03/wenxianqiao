@@ -55,6 +55,9 @@ class SchedulingTests(unittest.TestCase):
         self.site.call.return_value = '<a href="/assist/index?status=waiting&amp;page=3">3</a>'
         with patch('assist_bot.scan_filtered', side_effect=scan) as fetch:
             self.s.tick(history=True)
+            self.assertEqual(self.s.page, 1)
+            self.site.call.assert_not_called()
+            self.s.tick(history=True)
             self.assertEqual(self.s.page, 2)
             self.clock[0] = 29
             self.s.tick(history=True)
@@ -64,6 +67,7 @@ class SchedulingTests(unittest.TestCase):
             self.s.tick()
             self.assertEqual(fetch.call_count, 2)
             self.clock[0] = 120
+            self.s.tick(history=True)
             self.s.tick(history=True)
             self.assertEqual(self.site.call.call_args.args[0], '/assist/index?status=waiting&page=3')
 

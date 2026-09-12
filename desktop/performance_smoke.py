@@ -18,7 +18,10 @@ parser=argparse.ArgumentParser()
 parser.add_argument('app',type=Path)
 parser.add_argument('--output',required=True,type=Path)
 args=parser.parse_args()
-root=args.output.resolve(); root.mkdir(parents=True,exist_ok=True)
+root=args.output.resolve()
+if len(os.fsencode(root/'control.sock')) >= 104:
+    parser.error('Choose a shorter --output directory: macOS Unix socket path limit is 103 bytes.')
+root.mkdir(parents=True,exist_ok=True)
 store=Store(root)
 for i in range(1000):
     store.save(dict(id=f'{i:032x}',account='local',doi=f'10.1234/latency-{i}',

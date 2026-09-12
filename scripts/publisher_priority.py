@@ -4,7 +4,10 @@ import re
 import time
 
 def publisher_key(value):
-    return re.sub(r'\s+', ' ', str(value or '').strip().lower())[:120]
+    key = re.sub(r'\s+', ' ', str(value or '').strip().lower())[:120]
+    if key in ('doi', 'unknown', 'none') or '精准应助' in key or '该求助拥有' in key:
+        return ''
+    return key
 
 def priority_weight(row):
     """Small, sample-shrunk signal, not a promised probability or hard ranking."""
@@ -36,4 +39,4 @@ class PublisherStats:
         rows=self.db.execute('SELECT publisher,COUNT(*),SUM(pdf_ok),SUM(uploaded),AVG(seconds) FROM publisher_trials GROUP BY publisher').fetchall()
         return {p:dict(samples=n,pdf_success=ok,uploaded=up,pdf_rate=ok/n,
                       mean_seconds=round(seconds,2),lower95=lower_bound(ok,n),
-                      high_confidence=n>=30 and lower_bound(ok,n)>=.9) for p,n,ok,up,seconds in rows}
+                      high_confidence=n>=30 and lower_bound(ok,n)>=.9) for p,n,ok,up,seconds in rows if publisher_key(p)}

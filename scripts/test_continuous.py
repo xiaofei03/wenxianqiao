@@ -30,13 +30,12 @@ class ContinuousTests(unittest.TestCase):
             lookup_workers=workers,allow_upload=live,lookup_seconds=25,own_user_id='ME',
             upload_host=[],max_daily_uploads=100,max_total_attempts=100,continue_uncertain=True)
 
-    def test_refill_before_slow_peer_and_before_upload(self):
+    def test_ready_upload_before_refill_without_waiting_for_slow_peer(self):
         third_started = threading.Event()
         slow_released = threading.Event()
         self.s.add([{'id':'C'}],'new')
         def lookup(root,doi,*_):
             if doi.endswith('/A'):
-                if not third_started.wait(2): raise AssertionError('batch barrier')
                 slow_released.wait(2)
             elif doi.endswith('/B'):
                 time.sleep(.03)
@@ -45,7 +44,7 @@ class ContinuousTests(unittest.TestCase):
             return dict(status='ready',doi=doi)
         def upload(site,ledger,item,*_):
             if item['id']=='B':
-                self.assertTrue(third_started.wait(2), 'refill must precede upload')
+                self.assertFalse(third_started.is_set(), 'ready delivery must precede refill')
                 slow_released.set()
             ledger.save(item['id'],'uploaded',{})
         with patch('assist_bot.lookup_child',side_effect=lookup), patch('assist_bot.upload',side_effect=upload):

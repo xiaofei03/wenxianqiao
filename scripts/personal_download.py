@@ -41,12 +41,21 @@ def lookup(root, doi, stop, seconds=90, mode='personal-resolve'):
         args.append(str(Path(__file__).with_name('desktop_worker.py')))
     args += [mode, str(root), doi]
     # Output never contains credentials, signed URLs or raw server exceptions.
+    from lookup_protocol import child_environment, read_result, release_child_slots
+    env, result_path = child_environment(root)
     with tempfile.TemporaryFile() as output:
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
-                                 stderr=subprocess.DEVNULL)
+                                 stderr=subprocess.DEVNULL, env=env)
         deadline = time.monotonic() + seconds
         try:
             while child.poll() is None:
+                result = read_result(result_path)
+                if result is not None:
+                    if stop.is_set():
+                        raise DownloadError('download_cancelled')
+                    if result.get('error'):
+                        raise DownloadError(result['error'])
+                    return result
                 if stop.wait(.1):
                     raise DownloadError('download_cancelled')
                 if time.monotonic() >= deadline:
@@ -64,6 +73,8 @@ def lookup(root, doi, stop, seconds=90, mode='personal-resolve'):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=2)
+            release_child_slots(env,result_path)
+            result_path.unlink(missing_ok=True)
 
 
 def rename_exclusive(source, target):
@@ -151,7 +162,9 @@ def cli(args, metadata_only=False):
     try:
         result = (dict(metadata=parallel_metadata(doi_normalize(args[1]))) if metadata_only
                   else resolve(Path(args[0]), doi_normalize(args[1])))
-        print(json.dumps(result))
+        from lookup_protocol import publish
+        publish(result)
+        print(json.dumps(result), flush=True)
         return 0
     except Exception as exc:
         reason = str(exc) if isinstance(exc, DownloadError) else 'lookup_failed'

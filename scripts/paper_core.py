@@ -27,11 +27,31 @@ def doi_normalize(value):
 def http(url, body=None, headers=None, timeout=30):
     req = urllib.request.Request(url, data=body, headers={
         'User-Agent': 'ResearchPDFPipeline/0.1 (personal research)', **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as res:
-        data = res.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise ValueError('response exceeds 60 MB limit')
-        return data, res.geturl(), res.status
+    from lookup_state import configured_state, retry_delay
+    shared = configured_state() if body is None else None
+    host = urllib.parse.urlsplit(url).hostname
+    lease = None
+    if shared:
+        end=time.monotonic()+min(1,timeout)
+        lease,reason=shared.admit(host,timeout+5)
+        while reason=='shared_host_busy' and time.monotonic()<end:
+            time.sleep(.05)
+            lease,reason=shared.admit(host,timeout+5)
+        if reason:
+            raise TimeoutError(reason)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            data = res.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError('response exceeds 60 MB limit')
+            return data, res.geturl(), res.status
+    except Exception as error:
+        if shared and getattr(error,'code',None) in (401,429,503):
+            shared.cooldown(host,retry_delay(error.headers.get('Retry-After','') if error.headers else ''))
+        raise
+    finally:
+        if lease:
+            shared.release(lease)
 
 def remote_json(url):
     return json.loads(http(url, timeout=8)[0])
@@ -103,7 +123,10 @@ def fallback_metadata(doi, first_error, only=None):
                         issue=container.get('issue') or biblio.get('issue') or '',
                         publisher=publisher, year=year, date=str(m.get('publication_date') or year), url=landing,
                         page_range=str(first)+('-'+str(last) if last and last != first else ''), metadata_schema=2,
-                        metadata_source=source, resource_type=kind, links=[], licenses=[],
+                        metadata_source=source, resource_type=kind,
+                        links=[{'URL':loc['pdf_url'],'content-type':'application/pdf','source':'openalex'}
+                               for loc in (m.get('locations') or []) if source=='OpenAlex' and loc
+                               and loc.get('is_oa') and isinstance(loc.get('pdf_url'),str)], licenses=[],
                         metadata_failures=failures)
         except Exception as error:
             failures.append(dict(source=source, error=type(error).__name__, http_status=getattr(error,'code',None)))
@@ -134,10 +157,37 @@ def parallel_metadata(doi):
     primary['metadata_conflicts'] = conflicts
     primary['metadata_failures'] = failures
     primary['metadata_checked_sources'] = list(records)
+    # Only agreement permits enrichment. Never override authoritative populated
+    # fields, DOI, title, type or licenses with a secondary source.
+    enriched = {}
+    for source in ('DataCite','OpenAlex'):
+        other = records.get(source)
+        if not other or other is primary or source in conflicts or other.get('doi') != doi:
+            continue
+        for field in ('creators','authors','journal','volume','issue','page_range','issn'):
+            if not primary.get(field) and other.get(field):
+                primary[field] = other[field]
+                enriched[field] = source
+        links = primary.setdefault('links',[])
+        known = {link.get('URL') for link in links}
+        for link in other.get('links',[]):
+            if link.get('URL') not in known:
+                links.append(link)
+                known.add(link.get('URL'))
+    primary['metadata_enriched_fields'] = enriched
     return primary
 
 def cached_crossref(root, doi, ttl=86400):
     """Reuse only DOI-matching recent metadata; failed queries are never cached."""
+    from lookup_state import configured_state
+    shared = configured_state()
+    if shared:
+        entry = shared.get('metadata-v3:'+doi)
+        if (entry and entry.get('doi')==doi and entry.get('metadata_schema')==2
+                and entry.get('metadata_source') in ('Crossref','DataCite','OpenAlex')
+                and isinstance(entry.get('title'),str) and entry['title'].strip()
+                and isinstance(entry.get('licenses'),list)):
+            return entry, True
     folder=Path(root)/'metadata-cache'
     path=folder/(hashlib.sha256(doi.encode()).hexdigest()+'.json')
     try:
@@ -155,6 +205,20 @@ def cached_crossref(root, doi, ttl=86400):
             meta=crossref(doi)
         except Exception as error:
             meta=fallback_metadata(doi, error)
+    if shared:
+        # Public bibliographic fields only. Signed/parameterized download URLs
+        # are deliberately not reused across tasks or persisted in this cache.
+        public = {k:v for k,v in meta.items() if k in (
+            'doi','title','authors','creators','journal','publisher','year','url','page_range',
+            'volume','issue','article_number','issn','date','metadata_schema','metadata_source',
+            'licenses','resource_type','metadata_conflicts','metadata_checked_sources','metadata_enriched_fields')}
+        public['links'] = [link for link in meta.get('links',[]) if isinstance(link.get('URL'),str)
+                           and not urllib.parse.urlsplit(link['URL']).query]
+        if public.get('url'):
+            parts=urllib.parse.urlsplit(public['url'])
+            public['url']=urllib.parse.urlunsplit(parts._replace(query='',fragment=''))
+        shared.put('metadata-v3:'+doi,public,ttl)
+        return meta, False
     # Process-safe atomic publication; metadata contains no API keys or sessions.
     folder.mkdir(parents=True,exist_ok=True,mode=0o700)
     temp=folder/(path.name+'.'+uuid.uuid4().hex+'.tmp')

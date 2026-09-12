@@ -6,7 +6,8 @@ Network deadlines are cooperative: DNS/one blocking socket read may overrun them
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from collections import deque
 import getpass
 import hashlib
 from html.parser import HTMLParser
@@ -156,18 +157,21 @@ class MetaTags(HTMLParser):
         super().__init__(); self.values = {}
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == 'meta': self.values[a.get('name', '').lower()] = a.get('content', '')
+        if tag == 'meta': self.values[(a.get('name') or a.get('property') or '').lower()] = a.get('content', '')
 
 
 class FreeSources:
-    def __init__(self, root, config=None, seconds=75):
+    def __init__(self, root, config=None, seconds=75, require_verified=False):
         self.root = Path(root) / 'free_sources'
         self.root.mkdir(parents=True, exist_ok=True)
         self.config = settings() if config is None else {k: config.get(k, '') for k in ENV}
         self.seconds = seconds
+        self.require_verified = require_verified
         self.lock = threading.Lock()
         self.host_locks, self.cooldowns = {}, {}
         self.challenge_hosts = set()
+        from lookup_state import configured_state
+        self.shared = configured_state()
 
     def fetch(self, source, url, headers, deadline, events, pdf=False):
         host = urlparse.urlsplit(url).hostname or ''
@@ -183,7 +187,19 @@ class FreeSources:
         if not semaphore.acquire(timeout=max(0, deadline-start)):
             events.append(dict(source=source, status='deadline')); return None
         transport_events = []
+        lease = None
         try:
+            if self.shared:
+                # Share host admission across short-lived lookup subprocesses.
+                # Busy providers yield quickly to other sources, not an 8s queue.
+                lease, reason = self.shared.admit(host, lease_seconds=max(30,deadline-time.monotonic()+5))
+                admission_end = min(deadline, start+2)
+                while reason == 'shared_host_busy' and time.monotonic() < admission_end:
+                    time.sleep(min(.1,max(0,admission_end-time.monotonic())))
+                    lease, reason = self.shared.admit(host, lease_seconds=max(30,deadline-time.monotonic()+5))
+                if reason:
+                    events.append(dict(source=source, status=reason, host=host))
+                    return None
             restricted = None
             if source.startswith('pmc_cloud'):
                 restricted = {'pmc-oa-opendata.s3.amazonaws.com'}
@@ -216,10 +232,17 @@ class FreeSources:
                     final_host = urlparse.urlsplit(e.geturl()).hostname
                     if final_host: self.challenge_hosts.add(final_host)
                 detail['action'] = 'use_other_source_or_user_verification'
+                if self.shared:
+                    self.shared.cooldown(host, 300)
+                    if final_host:
+                        self.shared.cooldown(final_host, 300)
             if code in (401, 429, 503):
                 raw = e.headers.get('Retry-After', '') if getattr(e, 'headers', None) else ''
-                delay = min(300, max(15, int(raw))) if raw.isdigit() else 60
+                from lookup_state import retry_delay
+                delay = retry_delay(raw)
                 with self.lock: self.cooldowns[host] = time.monotonic()+delay
+                if self.shared:
+                    self.shared.cooldown(host, delay)
             if source == 'elsevier_api' and isinstance(e, urllib.error.HTTPError):
                 try:
                     raw = e.read(8192)
@@ -243,6 +266,8 @@ class FreeSources:
         finally:
             events.extend(dict(source=source, host=host, **event) for event in transport_events)
             semaphore.release()
+            if lease:
+                self.shared.release(lease)
 
     def provider(self, source, meta, deadline):
         events, candidates = [], []
@@ -296,6 +321,23 @@ class FreeSources:
             events.append(dict(source=source, status='invalid_metadata_or_identity'))
         return candidates, events
 
+    def cached_provider(self, source, meta, deadline):
+        key = 'candidates-v1:'+source+':'+meta['doi']
+        if self.shared:
+            cached = self.shared.get(key)
+            if cached and cached.get('doi') == meta['doi']:
+                return cached['candidates'], [dict(source=source,status='candidate_cache_hit'),
+                    dict(source=source,status='candidates',count=len(cached['candidates']))]
+        found, events = self.provider(source,meta,deadline)
+        # Cache only parsed successful responses. Authentication, throttling and
+        # network errors are never negative evidence about this paper.
+        safe = [c for c in found if c.get('pmcid') or
+                (c.get('url') and not urlparse.urlsplit(c['url']).query and
+                 not urlparse.urlsplit(c['url']).username)]
+        if self.shared and any(e.get('status')=='candidates' for e in events) and len(safe)==len(found):
+            self.shared.put(key,dict(doi=meta['doi'],candidates=safe[:64]),86400 if safe else 900)
+        return found, events
+
     def acquire(self, meta):
         from paper_core import validate_pdf
         start = time.monotonic(); deadline = start + self.seconds
@@ -310,7 +352,7 @@ class FreeSources:
             try:
                 cached = json.loads(info.read_text(encoding='utf-8'))
                 check = validate_pdf(path, meta)
-                if check['status'] in ('verified', 'probably_correct'):
+                if check['status'] in (('verified',) if self.require_verified else ('verified','probably_correct')):
                     if cached.get('source') == 'pmc_cloud':
                         from pmc_cloud import candidates as from_pmc
                         pmcid = (cached.get('repository_id') or '').split('.')[0]
@@ -323,7 +365,7 @@ class FreeSources:
                                 repository_id=cached.get('repository_id'), source_attribution=cached.get('source_attribution'),
                                 events=events+[dict(source='cache',status='verified')], seconds=round(time.monotonic()-start,3))
             except (ValueError, KeyError): pass
-        candidates += [dict(source='publisher', url=x['URL'], version='unknown')
+        candidates += [dict(source='openalex' if x.get('source')=='openalex' else 'publisher', url=x['URL'], version='unknown')
                        for x in meta.get('links', []) if isinstance(x.get('URL'), str) and
                        (x.get('content-type') == 'application/pdf' or
                         (x.get('content-type') in (None, '', 'unspecified') and
@@ -334,34 +376,21 @@ class FreeSources:
                                    urlparse.quote(meta['doi'],safe='/'), version='publishedVersion'))
         # Prefer reported publisher versions; never change PDF identity gates for a repository copy.
         candidates.sort(key=lambda c: c['version'] != 'publishedVersion')
-        events.append(dict(source='publisher', status='candidates', count=len(candidates)))
+        for source in sorted({c['source'] for c in candidates}):
+            events.append(dict(source=source, status='candidates', count=sum(c['source']==source for c in candidates)))
         discovery_pool = ThreadPoolExecutor(max_workers=4)
         discovery_deadline = min(deadline, time.monotonic()+8)
-        discovery_jobs = [discovery_pool.submit(self.provider, source, meta, discovery_deadline)
-                          for source in ('unpaywall','openalex','publisher_metadata','semantic_scholar')]
-        def ordered_candidates():
-            yield from candidates
-            discovered = []
-            visited_pmc = set()
-            for future in as_completed(discovery_jobs):
-                found, records = future.result()
-                events.extend(records)
-                for c in found:
-                    if c['source'] == 'pmc_cloud':
-                        if c['pmcid'] in visited_pmc:
-                            continue
-                        visited_pmc.add(c['pmcid'])
-                        from pmc_cloud import candidates as from_pmc
-                        yield from from_pmc(self.fetch, c['pmcid'], meta, deadline, events)
-                    else:
-                        yield c
+        discovery_jobs = {discovery_pool.submit(self.cached_provider, source, meta, discovery_deadline)
+                          for source in ('unpaywall','openalex','publisher_metadata','semantic_scholar')}
         winner = []
+        cancelled = threading.Event()
         def attempt(c):
-            if winner:
+            if cancelled.is_set():
                 return None
             url = c['url']
             headers = {'Accept':'application/pdf'}
             if c['source'] == 'elsevier_api':
+                source_url(url, {'api.elsevier.com'})
                 headers['X-ELS-APIKey'] = self.config['elsevier_api_key']
                 if self.config['elsevier_insttoken']: headers['X-ELS-Insttoken'] = self.config['elsevier_insttoken']
             if c['source'] == 'pmc_cloud':
@@ -371,6 +400,8 @@ class FreeSources:
                 result = self.fetch(c['source'], url, headers, min(deadline, time.monotonic()+12), events, pdf=True)
             if not result: return None
             data, final = result
+            if cancelled.is_set():
+                return None
             if c.get('expected_md5') and hashlib.md5(data).hexdigest() != c['expected_md5']:
                 events.append(dict(source=c['source'], status='checksum_mismatch')); return None
             if not data.startswith(b'%PDF-'):
@@ -379,7 +410,7 @@ class FreeSources:
             path.write_bytes(data)
             check = validate_pdf(path, meta)
             events.append(dict(source=c['source'], status='validation', result=check['status'], reason=check.get('reason')))
-            if check['status'] not in ('verified', 'probably_correct'): return None
+            if check['status'] not in (('verified',) if self.require_verified else ('verified','probably_correct')): return None
             # Do not persist keys, email, signed URLs or arbitrary provider query values.
             p = urlparse.urlsplit(final)
             safe_url = urlparse.urlunsplit(p._replace(query='', fragment=''))
@@ -393,25 +424,58 @@ class FreeSources:
                 if not winner:
                     winner.append(result)
             return result
-        seen, downloads = set(), []
+        seen, downloads, visited_pmc = set(), set(), set()
+        queue = deque(candidates)
+        pool = ThreadPoolExecutor(max_workers=2)
+        def expand_pmc(candidate):
+            from pmc_cloud import candidates as from_pmc
+            records = []
+            found = from_pmc(self.fetch, candidate['pmcid'], meta, deadline, records)
+            return found, records
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                for c in ordered_candidates():
-                    if time.monotonic() >= deadline or len(seen) >= 6:
-                        break
+            while time.monotonic() < deadline:
+                while queue and len(downloads) < 2 and len(seen) < 12:
+                    c = queue.popleft()
+                    if c.get('source') == 'pmc_cloud' and 'url' not in c:
+                        if c['pmcid'] not in visited_pmc:
+                            visited_pmc.add(c['pmcid'])
+                            discovery_jobs.add(discovery_pool.submit(expand_pmc, c))
+                        continue
                     try: url = public_url(c['url'])
                     except ValueError: continue
                     if url in seen: continue
                     seen.add(url)
-                    downloads.append(pool.submit(attempt, c))
-                for future in as_completed(downloads):
-                    result = future.result()
+                    downloads.add(pool.submit(attempt, c))
+                active = downloads | discovery_jobs
+                if not active:
+                    break
+                done, _ = wait(active, timeout=max(0,deadline-time.monotonic()),return_when=FIRST_COMPLETED)
+                # Consume completed downloads first; discovery never delays a winner.
+                for future in done & downloads:
+                    downloads.remove(future)
+                    try:
+                        result = future.result()
+                    except Exception as error:
+                        events.append(dict(source='download',status='validation_error',error_type=type(error).__name__))
+                        continue
                     if result:
-                        for other in downloads:
-                            other.cancel()
-                        return winner[0]
+                        return {**winner[0], 'events':list(events), 'seconds':round(time.monotonic()-start,3)}
+                for future in done & discovery_jobs:
+                    discovery_jobs.remove(future)
+                    try:
+                        found, records = future.result()
+                        events.extend(records)
+                        queue.extend(found[:64])
+                    except Exception as error:
+                        events.append(dict(source='discovery',status='provider_error',error_type=type(error).__name__))
         finally:
-            discovery_pool.shutdown(wait=True, cancel_futures=True)
+            cancelled.set()
+            # Only the dedicated, parent-reaped read-only child may abandon socket
+            # waits. Standalone/in-process users retain normal joined cleanup.
+            join = not bool(os.environ.get('BOOKBRIDGE_RESULT_FILE'))
+            pool.shutdown(wait=join, cancel_futures=True)
+            discovery_pool.shutdown(wait=join, cancel_futures=True)
+            events.seal()
         return dict(status='unresolved', events=events, seconds=round(time.monotonic()-start,3),
                     deadline_reached=time.monotonic() >= deadline)
 

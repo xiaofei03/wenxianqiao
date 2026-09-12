@@ -366,8 +366,10 @@ class DesktopWorker:
                 records.append(record)
         self.emit('saved_session', session=records)  # private pipe only, never log()
 
-    def maintenance_tick(self):
+    def maintenance_tick(self, should_yield=lambda: False):
         self.service_controls()
+        if should_yield():
+            return
         if not self.closing.is_set() and not self.requested_stop.is_set():
             if self.library is None and (self.root/'library-tasks.sqlite').exists() and time.monotonic() >= self.library_retry_at:
                 try:
@@ -380,16 +382,18 @@ class DesktopWorker:
                 self.request_scope = True
                 try:
                     self.library.tick(self.site, self.owner, self.closing)
-                    if self.site and not self.closing.is_set():
+                    if self.site and not self.closing.is_set() and not should_yield():
                         self.library.repair_metadata_tick(self.owner)
                 except Exception:
                     self.library_retry_at = time.monotonic()+60
                     self.emit('library_error', scope='request', reason='task_queue_failed')
                 finally:
                     self.request_scope = prior_scope
+        if should_yield():
+            return
         if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
             try:
-                self.points.tick(self.site, self.emit)
+                self.points.tick(self.site, self.emit, busy=self.busy.is_set())
             except bot.Halt:
                 self.session_expired = True
                 self.emit('session_expired')
@@ -399,7 +403,8 @@ class DesktopWorker:
                 else:
                     self.close_account()
                     self.status('signed_out', 'login_required')
-        self.checkin_tick()
+        if not should_yield():
+            self.checkin_tick()
 
     def checkin_tick(self):
         if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
@@ -459,10 +464,13 @@ class DesktopWorker:
         next_reconcile = time.monotonic()+30
         def maintenance():
             nonlocal next_reconcile
+            should_yield = getattr(args,'result_pending',lambda:False)
+            if should_yield():
+                return
             self.service_request()
-            self.maintenance_tick()
-            if live:
-                next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
+            self.maintenance_tick(should_yield)
+            if live and not should_yield():
+                next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile, 300)
             args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
         args.maintenance = maintenance
         failures = 0
@@ -759,6 +767,7 @@ def main():
     if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
         print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
         return 2
+    os.environ['BOOKBRIDGE_LOOKUP_STATE'] = str(Path(sys.argv[2])/'lookup-shared-v1')
     worker = DesktopWorker(sys.argv[2])
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: worker.accept({'action': 'shutdown'}))

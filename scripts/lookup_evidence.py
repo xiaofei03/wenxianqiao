@@ -21,13 +21,18 @@ def summarize(events):
             row['http'].append(code)
         if e.get('status') == 'validation':
             row['validation'] = str(e.get('reason') or e.get('result'))[:80]
+        if isinstance(e.get('seconds'), (int,float)):
+            row['seconds'] = round(row.get('seconds',0)+max(0,e['seconds']),3)
     promising = any(e.get('status') == 'parts_checkpoint' and e.get('completed', 0)>0 for e in events)
     promising |= any(e.get('status') == 'timeout' and e.get('phase') == 'pdf' for e in events)
-    return dict(channels=list(sources.values()), slow_eligible=promising)
+    transient = any(e.get('status') in ('rate_limited','server_error','timeout','host_cooldown',
+                    'shared_host_cooldown','shared_host_busy','network_or_format_error') for e in events)
+    return dict(channels=list(sources.values()), slow_eligible=promising, transient_failure=transient)
 
 def describe(summary):
-    return '; '.join('%s: 候选%s %s%s' % (r['source'],r['candidates'],
-        ','.join(r['statuses']), ' HTTP '+','.join(map(str,r['http'])) if r['http'] else '')
+    return '; '.join('%s: 候选%s %s%s%s' % (r['source'],r['candidates'],
+        ','.join(r['statuses']), ' HTTP '+','.join(map(str,r['http'])) if r['http'] else '',
+        ' 核验:'+r['validation'] if r.get('validation') else '')
         for r in summary.get('channels', []))[:1200]
 
 class EvidenceEvents(list):
@@ -35,8 +40,14 @@ class EvidenceEvents(list):
         super().__init__()
         self.path = Path(root)/'lookup-summary.json'
         self.lock = threading.Lock()
+        self.sealed = False
+    def seal(self):
+        with self.lock:
+            self.sealed = True
     def append(self, value):
         with self.lock:
+            if self.sealed:
+                return
             super().append(value)
             try:
                 tmp = self.path.with_suffix('.tmp')

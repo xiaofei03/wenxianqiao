@@ -70,13 +70,16 @@ class AccountPoints:
         self.path = None
         self.records = {}
         self.visited = set()
+        self.last_balance = float('-inf')
 
-    def tick(self, site, emit):
+    def tick(self, site, emit, busy=False):
         now = time.monotonic()
-        if now >= self.next_balance:
+        interval = 30 if busy else 5
+        if now >= self.next_balance and now-self.last_balance >= interval:
             self.next_balance = now + 5
             try:
                 emit('points', field='current', value=balance(site.call('/assist/create')), ok=True)
+                self.last_balance = time.monotonic()
                 self.next_balance = time.monotonic() + 5
             except Exception as exc:
                 if isinstance(exc, Halt) and 'login' in str(exc):
@@ -86,6 +89,8 @@ class AccountPoints:
             return
         if now < self.next_pending:
             return
+        if busy:
+            return  # Reward statistics must not hold up an active delivery.
         self.next_pending = now + 15
         path = self.path or '/my/assist-give'
         try:
