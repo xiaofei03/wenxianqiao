@@ -8,7 +8,10 @@ product
 
 Chinese-speaking researchers who want to sign in, start a bounded literature-helping
 run and inspect results without operating a terminal or sharing browser tabs.
-Initial target: this user's Apple Silicon Mac. Other OS builds are not yet promised.
+Initial target: this user's Apple Silicon Mac. A separate Windows 11 x64 Qt preview
+is implemented under desktop/windows, using the same engine. Windows-native build,
+DPAPI/ACL and live-site/Zotero acceptance are required before a stable Windows release.
+Do not replace or stop the installed Mac version when preparing Windows artifacts.
 
 ## Product Purpose
 

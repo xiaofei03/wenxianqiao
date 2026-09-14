@@ -53,7 +53,8 @@ def configure():
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink(): raise ValueError('Refusing symlink configuration target')
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
+    if hasattr(os, 'fchmod'):
+        os.fchmod(fd, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2)
     print(f'Saved private config: {path}. Do not upload this file or its values.')

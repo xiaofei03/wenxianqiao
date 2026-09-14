@@ -759,7 +759,9 @@ def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=Fal
         return {'status': 'run_deadline' if time.monotonic() >= deadline else 'lookup_timeout'}
     from lookup_protocol import child_environment, read_result, release_child_slots
     child_env, result_path = child_environment(root)
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env)
+    from platform_runtime import hidden_process
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding='utf-8', env=child_env, **hidden_process())
     try:
         while True:
             if STOP.is_set():
@@ -1429,10 +1431,10 @@ def main():
     if args.mode == 'run' and (not args.own_user_id or not re.fullmatch(r'[A-Za-z0-9]+', args.own_user_id)):
         parser.error('--own-user-id is required to exclude your own requests')
     # One daemon owns this ledger; kernel releases lock after a crash. No stale lock deletion.
-    import fcntl
+    from platform_runtime import lock_file
     lock = (ledger.root / 'run.lock').open('a')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(lock)
     except BlockingIOError:
         raise Halt('another_runner_owns_this_work_directory')
     if args.mode == 'reconcile':

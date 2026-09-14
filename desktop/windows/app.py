@@ -1,0 +1,796 @@
+"""Windows Qt desktop. QProcess owns the engine; no network/SQLite on UI thread."""
+from __future__ import annotations
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+SOURCE = Path(__file__).resolve().parents[2]
+if not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(SOURCE / 'scripts'))
+from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl
+from PySide6.QtGui import QIcon, QDesktopServices
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
+    QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
+    QScrollArea)
+
+VERSION = '0.3.0-preview1'
+FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
+           ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
+STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
+    'running':'正在应助','stopping':'正在安全停止','completed':'本轮结束','needs_review':'需要核对',
+    'queued':'排队中','lookup':'检索中','waiting_metadata':'等待资料','metadata_only':'已入库元数据，等待全文',
+    'waiting':'等待全文','importing':'导入中','cancelled':'已停止','free_miss':'准备求助',
+    'submitted_unconfirmed':'上传待核实','download_failed':'下载未完成','no_verified_pdf':'暂无合格 PDF'}
+REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_required':'请先配置联系邮箱。',
+    'saved_login_expired':'保存的会话已过期。', 'login_or_verification_required':'登录未通过；如需验证码，请在网站手动完成。',
+    'zotero_extension_required':'请打开 Zotero、启用本地 API，并安装本包连接器。',
+    'zotero_metadata_extension_update':'请安装本包新版 Zotero 连接器。',
+    'worker_busy':'任务正在处理，请到安全节点后再试。', 'request_budget_exceeded':'本篇预算不足，未追加付费。',
+    'batch_balance_required':'批量付费求助要求当前积分大于 1000。',
+    'task_destination_conflict':'该 DOI 已有任务，不能自动改变其保存位置或分类。',
+    'engine_unavailable':'后台未运行，请查看测试报告后重新启动。'}
+
+
+def label(value):
+    return STATES.get(value, value or '')
+
+
+def button(text, slot):
+    result = QPushButton(text)
+    result.clicked.connect(slot)
+    return result
+
+
+def row(*widgets):
+    box = QWidget()
+    layout = QHBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(10)
+    for widget in widgets:
+        layout.addWidget(widget)
+    return box
+
+
+def spin(value, lower, upper):
+    field = QSpinBox()
+    field.setRange(lower, upper)
+    field.setValue(value)
+    return field
+
+
+class Records(QAbstractTableModel):
+    def __init__(self, fields):
+        super().__init__()
+        self.fields, self.rows = fields, []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.fields)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.TextAlignmentRole:
+            return Qt.AlignLeft|Qt.AlignVCenter
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.fields[section][1]
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        record = self.rows[index.row()]
+        if role == Qt.ToolTipRole:
+            return '\n'.join(str(record.get(k, '')) for k in ('title','doi','reason','metadata_reason','acceptance_reason'))
+        if role == Qt.DisplayRole:
+            key = self.fields[index.column()][0]
+            value = record.get(key, '')
+            return label(value) if key in ('state','category','acceptance') else str(value or '')
+
+    def replace(self, rows):
+        if self.rows == rows:
+            return
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+
+class Window(QMainWindow):
+    def __init__(self, root, launch=True):
+        super().__init__()
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        protect_path(self.root)
+        self.instance_lock = (self.root/'windows-ui.lock').open('a')
+        lock_file(self.instance_lock)
+        self.pending = []
+        self.idle = False
+        self.logged_in = False
+        self.configured = False
+        self.closing = False
+        self.finished = not launch
+        self.buffer = b''
+        self.restoring_session = False
+        self.password_retry_used = False
+        self.credentials = {}
+        self.page_number = 0
+        self.logs = [[], []]
+        self.log_dirty = False
+        self.rendered_logs = [None, None]
+        self.prefs_path = self.root/'windows-preferences.json'
+        self.vault_path = self.root/'windows-credentials.dpapi'
+        try:
+            self.prefs = load_private_json(self.prefs_path) if self.prefs_path.exists() else {}
+            if os.name == 'nt' and self.vault_path.exists():
+                self.credentials = load_private_json(self.vault_path, encrypted=True)
+        except Exception:
+            self.prefs = {}
+            self.credentials = {}
+            QTimer.singleShot(0, lambda:self.notice('本地配置未能读取，请重新填写；未清除任务记录。'))
+        self.setWindowTitle('文献桥 · Windows ' + VERSION)
+        self.resize(1180, 820)
+        self.setMinimumSize(860, 620)
+        assets = Path(sys._MEIPASS) if getattr(sys,'frozen',False) else SOURCE/'desktop'/'assets'
+        self.setWindowIcon(QIcon(str(assets/'BookBridge.png')))
+        self.build_ui()
+        self.login_button.setEnabled(False)
+        self.logout_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.apply_button.setEnabled(False)
+        self.process = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert('PYTHONUTF8', '1')
+        self.process.setProcessEnvironment(env)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.readyReadStandardError.connect(lambda:self.process.readAllStandardError())
+        self.process.finished.connect(self.engine_finished)
+        self.process.errorOccurred.connect(lambda _:self.notice('engine_unavailable'))
+        self.log_timer = QTimer(self)
+        self.log_timer.timeout.connect(self.render_logs)
+        self.log_timer.start(200)
+        self.restore_fields()
+        self.queued_restore = True
+        if launch:
+            command = self.engine_command()
+            self.process.start(command[0], command[1:]+['--data-dir',str(self.root)])
+
+    def engine_command(self):
+        if getattr(sys,'frozen',False):
+            return [str(Path(sys.executable).parent/'engine'/'helper-engine.exe')]
+        return [sys.executable, str(SOURCE/'scripts'/'desktop_worker.py')]
+
+    def build_ui(self):
+        self.split = QSplitter()
+        self.setCentralWidget(self.split)
+        sidebar = QWidget()
+        sidebar.setMinimumSize(250,760)
+        left = QVBoxLayout(sidebar)
+        left.setContentsMargins(20,22,20,22)
+        left.setSpacing(14)
+        brand = QLabel('文献桥')
+        brand.setObjectName('brand')
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(32,32))
+        logo.setFixedWidth(34)
+        left.addWidget(row(logo,brand,button('收起',self.toggle_sidebar)))
+        left.addWidget(QLabel('科研通账号'))
+        self.username = QLineEdit()
+        self.username.setMaxLength(320)
+        self.username.setPlaceholderText('邮箱或账号')
+        self.password = QLineEdit()
+        self.password.setMaxLength(1024)
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setPlaceholderText('密码')
+        left.addWidget(self.username)
+        left.addWidget(self.password)
+        self.login_button = button('登录科研通',self.login)
+        self.logout_button = button('退出登录',self.logout)
+        left.addWidget(row(self.login_button,self.logout_button))
+        self.remember_login = QCheckBox('记住登录（本机加密）')
+        self.remember_login.setEnabled(os.name == 'nt')
+        self.remember_login.toggled.connect(self.update_remember)
+        left.addWidget(self.remember_login)
+        self.account = QLabel('尚未登录 · 积分未获取')
+        self.account.setWordWrap(True)
+        left.addWidget(self.account)
+        left.addSpacing(12)
+        left.addWidget(QLabel('本轮应助'))
+        self.minutes = spin(15,1,10080)
+        self.upload_cap = spin(30,1,10000)
+        form = QFormLayout()
+        form.addRow('运行分钟', self.minutes)
+        form.addRow('上传上限', self.upload_cap)
+        left.addLayout(form)
+        self.unverified = QCheckBox('允许上传未核查许可文件')
+        self.unverified.clicked.connect(self.confirm_unverified)
+        left.addWidget(self.unverified)
+        self.start_button = button('启动应助',self.start_help)
+        self.start_button.setObjectName('primary')
+        self.stop_button = button('安全停止应助',lambda:self.send({'action':'stop'}))
+        left.addWidget(self.start_button)
+        left.addWidget(self.stop_button)
+        left.addSpacing(10)
+        left.addWidget(button('应助工作台',lambda:self.navigate(0)))
+        left.addWidget(button('求助工作台',lambda:self.navigate(1)))
+        left.addWidget(button('配置渠道与连接',lambda:self.navigate(2)))
+        left.addStretch()
+        side_scroll = QScrollArea()
+        side_scroll.setMinimumWidth(270)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QScrollArea.NoFrame)
+        side_scroll.setWidget(sidebar)
+        self.sidebar = side_scroll
+        self.split.addWidget(side_scroll)
+        self.stack = QStackedWidget()
+        self.split.addWidget(self.stack)
+        self.split.setSizes([285,895])
+        self.split.setCollapsible(0, False)
+        self.split.setCollapsible(1, False)
+        self.toolbar = self.addToolBar('导航')
+        self.toolbar.setMovable(False)
+        self.toolbar.addAction('展开侧栏',self.toggle_sidebar)
+        self.toolbar.addAction('应助',lambda:self.navigate(0))
+        self.toolbar.addAction('求助',lambda:self.navigate(1))
+        self.toolbar.addAction('配置',lambda:self.navigate(2))
+        self.toolbar.hide()
+        for index, title in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
+            page = QWidget()
+            page.setObjectName('page')
+            page.setMinimumSize(550,760 if index < 2 else 600)
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(24,20,24,20)
+            layout.setSpacing(14)
+            heading = QLabel(title)
+            heading.setObjectName('heading')
+            status = QLabel('已就绪')
+            status.setWordWrap(True)
+            status.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+            layout.addWidget(row(heading,status))
+            if index == 0:
+                self.help_status = status
+                self.build_help(layout)
+            elif index == 1:
+                self.request_status = status
+                self.build_request(layout)
+            else:
+                self.build_settings(layout)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.NoFrame)
+            scroll.setWidget(page)
+            self.stack.addWidget(scroll)
+        self.statusBar().showMessage('后台未连接')
+
+    def table(self, fields):
+        model = Records(fields)
+        table = QTableView()
+        table.setModel(model)
+        table.setSelectionBehavior(QTableView.SelectRows)
+        table.setSelectionMode(QTableView.SingleSelection)
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(38)
+        table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft|Qt.AlignVCenter)
+        for column,(key,_) in enumerate(fields[1:],1):
+            table.setColumnWidth(column,210 if key == 'doi' else 140)
+        return table, model
+
+    def log_panel(self, layout, content, index):
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(content)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setMaximumBlockCount(300)
+        split.addWidget(text)
+        split.setSizes([500,180])
+        text.hide()
+        toggle = QCheckBox('展开实时日志' if index == 0 else '展开下载结果与任务日志')
+        toggle.toggled.connect(text.setVisible)
+        layout.addWidget(split,1)
+        layout.addWidget(toggle)
+        return text
+
+    def build_help(self, layout):
+        search = QLineEdit()
+        search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
+        layout.addWidget(search)
+        self.help_table,self.help_model = self.table([('title','论文'),('doi','DOI'),('state','处理状态'),('acceptance','采纳')])
+        self.proxy = QSortFilterProxyModel(self)
+        self.proxy.setSourceModel(self.help_model)
+        self.proxy.setFilterKeyColumn(-1)
+        self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
+        search.textChanged.connect(self.proxy.setFilterFixedString)
+        self.help_table.setModel(self.proxy)
+        self.help_log = self.log_panel(layout,self.help_table,0)
+        layout.addWidget(button('核实待确认上传',lambda:self.send({'action':'reconcile'},normal=True)))
+
+    def build_request(self, layout):
+        upper = QWidget()
+        grid = QHBoxLayout(upper)
+        grid.setContentsMargins(0,0,0,0)
+        input_box = QVBoxLayout()
+        self.doi_count = QLabel('论文 DOI · 0 / 30 篇')
+        input_box.addWidget(self.doi_count)
+        self.dois = QPlainTextEdit()
+        self.dois.setPlaceholderText('每行一个 DOI 或 doi.org 链接\n先查免费全文，只对缺失全文求助。')
+        self.dois.setMaximumHeight(130)
+        self.dois.setMinimumHeight(100)
+        self.dois.textChanged.connect(lambda:self.doi_count.setText(f'论文 DOI · {len(self.dois.toPlainText().splitlines())} / 30 篇'))
+        input_box.addWidget(self.dois)
+        grid.addLayout(input_box,1)
+        target_box = QVBoxLayout()
+        target_box.addWidget(QLabel('文献去向（二选一）'))
+        self.destination_mode = QComboBox()
+        self.destination_mode.addItem('保存到本地','local')
+        self.destination_mode.addItem('导入 Zotero','zotero')
+        self.destination_mode.currentIndexChanged.connect(self.target_changed)
+        target_box.addWidget(self.destination_mode)
+        self.destination = QLineEdit(str(Path.home()/'Downloads'))
+        self.folder_button = button('选择文件夹',self.choose_folder)
+        self.local_target = row(self.destination,self.folder_button)
+        target_box.addWidget(self.local_target)
+        self.collections = QComboBox()
+        self.collections.setMinimumContentsLength(12)
+        self.collections.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.refresh_button = button('刷新分类',lambda:self.send({'action':'library_zotero_probe'}))
+        self.zotero_target = row(self.collections,self.refresh_button)
+        self.zotero_target.hide()
+        target_box.addWidget(self.zotero_target)
+        target_box.addStretch()
+        grid.addLayout(target_box,1)
+        layout.addWidget(upper)
+        self.enable_request = QCheckBox('启用科研通补缺')
+        self.enable_request.setChecked(True)
+        self.ai = QCheckBox('AI 本机连接')
+        self.ai.setChecked(True)
+        layout.addWidget(row(self.enable_request,self.ai,button('复制 MCP 配置',self.copy_mcp)))
+        self.reward = spin(10,10,120)
+        self.paper_cap = spin(120,10,120)
+        self.batch_cap = spin(500,10,10000)
+        self.wait_minutes = spin(5,1,1440)
+        self.fast = QCheckBox('高速下载（最多额外 2 分）')
+        self.fast.setChecked(True)
+        self.auto_reward = QCheckBox('按网站最低要求提高悬赏')
+        self.auto_reward.setChecked(True)
+        self.policy_panel = QWidget()
+        policy = QFormLayout(self.policy_panel)
+        policy.addRow('悬赏 / 单篇累计上限',row(self.reward,self.paper_cap))
+        policy.addRow('本批总上限 / 首次等待分钟',row(self.batch_cap,self.wait_minutes))
+        policy.addRow(self.fast)
+        policy.addRow(self.auto_reward)
+        self.policy_panel.hide()
+        self.policy_summary = QLabel()
+        controls = row(self.policy_summary,button('求助设置',self.toggle_policy))
+        layout.addWidget(controls)
+        layout.addWidget(self.policy_panel)
+        self.submit_button = button('加入检索队列',self.submit)
+        self.submit_button.setObjectName('primary')
+        layout.addWidget(row(QLabel('预算含悬赏及高速费；回执不明不重付。'),self.submit_button))
+        self.filters = QComboBox()
+        for key,name in FILTERS:
+            self.filters.addItem(name,key)
+        self.filters.currentIndexChanged.connect(self.filter_changed)
+        self.count = QLabel('0 条')
+        layout.addWidget(row(QLabel('文献任务'),self.filters,self.count,
+            button('上一页',lambda:self.turn_page(-1)),button('下一页',lambda:self.turn_page(1))))
+        self.task_table,self.task_model = self.table([('title','论文'),('doi','DOI'),('category','状态')])
+        self.request_log = self.log_panel(layout,self.task_table,1)
+        self.task_table.selectionModel().selectionChanged.connect(self.show_task_detail)
+        self.task_detail = QLabel('选择任务可查看原因、原帖和 Zotero 条目。')
+        self.task_detail.setWordWrap(True)
+        layout.addWidget(self.task_detail)
+        layout.addWidget(row(button('重新核对',lambda:self.task_command('library_retry')),
+            button('停止跟踪',lambda:self.task_command('library_cancel')),
+            button('查看求助',self.open_request),button('查看 Zotero 条目',self.open_item)))
+        for field in (self.reward,self.paper_cap,self.batch_cap,self.wait_minutes):
+            field.valueChanged.connect(self.policy_changed)
+        for field in (self.fast,self.auto_reward,self.enable_request,self.ai):
+            field.toggled.connect(self.policy_changed)
+
+    def build_settings(self, layout):
+        note = QLabel('联系邮箱必填；四个检索配置项在两个工作台共用。\n记住配置仅存本机，API 请求仍需向对应服务商发送密钥。')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.provider_fields = {}
+        form = QFormLayout()
+        for key,name in [('SCANSCI_EMAIL','联系邮箱'),('OPENALEX_API_KEY','OpenAlex API key'),
+                         ('ELSEVIER_API_KEY','Elsevier API key'),('CORE_API_KEY','CORE API key')]:
+            field = QLineEdit()
+            field.setMaxLength(2048)
+            if key != 'SCANSCI_EMAIL':
+                field.setEchoMode(QLineEdit.Password)
+                field.setPlaceholderText('选填')
+            form.addRow(name,field)
+            self.provider_fields[key] = field
+        layout.addLayout(form)
+        self.remember_config = QCheckBox('记住配置（Windows 当前用户加密）')
+        self.remember_config.setEnabled(os.name == 'nt')
+        layout.addWidget(self.remember_config)
+        self.apply_button = button('应用渠道配置',self.apply_config)
+        layout.addWidget(self.apply_button)
+        layout.addWidget(button('打开 Zotero 连接器安装文件所在目录',self.open_extension))
+        explanation = QLabel('在 Zotero 的插件管理中从文件安装 wenxianqiao-zotero.xpi，\n并启用 Zotero 本地 API。随后在求助工作台刷新分类。\n\nWindows 首版不迁移 Mac 密码、账本或任务授权。\n关闭窗口会等待后台到达安全节点，不强杀上传或发帖。')
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        layout.addStretch()
+
+    def restore_fields(self):
+        login = self.credentials.get('login',{})
+        self.username.setText(login.get('username',''))
+        self.password.setText(login.get('password',''))
+        self.remember_login.setChecked(bool(login) and os.name == 'nt')
+        config = self.credentials.get('providers',{})
+        for key,field in self.provider_fields.items():
+            field.setText(config.get(key,''))
+        self.remember_config.setChecked(bool(config) and os.name == 'nt')
+        for key,field in [('reward',self.reward),('point_cap',self.paper_cap),('batch_cap',self.batch_cap),('wait_minutes',self.wait_minutes)]:
+            if type(self.prefs.get(key)) is int:
+                field.setValue(self.prefs[key])
+        for key,field in [('fast',self.fast),('auto_reward',self.auto_reward),('enable_request',self.enable_request),('ai',self.ai)]:
+            if type(self.prefs.get(key)) is bool:
+                field.setChecked(self.prefs[key])
+        self.destination.setText(self.prefs.get('destination',self.destination.text()))
+        self.policy_summary.setText(self.summary())
+
+    def policy(self):
+        return dict(reward=self.reward.value(),point_cap=self.paper_cap.value(),batch_cap=self.batch_cap.value(),
+                    wait_minutes=self.wait_minutes.value(),fast=self.fast.isChecked(),auto_reward=self.auto_reward.isChecked(),
+                    enable_request=self.enable_request.isChecked())
+
+    def summary(self):
+        return f'悬赏 {self.reward.value()} · 单篇 ≤ {self.paper_cap.value()} · 本批 ≤ {self.batch_cap.value()} 分'
+
+    def policy_changed(self):
+        if not hasattr(self,'policy_summary'):
+            return
+        self.policy_summary.setText(self.summary())
+        if hasattr(self,'process'):
+            self.sync_mcp()
+
+    def toggle_policy(self):
+        self.policy_panel.setVisible(not self.policy_panel.isVisible())
+        self.stack.widget(1).widget().setMinimumHeight(980 if self.policy_panel.isVisible() else 760)
+
+    def sync_mcp(self):
+        self.send(dict(action='mcp_config', enabled=self.ai.isChecked() and self.configured and self.logged_in,
+                       request_settings=self.policy()))
+
+    def send(self, command, normal=False):
+        if not hasattr(self,'process') or self.process.state() != QProcess.Running or self.closing:
+            return False
+        if normal:
+            if not self.idle:
+                self.notice('worker_busy')
+                return False
+            self.idle = False
+        raw = json.dumps(command,ensure_ascii=False).encode('utf-8')+b'\n'
+        if len(raw) > 16384:
+            self.notice('输入内容过长，请减少本批内容。')
+            return False
+        self.process.write(raw)
+        return True
+
+    def read_output(self):
+        self.buffer += bytes(self.process.readAllStandardOutput())
+        while b'\n' in self.buffer:
+            raw,self.buffer = self.buffer.split(b'\n',1)
+            if len(raw) > 2*1024*1024:
+                self.notice('后台响应过大，请检查版本。')
+                continue
+            try:
+                event = json.loads(raw)
+                self.handle_event(event)
+            except (ValueError,KeyError,TypeError):
+                self.notice('后台响应格式不符，请检查版本。')
+        if len(self.buffer) > 2*1024*1024:
+            self.buffer = b''
+            self.notice('后台响应过大，请检查版本。')
+
+    def handle_event(self, event):
+        kind = event['type']
+        if kind == 'idle':
+            self.idle = True
+            if self.queued_restore:
+                self.queued_restore = False
+                if self.credentials.get('providers'):
+                    self.apply_config()
+                    self.pending.append(self.restore_login)
+                else:
+                    self.restore_login()
+            elif self.pending:
+                self.pending.pop(0)()
+        elif kind == 'state' and event.get('scope') != 'request':
+            self.logged_in = event.get('logged_in',False)
+            self.help_status.setText(label(event.get('state')))
+            if self.logged_in:
+                self.account.setText('账号 ' + str(event.get('account','')))
+            if event.get('state') == 'ready':
+                self.restoring_session = False
+                self.sync_mcp()
+            if event.get('reason'):
+                self.notice(event['reason'])
+                if event['reason'] == 'saved_login_expired' and self.restoring_session and not self.password_retry_used:
+                    self.password_retry_used = True
+                    self.pending.append(self.login)
+        elif kind == 'configured':
+            self.configured = True
+            self.notice('渠道配置已应用。')
+            self.sync_mcp()
+        elif kind == 'saved_session':
+            if self.remember_login.isChecked():
+                self.credentials['login'] = dict(username=self.username.text(),password=self.password.text(),session=event['session'])
+                self.save_vault()
+        elif kind == 'snapshot':
+            self.help_model.replace(event.get('jobs',[]))
+        elif kind == 'library_tasks':
+            self.task_model.replace(event.get('tasks',[]))
+            self.page_number = event.get('page',0)
+            self.count.setText(f"{event.get('filtered_total',0)} 条 · 第 {self.page_number+1} 页")
+            self.filters.blockSignals(True)
+            for i,(key,name) in enumerate(FILTERS):
+                self.filters.setItemText(i,f"{name} · {event.get('counts',{}).get(key,0)}")
+            self.filters.blockSignals(False)
+        elif kind in ('zotero_info','zotero_targets'):
+            key = self.collections.currentData() or self.prefs.get('collection')
+            self.collections.clear()
+            for target in event.get('targets',[]):
+                self.collections.addItem(target['name'],target['key'])
+            found = self.collections.findData(key)
+            self.collections.setCurrentIndex(found if found >= 0 else -1)
+            self.request_status.setText('Zotero ' + str(event.get('version','已连接')) + ' · 请选择分类')
+        elif kind in ('library_error','error'):
+            self.notice(event.get('reason','操作未完成'))
+        elif kind == 'library_submitted':
+            self.request_status.setText(f"已加入 {len(event.get('task_ids',[]))} 篇；尚不代表 PDF 已完成。")
+        elif kind == 'points' and event.get('field') == 'current' and event.get('ok'):
+            self.account.setText('现有积分 ' + str(event.get('value','未获取')))
+        elif kind == 'log':
+            index = 1 if event.get('scope') == 'request' else 0
+            facts = event.get('event',{})
+            text = ' · '.join(str(facts[k]) for k in ('stage','request_id','status','reason','seconds') if facts.get(k) is not None)
+            self.logs[index].append(text)
+            self.logs[index] = self.logs[index][-300:]
+            self.log_dirty = True
+        self.apply_button.setEnabled(self.idle and not self.closing)
+        self.login_button.setEnabled(self.idle and not self.logged_in and not self.closing)
+        self.logout_button.setEnabled(self.idle and self.logged_in and not self.closing)
+        self.start_button.setEnabled(self.idle and self.logged_in and self.configured and not self.closing)
+        self.unverified.setEnabled(self.idle)
+
+    def notice(self, value):
+        self.statusBar().showMessage(REASONS.get(value,value))
+
+    def render_logs(self):
+        for index,field in enumerate((self.help_log,self.request_log)):
+            if field.isVisible() and self.rendered_logs[index] != self.logs[index]:
+                at_bottom = field.verticalScrollBar().value() >= field.verticalScrollBar().maximum()-2
+                field.setPlainText('\n'.join(self.logs[index]))
+                self.rendered_logs[index] = list(self.logs[index])
+                if at_bottom:
+                    field.verticalScrollBar().setValue(field.verticalScrollBar().maximum())
+
+    def navigate(self, index):
+        self.stack.setCurrentIndex(index)
+        if index == 1:
+            self.filter_changed()
+
+    def toggle_sidebar(self):
+        showing = self.sidebar.isVisible()
+        self.sidebar.setVisible(not showing)
+        self.toolbar.setVisible(showing)
+
+    def login(self):
+        if not self.username.text().strip() or not self.password.text():
+            self.notice('请填写账号和密码。')
+            return
+        self.send(dict(action='login',username=self.username.text().strip(),password=self.password.text(),
+                       remember_login=self.remember_login.isChecked(),auto_checkin=False),normal=True)
+
+    def restore_login(self):
+        saved = self.credentials.get('login',{})
+        if saved.get('session'):
+            self.restoring_session = True
+            self.send(dict(action='login',session=saved['session'],remember_login=True,auto_checkin=False),normal=True)
+        # No silent password loop. Password fallback only follows explicit expiry.
+
+    def logout(self):
+        if self.send({'action':'logout'},normal=True):
+            self.credentials.pop('login',None)
+            self.password.clear()
+            self.save_vault()
+
+    def save_vault(self):
+        if os.name == 'nt':
+            try:
+                save_private_json(self.vault_path,self.credentials,encrypted=True)
+            except Exception:
+                self.notice('本机加密保存失败；本次会话可用，但重启后可能需要重新填写。')
+
+    def update_remember(self, checked):
+        if not checked:
+            self.credentials.pop('login',None)
+            self.save_vault()
+
+    def apply_config(self):
+        config = {key:field.text().strip() for key,field in self.provider_fields.items()}
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',config['SCANSCI_EMAIL']):
+            self.notice('请填写有效联系邮箱。')
+            return
+        if self.send(dict(action='configure',**config),normal=True):
+            if self.remember_config.isChecked():
+                self.credentials['providers'] = config
+            else:
+                self.credentials.pop('providers',None)
+            self.save_vault()
+
+    def confirm_unverified(self, checked):
+        if checked and QMessageBox.question(self,'确认分享责任',
+            '仅本次运行跳过分享许可查询，不代表已获许可。请确认你有权分享并承担相应责任。\nPDF 身份与完整性仍会核验。是否开启？',
+            QMessageBox.Yes|QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
+            self.unverified.setChecked(False)
+
+    def start_help(self):
+        self.send(dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
+                       allow_upload=True,unverified_sharing=self.unverified.isChecked()),normal=True)
+
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(self,'选择 PDF 保存位置',self.destination.text())
+        if path:
+            self.destination.setText(path)
+
+    def target_changed(self):
+        if not hasattr(self,'local_target'):
+            return
+        zotero = self.destination_mode.currentData() == 'zotero'
+        self.local_target.setVisible(not zotero)
+        self.zotero_target.setVisible(zotero)
+        if zotero:
+            self.send({'action':'library_zotero_probe'})
+
+    def submit(self):
+        if not self.configured:
+            self.notice('contact_email_required')
+            return
+        if self.reward.value() > self.paper_cap.value():
+            self.notice('悬赏不能超过单篇上限。')
+            return
+        command = dict(action='library_submit',dois=self.dois.toPlainText(),destination_mode=self.destination_mode.currentData(),
+                       destination=self.destination.text(),zotero_collection=self.collections.currentData() or '',**self.policy())
+        if command['destination_mode'] == 'zotero' and not command['zotero_collection']:
+            self.notice('请刷新并明确选择 Zotero 分类。')
+            return
+        self.send(command)
+
+    def filter_changed(self):
+        self.page_number = 0
+        self.send(dict(action='library_view',filter=self.filters.currentData(),page=0))
+
+    def turn_page(self, delta):
+        self.send(dict(action='library_view',filter=self.filters.currentData(),page=max(0,self.page_number+delta)))
+
+    def selected_task(self):
+        indexes = self.task_table.selectionModel().selectedRows()
+        return self.task_model.rows[indexes[0].row()] if indexes else {}
+
+    def show_task_detail(self):
+        task = self.selected_task()
+        self.task_detail.setText('\n'.join(REASONS.get(task[k],task[k]) for k in ('reason','metadata_reason','acceptance_reason') if task.get(k)) or '当前没有额外错误提示。')
+
+    def task_command(self, action):
+        task = self.selected_task()
+        if task:
+            self.send(dict(action=action,task_id=task['id']))
+
+    def open_request(self):
+        ident = self.selected_task().get('request_id','')
+        if re.fullmatch(r'[A-Za-z0-9]{1,40}',ident):
+            QDesktopServices.openUrl(QUrl('https://www.ablesci.com/assist/detail?id='+ident))
+
+    def open_item(self):
+        key = self.selected_task().get('item_key','')
+        if re.fullmatch(r'[A-Z0-9]{8}',key):
+            QDesktopServices.openUrl(QUrl('zotero://select/library/items/'+key))
+
+    def open_extension(self):
+        path = Path(sys.executable).parent if getattr(sys,'frozen',False) else SOURCE/'zotero-extension'
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def copy_mcp(self):
+        command = self.engine_command()
+        value = dict(mcpServers={'wenxianqiao':dict(command=command[0],args=command[1:]+['mcp',str(self.root/'control.sock')])})
+        QApplication.clipboard().setText(json.dumps(value,ensure_ascii=False,indent=2))
+        self.notice('已复制本机 MCP 配置，不含密码或密钥。')
+
+    def engine_finished(self, code, _status):
+        self.finished = True
+        if self.closing:
+            self.close()
+        else:
+            self.notice(f'后台已退出（{code}）；不会自动重启或重复提交。')
+            self.start_button.setEnabled(False)
+            self.submit_button.setEnabled(False)
+
+    def closeEvent(self, event):
+        if not self.closing:
+            try:
+                save_private_json(self.prefs_path,dict(**self.policy(),ai=self.ai.isChecked(),
+                    destination=self.destination.text(),collection=self.collections.currentData()))
+            except Exception:
+                self.notice('界面配置保存失败。')
+        if not self.finished:
+            if not self.closing:
+                self.send({'action':'shutdown'})
+                self.process.closeWriteChannel()
+                self.closing = True
+                self.notice('正在安全退出，等待当前网络写入收尾；不会强杀进程。')
+                self.centralWidget().setEnabled(False)
+            event.ignore()
+        else:
+            self.instance_lock.close()
+            event.accept()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data-dir',type=Path)
+    parser.add_argument('--smoke',action='store_true')
+    parser.add_argument('--preview-dir',type=Path)
+    args = parser.parse_args()
+    if (args.smoke or args.preview_dir) and not args.data_dir:
+        parser.error('Isolated --data-dir is required for smoke/preview.')
+    app = QApplication(sys.argv[:1])
+    app.setStyle('Fusion')
+    app.setStyleSheet('''
+        QWidget { font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; font-size: 13px; color: #24232a; }
+        QMainWindow, QStackedWidget, QWidget#page { background: #ffffff; }
+        QLabel#heading { font-size: 26px; font-weight: 600; }
+        QLabel#brand { font-size: 21px; font-weight: 600; }
+        QPushButton { min-height: 18px; padding: 7px 12px; border: 1px solid #d6d3dc; border-radius: 6px; background: #f6f5f9; }
+        QPushButton:hover { background: #ebe5f5; border-color: #6447b3; }
+        QPushButton:focus { border: 2px solid #6447b3; }
+        QPushButton#primary { background: #6447b3; color: white; border-color: #6447b3; }
+        QPushButton:disabled { color: #77727f; background: #f0eef3; }
+        QLineEdit, QSpinBox, QComboBox { min-height: 18px; padding: 6px; border: 1px solid #d6d3dc; border-radius: 5px; background: white; }
+        QPlainTextEdit { padding: 6px; border: 1px solid #d6d3dc; border-radius: 5px; background: white; }
+        QTableView { border: 0; background: white; alternate-background-color: #f5f4f7; selection-background-color: #e9e2f5; selection-color: #24232a; }
+        QHeaderView::section { padding: 8px; background: #f5f4f7; border: 0; text-align: left; }
+        QSplitter::handle { background: #e9e7ed; }
+        QStatusBar { color: #4e4858; }
+    ''')
+    try:
+        window = Window(args.data_dir or data_root(),launch=not bool(args.preview_dir))
+    except Exception as exc:
+        QMessageBox.critical(None,'无法启动文献桥','数据目录可能正被另一个实例占用或权限异常：'+type(exc).__name__)
+        return 2
+    window.show()
+    if args.preview_dir:
+        args.preview_dir.mkdir(parents=True,exist_ok=True)
+        def capture():
+            window.task_model.replace([dict(id=str(i),title=title,doi='10.0000/demo-'+str(i),category=category)
+                for i,(title,category) in enumerate([
+                    ('示例：论文已导入指定分类','complete'),('示例：等待科研通全文','waiting'),
+                    ('示例：预算上限待核对','review')])])
+            for index,name in enumerate(('help','request','settings')):
+                window.navigate(index)
+                app.processEvents()
+                window.grab().save(str(args.preview_dir/(name+'.png')))
+            window.navigate(1)
+            window.resize(860,620)
+            window.toggle_policy()
+            app.processEvents()
+            window.grab().save(str(args.preview_dir/'request-small.png'))
+            window.close()
+        QTimer.singleShot(200,capture)
+    if args.smoke:
+        QTimer.singleShot(1600,window.close)
+    return app.exec()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

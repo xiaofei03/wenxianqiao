@@ -13,17 +13,17 @@ import stat
 from personal_download import DownloadError
 from paper_core import validate_pdf
 from zotero_bridge import Client
+from platform_runtime import data_root, private_file
 
 
 class DurableZotero:
     def __init__(self, client=None, token_path=None):
         self.client = client or Client()
-        self.token_path = Path(token_path or Path.home() / 'Library/Application Support/AbleSci Helper/zotero-bridge.token')
+        self.token_path = Path(token_path or data_root() / 'zotero-bridge.token')
 
     def call(self, action, **values):
         try:
-            info = self.token_path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            if not private_file(self.token_path):
                 raise ValueError()
             token = self.token_path.read_text().strip()
             if len(token) < 32 or len(token) > 128:

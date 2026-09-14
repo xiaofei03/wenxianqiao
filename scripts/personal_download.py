@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from platform_runtime import hidden_process
 
 from free_sources import FreeSources
 from paper_core import cached_crossref, doi_normalize, validate_pdf, parallel_metadata
@@ -45,7 +46,7 @@ def lookup(root, doi, stop, seconds=90, mode='personal-resolve'):
     env, result_path = child_environment(root)
     with tempfile.TemporaryFile() as output:
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
-                                 stderr=subprocess.DEVNULL, env=env)
+                                 stderr=subprocess.DEVNULL, env=env, **hidden_process())
         deadline = time.monotonic() + seconds
         try:
             while child.poll() is None:
@@ -78,7 +79,10 @@ def lookup(root, doi, stop, seconds=90, mode='personal-resolve'):
 
 
 def rename_exclusive(source, target):
-    """macOS atomic, same-volume rename that NEVER replaces an existing file."""
+    """Atomic same-volume publication that NEVER replaces an existing file."""
+    if os.name == 'nt':
+        os.rename(source, target)  # Windows rename fails when destination exists.
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     function = libc.renamex_np
     function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]

@@ -11,8 +11,9 @@ import socketserver
 import stat
 import sys
 import threading
+from platform_runtime import data_root
 
-DEFAULT_SOCKET = Path.home() / 'Library/Application Support/AbleSci Helper/control.sock'
+DEFAULT_SOCKET = data_root() / 'control.sock'
 
 
 def schema(properties=None, required=None):
@@ -58,6 +59,12 @@ def validate_tool(name, arguments):
 
 
 class LocalServer:
+    def __new__(cls, path, callback):
+        if os.name == 'nt':
+            from windows_control import WindowsServer
+            return WindowsServer(path, callback, validate_tool)
+        return super().__new__(cls)
+
     def __init__(self, path, callback):
         self.path = Path(path)
         self.callback = callback
@@ -108,6 +115,9 @@ class LocalServer:
 
 def call_app(path, name, arguments):
     validate_tool(name, arguments)
+    if os.name == 'nt':
+        from windows_control import call
+        return call(path, name, arguments)
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(90)
         client.connect(str(path))

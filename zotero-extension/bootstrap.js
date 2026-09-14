@@ -80,7 +80,9 @@ function checkedFile(path) {
         if (part.isSymlink()) fail('zotero_attachment_conflict');
     }
     file.normalize();
-    if (!file.path.startsWith(appRoot + '/library-staging/') || !file.isFile()
+    const staging = Zotero.File.pathToFile(PathUtils.join(appRoot, 'library-staging'));
+    staging.normalize();
+    if (!staging.contains(file, true) || !file.isFile()
         || file.fileSize < 1000 || file.fileSize > 100 * 1024 * 1024
         || !file.leafName.endsWith('.pdf')) fail('zotero_attachment_conflict');
     return file;
@@ -153,8 +155,14 @@ async function execute(data) {
 async function startup({ id, version, rootURI }) {
     Zotero = ChromeUtils.importESModule('chrome://zotero/content/zotero.mjs').Zotero;
     await Zotero.initializationPromise;
-    appRoot = PathUtils.join(Services.dirsvc.get('Home', Components.interfaces.nsIFile).path,
-        'Library', 'Application Support', 'AbleSci Helper');
+    if (Zotero.isWin) {
+        const local = Services.env.get('LOCALAPPDATA');
+        if (!local || !/^[A-Za-z]:[\\/]/.test(local)) fail('zotero_extension_required');
+        appRoot = PathUtils.join(local, 'AbleSci Helper');
+    } else {
+        appRoot = PathUtils.join(Services.dirsvc.get('Home', Components.interfaces.nsIFile).path,
+            'Library', 'Application Support', 'AbleSci Helper');
+    }
     await IOUtils.makeDirectory(appRoot, {permissions:0o700, ignoreExisting:true});
     const tokenPath = PathUtils.join(appRoot, 'zotero-bridge.token');
     try { bridgeToken = (await IOUtils.readUTF8(tokenPath)).trim(); } catch (_) {}
@@ -163,7 +171,7 @@ async function startup({ id, version, rootURI }) {
         bridgeToken = uuid() + uuid();
         await IOUtils.writeUTF8(tokenPath, bridgeToken, {mode:'overwrite', permissions:0o600});
     }
-    await IOUtils.setPermissions(tokenPath, 0o600);
+    if (!Zotero.isWin) await IOUtils.setPermissions(tokenPath, 0o600);
     Zotero.Server.Endpoints[endpoint] = function () {};
     Zotero.Server.Endpoints[endpoint].prototype = {
         supportedMethods:['POST'], supportedDataTypes:['application/json'], permitBookmarklet:false,

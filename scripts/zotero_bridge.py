@@ -146,7 +146,11 @@ class Client:
             parsed = urllib.parse.urlsplit(url)
             if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost'):
                 continue
-            file = Path(urllib.parse.unquote(parsed.path))
+            from platform_runtime import decode_file_url
+            try:
+                file = Path(decode_file_url(url))
+            except ValueError:
+                continue
             if not file.is_file() or file.is_symlink():
                 continue
             if digest and hashlib.sha256(file.read_bytes()).hexdigest() != digest:
@@ -164,7 +168,7 @@ def import_pdf(root, file, meta, target_id, key, stop, client=None):
         raise DownloadError('download_cancelled')
     digest = hashlib.sha256(file.read_bytes()).hexdigest()
     receipt = Path(root) / 'import.json'
-    job = json.loads(receipt.read_text()) if receipt.exists() else {}
+    job = json.loads(receipt.read_text(encoding='utf-8')) if receipt.exists() else {}
     if job and (job.get('doi') != meta['doi'] or job.get('collection') != key):
         raise DownloadError('zotero_import_pending')
     def save(state):
@@ -239,7 +243,7 @@ def deliver(root, command, stop, downloader, progress, client=None):
     folder.mkdir(exist_ok=True, mode=0o700)
     started = time.monotonic()
     if ready.exists():
-        result = json.loads(ready.read_text())
+        result = json.loads(ready.read_text(encoding='utf-8'))
     else:
         result = downloader(folder)
         temporary = ready.with_suffix('.new')

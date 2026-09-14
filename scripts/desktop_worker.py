@@ -6,7 +6,6 @@ or queues commands; authentication secrets live in memory and never enter logs.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -28,6 +27,7 @@ import request_download
 import zotero_bridge
 import library_tasks
 import library_mcp
+from platform_runtime import lock_file, protect_path
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
@@ -39,6 +39,8 @@ class DesktopWorker:
     def __init__(self, root, emit=None, site_factory=bot.Site):
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == 'nt':
+            protect_path(self.root)
         self.output_lock = threading.Lock()
         self.emit_callback = emit
         self.site_factory = site_factory
@@ -134,6 +136,11 @@ class DesktopWorker:
             elif action == 'library_view':
                 self.library_engine().set_view(self.owner or 'local', command.get('filter','all'), command.get('page',0))
                 result = dict(view_updated=True)
+            elif action == 'library_zotero_probe':
+                # Preserve the existing macOS event contract while allowing this
+                # read-only action to wait for a safe checkpoint during helping.
+                result = zotero_bridge.Client().probe()
+                self.emit('zotero_targets', scope='request', version=result['version'], targets=result['targets'])
             elif action == 'mcp_config':
                 # Fail closed on invalid UI edits; never keep stale paid settings active.
                 self.mcp_enabled = False
@@ -324,7 +331,7 @@ class DesktopWorker:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock = (folder / 'run.lock').open('a')
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lock)
         except BlockingIOError:
             lock.close()
             raise bot.Halt('another_runner_owns_this_work_directory') from None
@@ -659,7 +666,7 @@ class DesktopWorker:
             except personal_download.DownloadError as exc:
                 self.emit('library_error',scope='request',reason=str(exc))
                 return
-        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config'):
+        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config', 'library_zotero_probe'):
             try:
                 self.controls.put_nowait(command)
             except queue.Full:
@@ -759,6 +766,9 @@ class DesktopWorker:
 
 def main():
     os.umask(0o077)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     if len(sys.argv) > 1 and sys.argv[1] == 'mcp':
         return library_mcp.main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
@@ -778,21 +788,26 @@ def main():
         pending = b''
         try:
             while not worker.closing.is_set():
-                if not select.select([sys.stdin.fileno()], [], [], .2)[0]:
+                # Windows select() accepts sockets, not redirected stdin pipes.
+                # Raw os.read avoids buffered-stdio locks in this daemon on exit.
+                if os.name != 'nt' and not select.select([sys.stdin.fileno()], [], [], .2)[0]:
                     continue
                 chunk = os.read(sys.stdin.fileno(), 16385)
                 if not chunk:
                     break
                 pending += chunk
-                if len(pending) > 16384:
-                    worker.emit('error', reason='command_too_large')
-                    break
                 while b'\n' in pending:
                     line, pending = pending.split(b'\n', 1)
+                    if len(line) > 16384:
+                        worker.emit('error', reason='command_too_large')
+                        return
                     try:
                         worker.accept(json.loads(line))
                     except (ValueError, UnicodeError):
                         worker.emit('error', reason='invalid_command')
+                if len(pending) > 16384:
+                    worker.emit('error', reason='command_too_large')
+                    break
         finally:
             worker.accept({'action': 'shutdown'})
     reader = threading.Thread(target=read_input, daemon=True)
