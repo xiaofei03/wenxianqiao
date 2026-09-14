@@ -11,7 +11,10 @@ Windows 使用独立 Qt 界面，沿用共享检索引擎。首次使用须自�
 有 D 盘时建议 D:\Apps\Wenxianqiao；没有 D 盘也能选择其他位置。
 程序安装目录和本机账号/任务数据分离，卸载保留用户数据。
 
-构建通过后，可从 Actions 对应运行的 `Windows-Setup` 工件下载。
+已完成原生 Windows 构建及离线安装验收。
+请从 [Releases](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.3.0-preview2)
+下载真正的安装 EXE；也可从 Actions 对应运行的 `Windows-Setup` 工件下载。
+详见 [测试记录与SHA256](docs/windows-preview2-validation.md)。
 源码 ZIP、BUILD.cmd 和 installer.iss 均不是可直接安装的软件。
 目标 Windows 11 x64；云端自动检查不能代替真实科研通账号及 Zotero 安装的端到端验收。
 当前未进行商业代码签名，不要为了安装而关闭 Windows 安全功能。
