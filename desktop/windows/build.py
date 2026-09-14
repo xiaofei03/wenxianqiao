@@ -85,6 +85,9 @@ def compile_installer(compiler, app, output, icon):
 def build(output, compiler=None):
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64','x86_64') or sys.maxsize < 2**32:
         raise RuntimeError('Build requires Windows x64 with 64-bit Python; no cross-compilation claim.')
+    # PyInstaller resolves icon paths relative to its generated spec directory.
+    # Absolute outputs prevent a relative --output-root being prepended twice.
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     from PySide6.QtGui import QImage
     icon = output/'BookBridge.ico'
