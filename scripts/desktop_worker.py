@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""Private stdin/stdout JSON protocol for the native app. No listener or AI service.
+
+The single engine thread owns session + SQLite. Input thread only requests stop
+or queues commands; authentication secrets live in memory and never enter logs.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import select
+import signal
+import sys
+import threading
+import time
+import http.cookiejar
+from types import SimpleNamespace
+from urllib.parse import urlsplit, urljoin, parse_qs
+
+import assist_bot as bot
+import personal_download
+import request_download
+import zotero_bridge
+import library_tasks
+import library_mcp
+from platform_runtime import lock_file, protect_path, installer_guard
+from help_scheduler import Scheduler
+from checkin import DailyCheckin
+from account_points import AccountPoints
+
+PROTOCOL = 1
+
+
+class DesktopWorker:
+    def __init__(self, root, emit=None, site_factory=bot.Site):
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == 'nt':
+            protect_path(self.root)
+        self.output_lock = threading.Lock()
+        self.emit_callback = emit
+        self.site_factory = site_factory
+        self.site = None
+        self.owner = None
+        self.ledger = None
+        self.lock_file = None
+        self.busy = threading.Event()
+        self.closing = threading.Event()
+        self.requested_stop = threading.Event()
+        self.commands = queue.Queue(maxsize=1)
+        self.state = 'signed_out'
+        self.run_started = None
+        self.run_initial_attempts = None
+        self.log_path = self.root / 'desktop.log'
+        self.auto_checkin = False  # GUI sends the visible default explicitly.
+        self.checkin = None
+        self.checkin_immediate = threading.Event()
+        self.points = AccountPoints()
+        self.session_expired = False
+        self.pending_request = queue.Queue(maxsize=1)
+        self.request_stop = threading.Event()
+        self.request_scope = False
+        self.request_pending = threading.Event()
+        self.library = None
+        self.controls = queue.Queue(maxsize=32)
+        self.mcp_server = None
+        self.mcp_enabled = False
+        self.mcp_request_settings = None
+        self.library_retry_at = 0
+
+    def library_engine(self):
+        if self.library is None:
+            self.library = library_tasks.LibraryTasks(self.root, self.emit)
+        return self.library
+
+    def mcp_call(self, command):
+        if not self.mcp_enabled or self.closing.is_set():
+            return dict(error='mcp_not_enabled')
+        response = queue.Queue(maxsize=1)
+        envelope = dict(action='mcp_call', command=command, response=response, cancelled=threading.Event())
+        self.controls.put_nowait(envelope)
+        deadline = time.monotonic()+80
+        while time.monotonic() < deadline and not self.closing.is_set():
+            try:
+                return response.get(timeout=.5)
+            except queue.Empty:
+                pass
+        envelope['cancelled'].set()
+        return dict(error='command_pending_review_before_retry')
+
+    def service_controls(self):
+        try:
+            command = self.controls.get_nowait()
+        except queue.Empty:
+            return
+        response = command.get('response')
+        try:
+            if command.get('cancelled') and command['cancelled'].is_set():
+                return
+            action = command['action']
+            external = action == 'mcp_call'
+            if external:
+                if not self.mcp_enabled:
+                    raise personal_download.DownloadError('mcp_not_enabled')
+                name = command['command']['name']
+                args = command['command'].get('arguments', {})
+                library_mcp.validate_tool(name, args)
+                if name == 'status':
+                    result = dict(logged_in=bool(self.site), account=self.owner,
+                                  request_settings=self.mcp_request_settings, budget_scope='per_submission_batch')
+                elif name == 'list_collections':
+                    info = zotero_bridge.Client().probe()
+                    result = dict(collections=info['targets'], version=info['version'])
+                elif name == 'list_tasks':
+                    result = dict(tasks=[{k:r[k] for k in ('id','doi','state','reason','title','item_key','request_id','next_check','reserved') if k in r}
+                                        for r in self.library_engine().store.rows(self.owner or 'local')][-1000:])
+                elif name == 'cancel_task':
+                    self.library_engine().cancel(args['task_id'], self.owner)
+                    result = dict(cancelled=args['task_id'])
+                else:
+                    settings = self.mcp_submission(args)
+                    result = self.submit_library(settings)
+            elif action == 'library_submit':
+                result = self.submit_library(command)
+                self.emit('library_submitted', scope='request', **result)
+            elif action == 'library_cancel':
+                self.library_engine().cancel(command['task_id'], self.owner)
+                result = dict(cancelled=command['task_id'])
+            elif action == 'library_retry':
+                self.library_engine().retry(command['task_id'], self.owner)
+                result = dict(retried=command['task_id'])
+            elif action == 'library_view':
+                self.library_engine().set_view(self.owner or 'local', command.get('filter','all'), command.get('page',0))
+                result = dict(view_updated=True)
+            elif action == 'library_zotero_probe':
+                # Preserve the existing macOS event contract while allowing this
+                # read-only action to wait for a safe checkpoint during helping.
+                result = zotero_bridge.Client().probe()
+                self.emit('zotero_targets', scope='request', version=result['version'], targets=result['targets'])
+            elif action == 'mcp_config':
+                # Fail closed on invalid UI edits; never keep stale paid settings active.
+                self.mcp_enabled = False
+                self.mcp_request_settings = None
+                if type(command.get('enabled')) is not bool:
+                    raise personal_download.DownloadError('invalid_request_options')
+                if command['enabled']:
+                    policy=command.get('request_settings')
+                    if not isinstance(policy,dict):
+                        raise personal_download.DownloadError('invalid_request_options')
+                    request_download.options(policy)
+                    if (type(policy.get('enable_request')) is not bool or type(policy.get('batch_cap')) is not int
+                            or not 10 <= policy['batch_cap'] <= 10000):
+                        raise personal_download.DownloadError('invalid_request_options')
+                    self.mcp_request_settings={k:policy[k] for k in ('enable_request','reward','point_cap','batch_cap','wait_minutes','fast','auto_reward')}
+                if command['enabled'] and self.mcp_server is None:
+                    self.mcp_server = library_mcp.LocalServer(self.root/'control.sock', self.mcp_call)
+                self.mcp_enabled = command['enabled']
+                result = dict(enabled=self.mcp_enabled)
+                self.emit('mcp_configured', **result)
+            else:
+                raise personal_download.DownloadError('unknown_command')
+            if response:
+                response.put_nowait(result)
+        except Exception as exc:
+            if command.get('action') == 'mcp_config':
+                self.emit('mcp_configured', enabled=False)
+            reason = str(exc) if isinstance(exc, (personal_download.DownloadError, bot.Halt)) else type(exc).__name__
+            if response:
+                response.put_nowait(dict(error=reason))
+            else:
+                self.emit('library_error', scope='request', reason=reason)
+
+    def mcp_submission(self, args):
+        if not self.mcp_request_settings:
+            raise personal_download.DownloadError('request_settings_required')
+        settings=dict(self.mcp_request_settings)
+        paid=args.get('enable_request',settings['enable_request'])
+        if paid and not settings['enable_request']:
+            raise personal_download.DownloadError('request_paid_disabled')
+        # Older clients may request stricter limits, but never raise the visible GUI limits.
+        for key in ('reward','point_cap','batch_cap'):
+            if key in args:
+                if args[key] > settings[key]:
+                    raise personal_download.DownloadError('request_settings_exceeded')
+                settings[key]=args[key]
+        settings.update(dois=args['dois'], enable_request=paid, destination_mode='zotero',
+                        zotero_collection=args['collection'])
+        request_download.options(settings)
+        return settings
+
+    def submit_library(self, command):
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL','')):
+            raise personal_download.DownloadError('contact_email_required')
+        dois = library_tasks.parse_dois(command.get('dois', command.get('doi','')))
+        balance = None
+        if command.get('enable_request', True) and len(dois) > 1:
+            if not self.site:
+                raise personal_download.DownloadError('request_login_required')
+            from account_points import balance as read_balance
+            balance = read_balance(self.site.call('/assist/create'))
+        ids = self.library_engine().submit(command, self.owner, balance)
+        return dict(task_ids=ids)
+
+    def emit(self, kind, **values):
+        event = dict(type=kind, at=time.time(), **values)
+        if self.request_scope:
+            event.setdefault('scope', 'request')
+        with self.output_lock:
+            if self.emit_callback:
+                self.emit_callback(event)
+            else:
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    def status(self, state, reason=None):
+        if not self.request_scope:
+            self.state = state
+        self.log(dict(at=time.time(), stage='worker_state', status=state, reason=reason))
+        self.emit('state', state=state, reason=reason, account=self.owner,
+                  logged_in=self.site is not None, data_dir=str(self.root))
+
+    def log(self, event):
+        # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
+        keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
+                'queue_inclusive_seconds', 'attempt', 'route', 'method',
+                'delay_seconds', 'inspected', 'reason', 'status', 'phase',
+                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached')
+        clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
+        self.emit('log', event=clean)
+        try:
+            # Bounded local log: active 2 MiB plus one older segment. No secrets.
+            if self.log_path.exists() and self.log_path.stat().st_size > 2 * 1024 * 1024:
+                self.log_path.replace(self.root / 'desktop.previous.log')
+            with self.log_path.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined'):
+            self.snapshot()
+
+    def snapshot(self):
+        if not self.ledger:
+            return
+        rows = self.ledger.db.execute("SELECT id,state,data FROM jobs WHERE state!='skip_user_archived' ORDER BY updated DESC LIMIT 100").fetchall()
+        jobs = []
+        for ident, state, raw in rows:
+            record = json.loads(raw)
+            item = record.get('item', record)
+            observation = record.get('remote_observation', {})
+            artifact = record.get('artifact', {})
+            jobs.append(dict(id=ident, state=state, title=str(item.get('title', ''))[:180],
+                             doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
+                             reason=str(artifact.get('reason', ''))[:1200]))
+        self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
+                  attempted_today=self.ledger.attempted_today(),
+                  run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
+                  elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
+
+    def close_account(self):
+        self.mcp_enabled = False
+        self.mcp_request_settings = None
+        self.emit('mcp_configured', enabled=False)
+        self.session_expired = False
+        self.points = AccountPoints()
+        self.checkin = None
+        self.checkin_immediate.clear()
+        self.site = None
+        self.owner = None
+        self.run_started = None
+        self.run_initial_attempts = None
+        if self.ledger:
+            self.ledger.db.close()
+            self.ledger = None
+        if self.lock_file:
+            self.lock_file.close()
+            self.lock_file = None
+
+    def cleanup_logs_if_safe(self):
+        if not self.ledger or self.has_uncertain():
+            return
+        for path in (self.log_path, self.root / 'desktop.previous.log', self.root / 'runtime.jsonl'):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def login(self, command):
+        self.close_account()
+        self.auto_checkin = command.get('auto_checkin') is True
+        self.status('signing_in')
+        saved = command.pop('session', None)
+        username = command.pop('username', '')
+        password = command.pop('password', '')
+        if saved is None and (not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password):
+            raise bot.Halt('credentials_required')
+        if len(username) > 320 or len(password) > 1024:
+            raise bot.Halt('invalid_credentials_length')
+        site = self.site_factory()
+        try:
+            if saved is None:
+                site.login(username.strip(), password)
+            else:
+                if not isinstance(saved, list) or not 0 < len(saved) <= 100:
+                    raise bot.Halt('saved_login_expired')
+                for record in saved:
+                    if not isinstance(record, dict) or record.get('domain', '').lstrip('.') not in ('ablesci.com', 'www.ablesci.com'):
+                        raise bot.Halt('saved_login_expired')
+                    cookie = http.cookiejar.Cookie(**record)
+                    if not cookie.is_expired():
+                        site.jar.set_cookie(cookie)
+        finally:
+            password = None
+        root = bot.Page(site.call('/my/home')).root
+        ids = set()
+        for a in root.all('a'):
+            p = urlsplit(urljoin(bot.BASE, a.attrs.get('href', '')))
+            if p.netloc == 'www.ablesci.com' and p.path == '/user/home':
+                ids.update(parse_qs(p.query).get('id', []))
+        if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
+            # Only an explicit login form establishes expiry; unknown/challenge pages
+            # remain review states and must not trigger repeated credential login.
+            if saved is not None and any(root.all('form')) and any(
+                    node.attrs.get('type') == 'password' for node in root.all('input')):
+                raise bot.Halt('saved_login_expired')
+            raise bot.Halt('logged_in_account_id_not_confirmed')
+        owner = next(iter(ids))
+        folder = self.root / 'accounts' / owner
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock = (folder / 'run.lock').open('a')
+        try:
+            lock_file(lock)
+        except BlockingIOError:
+            lock.close()
+            raise bot.Halt('another_runner_owns_this_work_directory') from None
+        self.lock_file = lock
+        self.ledger = bot.Ledger(folder)
+        self.ledger.compact_records = True
+        self.site, self.owner = site, owner
+        self.checkin = DailyCheckin(folder)
+        self.checkin_immediate.set()
+        if self.requested_stop.is_set():
+            raise bot.StopRequested('stopped')
+        self.snapshot()
+        self.status('ready')
+
+        # Login succeeds independently of queue recovery. Existing polls resume
+        # at the next serial maintenance checkpoint, without re-posting a DOI.
+        if self.library is not None or (self.root/'library-tasks.sqlite').exists():
+            try:
+                self.library_engine().resume_after_login(owner)
+                self.library_retry_at = 0
+            except Exception:
+                self.library_retry_at = time.monotonic()+60
+                self.emit('library_error', scope='request', reason='task_queue_failed')
+
+        if command.get('remember_login') is True:
+            self.export_session()
+
+    def export_session(self):
+        if not self.site or not self.owner:
+            raise bot.Halt('login_required')
+        keys = ('version', 'name', 'value', 'port', 'port_specified', 'domain', 'domain_specified',
+                'domain_initial_dot', 'path', 'path_specified', 'secure', 'expires', 'discard',
+                'comment', 'comment_url', 'rfc2109')
+        records = []
+        for cookie in self.site.jar:
+            if cookie.domain.lstrip('.') in ('ablesci.com', 'www.ablesci.com') and not cookie.is_expired():
+                record = {key: getattr(cookie, key) for key in keys}
+                record['rest'] = cookie._rest
+                records.append(record)
+        self.emit('saved_session', session=records)  # private pipe only, never log()
+
+    def maintenance_tick(self, should_yield=lambda: False):
+        self.service_controls()
+        if should_yield():
+            return
+        if not self.closing.is_set() and not self.requested_stop.is_set():
+            if self.library is None and (self.root/'library-tasks.sqlite').exists() and time.monotonic() >= self.library_retry_at:
+                try:
+                    self.library_engine()
+                except Exception:
+                    self.library_retry_at = time.monotonic()+60
+                    self.emit('library_error', scope='request', reason='task_queue_failed')
+            if self.library is not None and os.environ.get('SCANSCI_EMAIL') and time.monotonic() >= self.library_retry_at:
+                prior_scope = self.request_scope
+                self.request_scope = True
+                try:
+                    self.library.tick(self.site, self.owner, self.closing)
+                    if self.site and not self.closing.is_set() and not should_yield():
+                        self.library.repair_metadata_tick(self.owner)
+                except Exception:
+                    self.library_retry_at = time.monotonic()+60
+                    self.emit('library_error', scope='request', reason='task_queue_failed')
+                finally:
+                    self.request_scope = prior_scope
+        if should_yield():
+            return
+        if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
+            try:
+                self.points.tick(self.site, self.emit, busy=self.busy.is_set())
+            except bot.Halt:
+                self.session_expired = True
+                self.emit('session_expired')
+                if self.busy.is_set():
+                    self.requested_stop.set()
+                    bot.STOP.set()
+                else:
+                    self.close_account()
+                    self.status('signed_out', 'login_required')
+        if not should_yield():
+            self.checkin_tick()
+
+    def checkin_tick(self):
+        if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
+            return
+        immediate = self.checkin_immediate.is_set()
+        self.checkin_immediate.clear()
+        if not self.checkin.due(immediate):
+            return
+        self.emit('checkin', status='checking')
+        try:
+            result = self.checkin.run(self.site, enabled=lambda: self.auto_checkin and not self.closing.is_set() and not self.requested_stop.is_set())
+        except Exception:
+            result = dict(status='network_or_login_review')
+        self.emit('checkin', **result)
+
+    @staticmethod
+    def options(command):
+        hours = command.get('hours', 1)
+        cap = command.get('max_uploads', 5)
+        live = command.get('allow_upload', False)
+        if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 168:
+            raise bot.Halt('hours_must_be_between_zero_and_168')
+        if type(cap) is not int or not 1 <= cap <= 10000:
+            raise bot.Halt('upload_cap_must_be_1_to_10000')
+        if type(live) is not bool:
+            raise bot.Halt('invalid_upload_authorization')
+        return hours, cap, live
+
+    def run(self, command):
+        hours, cap, live = self.options(command)
+        if not self.site or not self.ledger:
+            raise bot.Halt('login_required')
+        bot.require_pdf_runtime()
+        self.run_started = time.monotonic()
+        end = self.run_started + hours * 3600
+        if live:
+            # Legacy unknown records must not prevent unrelated new work. Preserve
+            # them in a non-runnable state; periodic GET reconciliation can resolve.
+            for (ident,) in self.ledger.db.execute("SELECT id FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed')").fetchall():
+                bot.quarantine_upload(self.ledger, ident, 'previous_run_unconfirmed')
+        # Fixed per-run ceiling survives midnight; count unique lifetime write IDs.
+        initial = self.attempts()
+        self.run_initial_attempts = initial
+        args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
+            max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
+            lookup_workers=3, lookup_seconds=25, continue_uncertain=True,
+            unverified_sharing=command.get('unverified_sharing') is True,
+            upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
+        scheduler = Scheduler(self.site, self.ledger, live)
+        self.run_scheduler = scheduler
+        args.scheduler = scheduler
+        args.ephemeral_papers = True
+        args.continuous = True
+        self.status('running')
+        # Discovery gets the first slot; persisted per-record cooldowns prevent
+        # repeated start/stop cycles from hammering the same uncertain uploads.
+        next_reconcile = time.monotonic()+30
+        def maintenance():
+            nonlocal next_reconcile
+            should_yield = getattr(args,'result_pending',lambda:False)
+            if should_yield():
+                return
+            self.service_request()
+            self.maintenance_tick(should_yield)
+            if live and not should_yield():
+                next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile, 300)
+            args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
+        args.maintenance = maintenance
+        failures = 0
+        reason = 'duration_complete'
+        while time.monotonic() < end and not bot.STOP.is_set():
+            self.service_request()
+            self.maintenance_tick()
+            remaining = cap - (self.attempts() - initial)
+            if live and remaining <= 0:
+                reason = 'upload_cap_reached'
+                break
+            args.max_daily_uploads = self.ledger.attempted_today() + remaining
+            try:
+                if live:
+                    next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
+                scheduler.tick(history=True)
+                candidates = scheduler.take(3)
+                bot.process_candidates(self.site, self.ledger, candidates, end, args)
+                failures = 0
+                self.snapshot()
+                if live and self.attempts() - initial >= cap:
+                    reason = 'upload_cap_reached'
+                    break
+                # Drain candidates already observed before polling slowly again.
+                # Per-site 3s request spacing and bounded PDF workers are unchanged.
+                backlog = bool(scheduler.new or scheduler.old)
+                delay = 3 if backlog else 30
+                bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
+            except bot.Halt as exc:
+                # A queue failure sets STOP to drain child lookups. Recovery is
+                # allowed for read failures with no unisolated in-flight write.
+                transient = str(exc) in ('site_http_502', 'site_http_503', 'site_http_504', 'site_timeout', 'site_transport_error')
+                uncertain = self.ledger.db.execute("SELECT 1 FROM jobs WHERE state='posting_uncertain' LIMIT 1").fetchone()
+                if not transient or uncertain or self.closing.is_set() or self.requested_stop.is_set():
+                    raise
+                failures += 1
+                if failures >= 3:
+                    raise bot.Halt('network_unavailable_after_bounded_retries') from None
+                bot.STOP.clear()
+                delay = min(15 * 2 ** (failures - 1), max(0, end - time.monotonic()))
+                self.status('recovering', str(exc))
+                self.log(dict(stage='network_backoff', delay_seconds=delay, attempt=failures))
+                bot.STOP.wait(delay)
+                if not bot.STOP.is_set():
+                    self.status('running')
+        self.snapshot()
+        scheduler.close()
+        self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
+
+    def has_uncertain(self):
+        return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed','upload_quarantined') LIMIT 1").fetchone())
+
+    def service_request(self):
+        """Cooperative account handoff; never interrupts a site write or resets run limits."""
+        try:
+            command = self.pending_request.get_nowait()
+        except queue.Empty:
+            return
+        self.emit('request_handoff', paused=True)
+        self.request_scope = True
+        try:
+            if self.request_stop.is_set() or self.closing.is_set() or bot.STOP.is_set():
+                self.status('download_failed', 'requested')
+            else:
+                self.dispatch(command)
+        except Exception as exc:
+            if any(s in str(exc) for s in ('login', 'verification', 'challenge')):
+                self.session_expired = True
+                self.requested_stop.set()
+                self.emit('session_expired', scope='help')
+            self.status('download_failed', str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__)
+        finally:
+            command.clear()
+            self.request_scope = False
+            self.request_pending.clear()
+            if self.requested_stop.is_set():
+                bot.STOP.set()
+            self.emit('request_handoff', paused=False)
+
+    def check_pending(self):
+        if not self.site or not self.ledger:
+            raise bot.Halt('login_required')
+        self.status('checking_uploads')
+        # One bounded readback pass per user action, with uncertainty prioritized.
+        bot.reconcile(self.site, self.ledger, limit=3, own_id=self.owner, uncertain_only=True)
+        if bot.STOP.is_set():
+            raise bot.StopRequested('stopped')
+        self.snapshot()
+        if self.has_uncertain():
+            self.status('ready', 'upload_checks_pending')
+        else:
+            self.status('ready', 'upload_checks_complete')
+
+    def attempts(self):
+        return self.ledger.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain'").fetchone()[0]
+
+    def dispatch(self, command):
+        action = command.get('action')
+        if action in ('start', 'personal_download') and command.get('require_contact_email') is True:
+            if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL', '')):
+                raise bot.Halt('contact_email_required')
+        if action == 'login':
+            self.login(command)
+        elif action == 'save_session':
+            self.export_session()
+        elif action == 'start':
+            try:
+                self.run(command)
+            finally:
+                scheduler = getattr(self, 'run_scheduler', None)
+                if scheduler:
+                    scheduler.close()
+                    self.run_scheduler = None
+        elif action == 'reconcile':
+            self.check_pending()
+        elif action == 'zotero_probe':
+            try:
+                info = zotero_bridge.Client().probe()
+                self.emit('zotero_targets', version=info['version'], targets=info['targets'])
+            except personal_download.DownloadError as exc:
+                self.emit('zotero_targets', reason=str(exc), targets=[])
+            except Exception:
+                self.emit('zotero_targets', reason='zotero_api_required', targets=[])
+        elif action == 'personal_download':
+            # The UI launches a separate engine/data root for this operation.
+            # No account, upload authority, sharing license or ledger is needed.
+            self.status('downloading')
+            try:
+                mode = command.get('destination_mode', 'local')
+                if mode not in ('local', 'zotero'):
+                    raise personal_download.DownloadError('invalid_destination_mode')
+                stop = self.request_stop if self.request_scope else self.requested_stop
+                progress = lambda phase, **facts: self.emit('download_progress', phase=phase, **facts)
+                def acquire(folder):
+                    if command.get('enable_request') is True:
+                        return request_download.download(self.root, command.get('doi'), str(folder),
+                            stop, self.site, self.owner, command, progress=progress)
+                    return personal_download.download(
+                        Path(folder) / 'cache' if mode == 'zotero' else self.root / 'downloads',
+                        command.get('doi'), str(folder), stop, progress=progress)
+                if mode == 'zotero':
+                    result = zotero_bridge.deliver(self.root, command, stop, acquire, progress)
+                else:
+                    result = acquire(command.get('destination'))
+                result.pop('_metadata', None)
+                self.status('download_complete')
+                self.emit('personal_result', **result)
+            except personal_download.DownloadError as exc:
+                if self.request_scope and any(s in str(exc) for s in ('login', 'verification', 'challenge')):
+                    self.session_expired = True
+                    self.requested_stop.set()
+                    self.emit('session_expired', scope='help')
+                self.status('download_failed', str(exc))
+            except OSError:
+                self.status('download_failed', 'download_filesystem_error')
+        elif action == 'logout':
+            self.close_account()
+            self.status('signed_out')
+        elif action == 'configure':
+            email = command.get('SCANSCI_EMAIL', '')
+            if email and (not isinstance(email, str) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email)):
+                raise bot.Halt('invalid_contact_email')
+            keys=('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'CORE_API_KEY', 'SCANSCI_EMAIL')
+            for key in keys:
+                value = command.get(key, '')
+                if not isinstance(value, str) or len(value) > 2048 or '\n' in value or '\r' in value:
+                    raise bot.Halt('invalid_provider_configuration')
+            for key in keys:
+                value = command.get(key, '')
+                if value:
+                    os.environ[key] = value
+                else:
+                    os.environ.pop(key, None)
+            self.emit('configured')
+        else:
+            raise bot.Halt('unknown_command')
+
+    def accept(self, command):
+        if not isinstance(command, dict):
+            self.emit('error', reason='invalid_command')
+            return
+        if command.get('action') == 'library_view' and self.library is not None:
+            try:
+                if self.library.cached_view(self.owner or 'local',command.get('filter','all'),command.get('page',0)):
+                    return
+            except personal_download.DownloadError as exc:
+                self.emit('library_error',scope='request',reason=str(exc))
+                return
+        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config', 'library_zotero_probe'):
+            try:
+                self.controls.put_nowait(command)
+            except queue.Full:
+                self.emit('library_error', scope='request', reason='worker_busy')
+            return
+        if command.get('action') == 'stop_request':
+            self.request_stop.set()
+            return
+        if command.get('action') == 'queue_request':
+            if self.closing.is_set() or self.request_pending.is_set() or (self.busy.is_set() and self.state not in ('running', 'recovering')):
+                self.emit('error', scope='request', reason='worker_busy')
+                return
+            self.request_stop.clear()
+            self.request_pending.set()
+            self.pending_request.put_nowait(dict(command, action='personal_download', enable_request=True))
+            return
+        if command.get('action') == 'auto_checkin':
+            if type(command.get('enabled')) is not bool:
+                self.emit('error', reason='invalid_command')
+                return
+            self.auto_checkin = command['enabled']
+            if self.auto_checkin:
+                self.checkin_immediate.set()
+            self.emit('checkin', status='enabled' if self.auto_checkin else 'disabled')
+            return
+        if command.get('action') in ('stop', 'shutdown'):
+            if command['action'] == 'shutdown':
+                self.closing.set()
+                if self.library is not None:
+                    self.library.request_close()
+            self.requested_stop.set()
+            if command['action'] == 'shutdown':
+                self.request_stop.set()
+            elif self.request_scope:
+                # Stop the helping run after the independent request returns.
+                self.emit('state', scope='help', state='stopping', account=self.owner,
+                          logged_in=self.site is not None)
+                return
+            if self.busy.is_set():
+                self.status('stopping')
+            bot.STOP.set()
+            return
+        if self.busy.is_set() or self.closing.is_set() or self.request_pending.is_set():
+            self.emit('error', reason='worker_busy')
+            return
+        bot.STOP.clear()
+        self.requested_stop.clear()
+        self.busy.set()
+        self.commands.put_nowait(command)
+
+    def serve(self):
+        bot.log_event = self.log
+        bot.TRACE_FILE = None
+        self.emit('hello', protocol=PROTOCOL, browser_required=False, ai_required=False)
+        self.status('signed_out')
+        self.emit('idle')
+        try:
+            while not self.closing.is_set():
+                try:
+                    command = self.commands.get(timeout=.2)
+                except queue.Empty:
+                    self.service_request()
+                    self.maintenance_tick()
+                    continue
+                try:
+                    self.dispatch(command)
+                except bot.StopRequested:
+                    self.snapshot()
+                    self.status('stopped', 'requested')
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__
+                    if any(s in reason for s in ('login', 'credentials', 'verification', 'challenge', 'account_id')):
+                        self.close_account()
+                    self.snapshot()
+                    self.status('needs_review', reason)
+                finally:
+                    if command.get('action') in ('start', 'personal_download') and not self.closing.is_set():
+                        self.requested_stop.clear()
+                        bot.STOP.clear()
+                    if command.get('action') == 'start' and self.state in ('ready', 'completed', 'stopped'):
+                        self.cleanup_logs_if_safe()
+                    command.clear()
+                    self.busy.clear()
+                    self.emit('idle')
+                    if self.session_expired:
+                        self.close_account()
+                        self.status('signed_out', 'login_required')
+        finally:
+            self.mcp_enabled = False
+            if self.library:
+                self.library.close()
+            if self.mcp_server:
+                self.mcp_server.close()
+            self.close_account()
+            self.emit('bye')
+
+
+def main():
+    install_mutex = installer_guard('Engine')  # keep handle alive through every CLI mode
+    os.umask(0o077)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+    if len(sys.argv) > 1 and sys.argv[1] == 'mcp':
+        return library_mcp.main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
+        return bot.cli()
+    if len(sys.argv) > 1 and sys.argv[1] == 'personal-resolve':
+        return personal_download.cli(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'metadata-resolve':
+        return personal_download.cli(sys.argv[2:], metadata_only=True)
+    if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
+        print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
+        return 2
+    os.environ['BOOKBRIDGE_LOOKUP_STATE'] = str(Path(sys.argv[2])/'lookup-shared-v1')
+    worker = DesktopWorker(sys.argv[2])
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: worker.accept({'action': 'shutdown'}))
+    def read_input():
+        pending = b''
+        try:
+            while not worker.closing.is_set():
+                # Windows select() accepts sockets, not redirected stdin pipes.
+                # Raw os.read avoids buffered-stdio locks in this daemon on exit.
+                if os.name != 'nt' and not select.select([sys.stdin.fileno()], [], [], .2)[0]:
+                    continue
+                chunk = os.read(sys.stdin.fileno(), 16385)
+                if not chunk:
+                    break
+                pending += chunk
+                while b'\n' in pending:
+                    line, pending = pending.split(b'\n', 1)
+                    if len(line) > 16384:
+                        worker.emit('error', reason='command_too_large')
+                        return
+                    try:
+                        worker.accept(json.loads(line))
+                    except (ValueError, UnicodeError):
+                        worker.emit('error', reason='invalid_command')
+                if len(pending) > 16384:
+                    worker.emit('error', reason='command_too_large')
+                    break
+        finally:
+            worker.accept({'action': 'shutdown'})
+    reader = threading.Thread(target=read_input, daemon=True)
+    reader.start()
+    worker.serve()
+    reader.join(timeout=1)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

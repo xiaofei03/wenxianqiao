@@ -1,0 +1,103 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from zotero_durable import DurableZotero
+from personal_download import DownloadError
+
+class DurableTests(unittest.TestCase):
+    def test_acceptance_receipt_requires_exact_attachment_hash_and_collection(self):
+        from test_library_tasks import make_pdf
+        from test_request_download import META
+        pdf=self.root/'paper.pdf';make_pdf(pdf)
+        task=dict(path=str(pdf),metadata=META,item_key='ITEMKEY1',attachment_key='ATTACH01',collection='TESTKEY1')
+        self.client.call.return_value={'data':{'collections':['TESTKEY1']}}
+        self.client.verified_attachment.return_value=dict(path=str(pdf),zotero_attachment='ATTACH01')
+        digest=self.bridge.verify_receipt(task)
+        self.assertEqual(len(digest),64)
+        task['source_sha256']='0'*64
+        with self.assertRaisesRegex(DownloadError,'identity_failed'):self.bridge.verify_receipt(task)
+        task['source_sha256']=digest
+        self.client.verified_attachment.return_value['zotero_attachment']='OTHER001'
+        with self.assertRaisesRegex(DownloadError,'import_pending'):self.bridge.verify_receipt(task)
+        self.client.verified_attachment.return_value['zotero_attachment']='ATTACH01'
+        self.client.call.return_value={'data':{'collections':[]}}
+        with self.assertRaisesRegex(DownloadError,'import_pending'):self.bridge.verify_receipt(task)
+
+    def test_missing_managed_file_blocks_confirmation_before_api(self):
+        with self.assertRaisesRegex(DownloadError,'import_pending'):
+            self.bridge.verify_receipt(dict(path=str(self.root/'absent.pdf')))
+        self.client.call.assert_not_called()
+
+    def test_metadata_repair_requires_new_extension(self):
+        self.client.call.return_value=dict(version='0.2.3',metadata_schema=2)
+        with self.assertRaisesRegex(DownloadError,'zotero_metadata_extension_update'):
+            self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+        self.client.call.assert_called_once()
+
+    def test_article_number_import_blocks_older_misrouting_extension(self):
+        self.client.call.return_value=dict(metadata_schema=2)
+        with self.assertRaisesRegex(DownloadError,'zotero_metadata_extension_update'):
+            self.bridge.ensure(dict(doi='10.1234/a',article_number='113160'),'TESTKEY1')
+        self.client.call.assert_called_once()
+
+    def test_locator_mapping_is_verified_by_readback(self):
+        receipt=dict(item_key='ITEMKEY1',metadata_schema=3,
+                     locator_mapping=dict(pages_before='113160',pages_after='',number='113160'))
+        for pages,extra,ok in [('', 'My note\nNumber: 113160',True),
+                               ('113160','Number: 113160',False),('', 'Number: wrong',False)]:
+            self.client.call.side_effect=[dict(metadata_schema=3),receipt,
+                dict(data=dict(DOI='10.1234/a',itemType='journalArticle',collections=['TESTKEY1'],pages=pages,extra=extra))]
+            if ok:
+                self.assertEqual(self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1'),receipt)
+            else:
+                with self.assertRaisesRegex(DownloadError,'zotero_locator_conflict'):
+                    self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+
+    def test_metadata_repair_reads_back_identity_and_membership(self):
+        self.client.call.side_effect=[dict(metadata_schema=3),dict(item_key='ITEMKEY1',metadata_schema=3),
+                                      dict(data=dict(DOI='10.1234/a',collections=['TESTKEY1']))]
+        self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+        self.assertEqual(self.client.call.call_args.args[0],'/api/users/0/items/ITEMKEY1')
+
+    def test_metadata_repair_rejects_wrong_readback(self):
+        self.client.call.side_effect=[dict(metadata_schema=3),dict(item_key='ITEMKEY1',metadata_schema=3),
+                                      dict(data=dict(DOI='10.1234/wrong',collections=['TESTKEY1']))]
+        with self.assertRaisesRegex(DownloadError,'zotero_item_changed'):
+            self.bridge.repair(dict(doi='10.1234/a'),'TESTKEY1','ITEMKEY1')
+
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
+        self.token=self.root/'token'; self.token.write_text('a'*64); self.token.chmod(0o600)
+        self.client=Mock(); self.bridge=DurableZotero(self.client,self.token)
+    def tearDown(self): self.tmp.cleanup()
+    def test_missing_extension_token_does_not_call_network(self):
+        self.bridge.token_path=self.root/'missing'
+        with self.assertRaisesRegex(DownloadError,'extension_required'): self.bridge.probe('TESTKEY1')
+        self.client.call.assert_not_called()
+    def test_world_readable_or_symlink_token_rejected(self):
+        self.token.chmod(0o644)
+        with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
+        self.token.chmod(0o600)
+        link=self.root/'link'; link.symlink_to(self.token); self.bridge.token_path=link
+        with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
+        self.client.call.assert_not_called()
+    def test_token_in_header_not_payload(self):
+        self.client.call.return_value=dict(version='0.2.0')
+        self.bridge.probe('TESTKEY1')
+        args=self.client.call.call_args
+        self.assertNotIn('a'*64,str(args.args))
+        self.assertEqual(args.kwargs['headers']['X-Wenxianqiao-Token'],'a'*64)
+    def test_error_allowlist(self):
+        self.client.call.return_value={'error':'SECRET unsafe internal error'}
+        with self.assertRaisesRegex(DownloadError,'^zotero_import_pending$'): self.bridge.probe('TESTKEY1')
+    def test_existing_duplicates_never_reused(self):
+        self.client.matches.return_value=[{},{}]
+        with self.assertRaisesRegex(DownloadError,'duplicates_review'): self.bridge.existing_pdf({})
+    def test_ensure_reads_back_exact_membership(self):
+        self.client.call.side_effect=[dict(item_key='ITEMKEY1'),dict(data=dict(collections=['OTHERKEY']))]
+        with self.assertRaisesRegex(DownloadError,'collection_changed'):
+            self.bridge.ensure(dict(doi='10.1234/a'),'TESTKEY1')
+
+if __name__=='__main__': unittest.main()

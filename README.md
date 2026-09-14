@@ -1,0 +1,28 @@
+# 文献桥 · Windows 预览版
+
+中文桌面文献工具：开放渠道检索、受预算限制的科研通求助、PDF核验及Zotero分类导入。
+Windows 使用独立 Qt 界面，沿用共享检索引擎。首次使用须自行配置和登录；
+仓库和安装包不包含真实账号、API key、登录会话、论文或任务库。
+
+## 安装包
+
+本仓库的 Windows 云构建生成 `Wenxianqiao-0.3.0-preview2-windows-x64-Setup.exe`。
+普通用户双击 Setup，选择可写安装路径并完成向导，不需要 Python 或 CMD。
+有 D 盘时建议 D:\Apps\Wenxianqiao；没有 D 盘也能选择其他位置。
+程序安装目录和本机账号/任务数据分离，卸载保留用户数据。
+
+构建通过后，可从 Actions 对应运行的 `Windows-Setup` 工件下载。
+源码 ZIP、BUILD.cmd 和 installer.iss 均不是可直接安装的软件。
+目标 Windows 11 x64；云端自动检查不能代替真实科研通账号及 Zotero 安装的端到端验收。
+当前未进行商业代码签名，不要为了安装而关闭 Windows 安全功能。
+
+## 开发与构建
+
+- `.github/workflows/windows.yml`：手动触发原生 Windows 构建、离线测试、安装/升级/卸载检查。
+- `desktop/windows/`：界面、PyInstaller 打包、Inno Setup 图形安装向导。
+- `scripts/`：共享引擎及离线回归测试。
+- `zotero-extension/`：Zotero 本机连接器；安装扩展不会自动操作文库。
+- [详细说明](desktop/windows/README.md)：配置、安全边界与实机验收清单。
+
+GitHub Actions 仅手动运行，不自动重复构建；单次 Windows 作业最多30分钟。
+工件保留14天。真实账号/API key无需也不得配置到 Actions secrets。

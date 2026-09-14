@@ -1,0 +1,256 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import assist_bot as bot
+from desktop_worker import DesktopWorker
+
+
+class DesktopTests(unittest.TestCase):
+    def test_filter_bypasses_busy_network_command_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock(); worker.library.cached_view.return_value=True
+            worker.owner='ME'; worker.busy.set()
+            worker.accept(dict(action='library_view',filter='waiting',page=0))
+            worker.library.cached_view.assert_called_once_with('ME','waiting',0)
+            self.assertTrue(worker.controls.empty())
+
+    def test_shutdown_signals_library_before_owner_thread_finishes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock(); worker.busy.set()
+            worker.accept(dict(action='shutdown'))
+            worker.library.request_close.assert_called_once()
+            worker.library.close.assert_not_called()
+            self.assertTrue(worker.closing.is_set())
+
+    def setUp(self):
+        bot.STOP.clear()
+
+    def tearDown(self):
+        bot.STOP.clear()
+
+    def test_options_reject_nonfinite_boolean_cap_and_implicit_upload(self):
+        for value in (float('nan'), float('inf'), 0, -1, 169, True, '1'):
+            with self.assertRaises(bot.Halt):
+                DesktopWorker.options({'hours': value})
+        for value in (True, 0, 10001, '3', 3.5):
+            with self.assertRaises(bot.Halt):
+                DesktopWorker.options({'max_uploads': value})
+        self.assertEqual(DesktopWorker.options({}), (1, 5, False))
+        self.assertEqual(DesktopWorker.options({'hours':168,'max_uploads':10000}), (168,10000,False))
+        with self.assertRaises(bot.Halt):
+            DesktopWorker.options({'allow_upload': 'true'})
+
+    def test_login_session_and_account_remain_private(self):
+        events = []
+        with tempfile.TemporaryDirectory() as folder:
+            site = MagicMock()
+            site.call.return_value = '<a href="/user/home?id=ME">Account</a>'
+            worker = DesktopWorker(folder, events.append, lambda: site)
+            command = dict(username='user', password='secret-password')
+            worker.login(command)
+            self.assertEqual(worker.owner, 'ME')
+            site.login.assert_called_once_with('user', 'secret-password')
+            self.assertNotIn('secret-password', json.dumps(events))
+            self.assertNotIn('password', command)
+            worker.close_account()
+
+    def test_library_filter_is_read_only_queued_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.owner='ME'
+            library=MagicMock()
+            with patch.object(worker,'library_engine',return_value=library):
+                worker.accept(dict(action='library_view',filter='acceptance',page=1))
+                library.set_view.assert_not_called()
+                worker.service_controls()
+                library.set_view.assert_called_once_with('ME','acceptance',1)
+                library.tick.assert_not_called()
+                library.submit.assert_not_called()
+                library.retry.assert_not_called()
+                library.cancel.assert_not_called()
+
+    def test_second_instance_cannot_own_account(self):
+        with tempfile.TemporaryDirectory() as folder:
+            site = MagicMock()
+            site.call.return_value = '<a href="/user/home?id=ME">Account</a>'
+            a = DesktopWorker(folder, lambda _: None, lambda: site)
+            b = DesktopWorker(folder, lambda _: None, lambda: site)
+            a.login(dict(username='u', password='p'))
+            try:
+                with self.assertRaisesRegex(bot.Halt, 'another_runner'):
+                    b.login(dict(username='u', password='p'))
+            finally:
+                a.close_account()
+                b.close_account()
+
+    def test_verified_login_wakes_queue_without_network_poll(self):
+        with tempfile.TemporaryDirectory() as folder:
+            site=MagicMock()
+            site.call.return_value='<a href="/user/home?id=ME">Account</a>'
+            worker=DesktopWorker(folder,lambda _:None,lambda:site)
+            worker.library=MagicMock()
+            worker.library_retry_at=time.monotonic()+600
+            try:
+                worker.login(dict(username='u',password='p'))
+                worker.library.resume_after_login.assert_called_once_with('ME')
+                worker.library.tick.assert_not_called()
+                self.assertEqual(worker.library_retry_at,0)
+            finally:
+                worker.close_account()
+
+    def test_failed_login_does_not_wake_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            site=MagicMock()
+            site.login.side_effect=bot.Halt('login_or_verification_required')
+            worker=DesktopWorker(folder,lambda _:None,lambda:site)
+            worker.library=MagicMock()
+            with self.assertRaises(bot.Halt):
+                worker.login(dict(username='u',password='p'))
+            worker.library.resume_after_login.assert_not_called()
+
+    def test_unknown_upload_is_quarantined_and_new_run_continues(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker = DesktopWorker(folder, lambda _: None)
+            worker.site, worker.owner = MagicMock(), 'ME'
+            worker.ledger = bot.Ledger(Path(folder) / 'account')
+            worker.ledger.save('ID1', 'posting_uncertain', {})
+            with patch('assist_bot.reconcile_due'), patch('assist_bot.scan_filtered',return_value=[]) as scan, \
+                 patch('assist_bot.process_candidates',side_effect=lambda *a:bot.STOP.set()):
+                worker.run(dict(allow_upload=True))
+            scan.assert_called_once()
+            self.assertEqual(worker.ledger.state('ID1')[0], 'upload_quarantined')
+            self.assertEqual(worker.attempts(),1)
+            self.assertEqual(worker.ledger.candidates([{'id':'ID1'}],True,6),[])
+            bot.STOP.set()
+            worker.run(dict(allow_upload=False))
+            worker.close_account()
+
+    def test_manual_readback_pending_still_allows_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events=[]
+            worker=DesktopWorker(folder, events.append)
+            worker.site,worker.owner=MagicMock(),'ME'
+            worker.ledger=bot.Ledger(Path(folder)/'account')
+            worker.ledger.save('ID1','upload_quarantined',{})
+            with patch('assist_bot.reconcile'):
+                worker.check_pending()
+            self.assertEqual(events[-1]['state'],'ready')
+            self.assertEqual(events[-1]['reason'],'upload_checks_pending')
+            worker.close_account()
+
+    def test_protocol_busy_stop_and_no_secret_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events = []
+            worker = DesktopWorker(folder, events.append)
+            worker.accept({'action':'start'})
+            worker.accept({'action':'start'})
+            self.assertEqual(worker.commands.qsize(), 1)
+            self.assertEqual(events[-1]['reason'], 'worker_busy')
+            worker.accept({'action':'stop'})
+            self.assertTrue(bot.STOP.is_set())
+            worker.log(dict(stage='safe', password='secret', cookie='session', fields={'csrf':'token'}))
+            self.assertNotIn('secret', json.dumps(events))
+            self.assertNotIn('token', Path(folder, 'desktop.log').read_text())
+
+    def test_eof_shuts_down_real_worker_without_browser(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = subprocess.run([sys.executable, str(Path(__file__).with_name('desktop_worker.py')),
+                                  '--data-dir', folder], input='', text=True, capture_output=True, timeout=8)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            events = [json.loads(line) for line in run.stdout.splitlines()]
+            self.assertFalse(events[0]['ai_required'])
+            self.assertFalse(events[0]['browser_required'])
+            self.assertEqual(events[-1]['type'], 'bye')
+
+    def test_transient_read_retry_and_post_never_retry(self):
+        for reason in ('site_http_502', 'site_http_503', 'site_http_504'):
+            site = bot.Site(interval=0)
+            site._call_once = MagicMock(side_effect=[bot.Halt(reason), 'ok'])
+            with patch.object(bot.STOP, 'wait', return_value=False):
+                self.assertEqual(site.call('/assist/index'), 'ok')
+            self.assertEqual(site._call_once.call_count, 2)
+            site._call_once = MagicMock(side_effect=bot.Halt(reason))
+            with self.assertRaises(bot.Halt):
+                site.call('/assist/upload-request', {'_csrf':'secret'})
+            self.assertEqual(site._call_once.call_count, 1)
+
+    def test_recovery_is_bounded_and_unknown_write_never_restarted(self):
+        for uncertain in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                events=[]
+                worker=DesktopWorker(folder, events.append)
+                worker.site, worker.owner = MagicMock(), 'ME'
+                worker.ledger = bot.Ledger(Path(folder)/'account')
+                def broken(*_):
+                    if uncertain:
+                        worker.ledger.save('ID1', 'posting_uncertain', {})
+                    bot.STOP.set()
+                    raise bot.Halt('site_http_503')
+                with patch('assist_bot.scan_filtered', side_effect=broken) as scan, \
+                     patch.object(bot.STOP, 'wait', return_value=False):
+                    with self.assertRaisesRegex(bot.Halt, 'site_http_503' if uncertain else 'network_unavailable'):
+                        worker.run({'hours':1})
+                self.assertEqual(scan.call_count, 1 if uncertain else 3)
+                worker.close_account()
+                bot.STOP.clear()
+
+    def test_lifetime_run_cap_holds_when_utc_day_resets(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            ledger.save('ID1','posting_uncertain',{})
+            ledger.save('ID1','uploaded',{})
+            with patch.object(ledger,'attempted_today',return_value=0):
+                self.assertTrue(bot.upload_limit_reached(ledger, SimpleNamespace(max_daily_uploads=5,max_total_attempts=1)))
+            ledger.db.close()
+
+    def test_manual_stop_never_cleared_by_network_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder, lambda _:None)
+            worker.site, worker.owner = MagicMock(), 'ME'
+            worker.ledger=bot.Ledger(Path(folder)/'account')
+            def broken(*_):
+                worker.accept({'action':'stop'})
+                raise bot.Halt('site_http_503')
+            with patch('assist_bot.scan_filtered',side_effect=broken) as scan:
+                with self.assertRaises(bot.Halt):
+                    worker.run({})
+            self.assertEqual(scan.call_count,1)
+            self.assertTrue(bot.STOP.is_set())
+            worker.close_account()
+
+    def test_frozen_lookup_invokes_resolve_not_embedded_script(self):
+        child=MagicMock()
+        child.communicate.return_value=('{"status":"rights_not_verified"}', '')
+        child.returncode=0
+        with patch.object(sys,'frozen',True,create=True), patch('assist_bot.subprocess.Popen',return_value=child) as launch:
+            bot.lookup_child(Path('/private/test'), '10.1234/example', time.monotonic()+10, 5)
+        self.assertEqual(launch.call_args.args[0][1],'resolve')
+
+    def test_snapshot_titles_bounded_and_secrets_absent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events=[]
+            worker=DesktopWorker(folder,events.append)
+            worker.ledger=bot.Ledger(Path(folder)/'account')
+            worker.ledger.save('ID1','ready',{'item':{'title':'x'*2000,'doi':'d'*2000,'csrf':'private'},'artifact':{'policy':'private'}})
+            worker.snapshot()
+            row=events[-1]['jobs'][0]
+            self.assertEqual(len(row['title']),180)
+            self.assertEqual(len(row['doi']),200)
+            self.assertNotIn('private',json.dumps(events))
+            worker.close_account()
+
+
+if __name__ == '__main__':
+    unittest.main()
