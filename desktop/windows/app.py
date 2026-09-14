@@ -10,7 +10,7 @@ import sys
 SOURCE = Path(__file__).resolve().parents[2]
 if not getattr(sys, 'frozen', False):
     sys.path.insert(0, str(SOURCE / 'scripts'))
-from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json
+from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json, installer_guard
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl
 from PySide6.QtGui import QIcon, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
     QScrollArea)
 
-VERSION = '0.3.0-preview1'
+VERSION = '0.3.0-preview2'
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
 STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
@@ -107,6 +107,7 @@ class Window(QMainWindow):
         protect_path(self.root)
         self.instance_lock = (self.root/'windows-ui.lock').open('a')
         lock_file(self.instance_lock)
+        self.install_mutex = installer_guard('Desktop')
         self.pending = []
         self.idle = False
         self.logged_in = False

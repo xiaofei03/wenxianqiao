@@ -27,7 +27,7 @@ import request_download
 import zotero_bridge
 import library_tasks
 import library_mcp
-from platform_runtime import lock_file, protect_path
+from platform_runtime import lock_file, protect_path, installer_guard
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
@@ -765,6 +765,7 @@ class DesktopWorker:
 
 
 def main():
+    install_mutex = installer_guard('Engine')  # keep handle alive through every CLI mode
     os.umask(0o077)
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):

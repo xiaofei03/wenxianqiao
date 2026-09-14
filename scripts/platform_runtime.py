@@ -52,6 +52,16 @@ def hidden_process():
     return {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
 
+def installer_guard(role):
+    """Hold the returned Windows handle until exit so Setup asks, never kills."""
+    if role not in ('Desktop', 'Engine'):
+        raise ValueError('invalid_installer_role')
+    if os.name != 'nt':
+        return None
+    import win32event
+    return win32event.CreateMutex(None, False, 'Local\\Wenxianqiao.' + role)
+
+
 def _windows_security():
     import win32api
     import win32con

@@ -1,20 +1,44 @@
-# 文献桥 Windows 0.3.0-preview1
+# 文献桥 Windows 0.3.0-preview2
 
 独立 Windows 界面，共用 0.2.14 检索引擎。目标 Windows 11 x64；Windows 10、ARM、
 长期无人值守以及网站真实写入尚未在 Windows 实机验收。Mac 安装与用户数据不变。
 
-## 先在 Windows 构建
+## 普通用户：图形化安装
 
-当前提供的是源码构建包，不是假装成 EXE 的 Mac 安装包。
+发布端在 Windows 完成构建与验收后，交付单个
+`Wenxianqiao-0.3.0-preview2-windows-x64-Setup.exe`。
+普通用户双击它，按向导选择安装目录，选择是否创建桌面快捷方式，完成后可直接启动。
+不需要 Python、Inno Setup、CMD 或手动解压运行时。向导使用标准英文页面，
+应用名称及快捷方式/启动选项附中文；文献桥应用本身为中文界面。
 
-1. Windows 安装 Python 3.12 **64 位**，保留 Python Launcher。
-2. 解压整个包（不要只取 app.py），双击 `desktop/windows/BUILD.cmd`。
-3. 脚本在 `D:\Apps\WenxianqiaoBuild` 建立独立构建环境，联网下载锁定依赖。
-   无 D 盘时可自行指定输出目录运行 `py -3.12 desktop/windows/build.py --bootstrap --output-root 路径`。
-4. 完成后，时间戳目录中 `dist/Wenxianqiao/Wenxianqiao.exe` 是可运行应用；
-   `Wenxianqiao-0.3.0-preview1-windows-x64.zip` 是包含运行时的便携安装包。
-5. 可将完整 `Wenxianqiao` 目录解压到 `D:\Apps\Wenxianqiao` 后启动，不要只移动 EXE。
-   不要求管理员权限、不安装服务、不修改 PATH、不覆盖其他版本、不删除旧文件。
+- 无须提前创建 `D:\Apps\WenxianqiaoBuild`；它不是安装依赖。
+- 有 D 盘时默认建议 `D:\Apps\Wenxianqiao`，否则建议当前用户的
+  `%LOCALAPPDATA%\Programs\Wenxianqiao`。可以浏览改到其他有写入权限的独立文件夹。
+- 升级默认沿用原目录，仍显示目录选择页。正在运行时要求用户正常退出，
+  不强杀界面或后台。升级覆盖安装程序管理的应用文件，不删除未知文件或个人任务。
+- 当前用户安装，不请求管理员权限、不安装服务、不修改 PATH。
+- 卸载只移除安装程序管理的文件和快捷方式，保留本机账号配置、任务与 Zotero 数据。
+  如需换安装目录，建议先卸载旧程序再安装，避免留下两个应用副本。
+
+**交付状态：macOS 上只能准备源码和打包方案，不能把源码 ZIP 当成上述 Setup.exe。
+必须在 Windows x64 构建和实际安装验收后，才可分发可运行安装程序。**
+
+## 开发端：只需构建一次
+
+以下步骤只供开发/打包电脑，不是普通用户的安装步骤。
+
+1. Windows 安装 Python 3.12 **64 位**（含 Python Launcher）及 Inno Setup **6.3+**。
+   建议开发工具安装到 D 盘分类目录；自定义 Inno 路径通过 `--iscc` 指定。
+2. 解压完整源码包，双击 `desktop/windows/BUILD.cmd`，或由开发代理调用 build.py。
+3. 构建目录自动建立在源码包的 `_work/windows-build`，不依赖 D 盘；
+   开发者可用 `--output-root` 指定其他位置。联网安装锁定依赖到隔离构建环境。
+4. 冻结 EXE，运行隔离后台与界面自检，通过后用 Inno Setup 编译 `*-Setup.exe`。
+   输出同时保留便携 ZIP 和 SHA256；失败不会宣称成功，也不会改动已安装应用。
+5. 使用不同 Windows 用户测试选择中文路径安装、启动、升级、卸载和数据保留，
+   然后只把 `*-Setup.exe` 交给普通用户。便携 ZIP 不可只取出其中 EXE。
+
+找不到编译器时，在构建电脑指定 `--iscc "D:\开发工具\Inno Setup 6\ISCC.exe"`；
+只有显式指定 `--portable-only` 才跳过图形安装包。不会悄悄降级为源码或便携包。
 
 构建脚本只有原生 Windows x64 才会生成 EXE，自动运行隔离后台和界面自检。
 构建失败请保留控制台内容、`smoke/report.json`（若存在）；不要发送 credentials/token 文件。
@@ -62,6 +86,8 @@ TCP监听方式与Mac的Unix socket不同，请在Windows验收中核对防火�
 在正式批量使用前，请依次验收：
 
 1. 启动、自检通过；重复启动被阻止；中文目录正常。
+   Setup 需另测：无 D 盘、首次安装、变更目录、运行中升级阻止、正常退出后升级、
+   开始菜单/可选桌面快捷方式、无管理员权限、卸载保留账号任务。
 2. 保存配置与登录后重启，可恢复；验证码出现时不会无限重登。
 3. 免费 DOI 下载到中文路径，不覆盖已有 PDF；关闭时不会遗留后台。
 4. 新建 Zotero 测试分类，导入一篇已知开放论文，回读元数据及 PDF，重试不重复。
@@ -79,3 +105,5 @@ Qt/PySide6 使用其开源许可，分发保留可替换的动态库、许可证
 - [微软 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 - [PyInstaller 平台构建要求](https://pyinstaller.org/en/stable/operating-mode.html)
 - [Qt QProcess 异步进程](https://doc.qt.io/qtforpython-6/PySide6/QtCore/QProcess.html)
+- [Inno Setup 目录选择](https://jrsoftware.org/ishelp/topic_setup_disabledirpage.htm)
+- [Inno Setup 运行检测](https://jrsoftware.org/ishelp/topic_setup_appmutex.htm)

@@ -13,14 +13,14 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = '0.3.0-preview1'
+VERSION = '0.3.0-preview2'
 
 
 def source_files():
     result = list((ROOT/'scripts').glob('*.py'))
     result += list((ROOT/'desktop'/'windows').glob('*.py'))
     result += [ROOT/name for name in ('desktop/windows/BUILD.cmd','desktop/windows/requirements.txt',
-        'desktop/windows/README.md','desktop/build_extension.py','desktop/assets/BookBridge.png',
+        'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py','desktop/assets/BookBridge.png',
         'zotero-extension/manifest.json','zotero-extension/bootstrap.js','requirements.txt')]
     result += list((ROOT/'zotero-extension'/'icons').glob('*.png'))
     return sorted(set(result))
@@ -47,7 +47,42 @@ def run(command, **kwargs):
     subprocess.run([str(x) for x in command], check=True, **kwargs)
 
 
-def build(output):
+def find_compiler(explicit=None):
+    """Developer tool only: never assume that D: or a particular folder exists."""
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f'Inno Setup compiler not found: {path}')
+        return path
+    candidates = [shutil.which('ISCC.exe')]
+    for variable in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'):
+        base = os.environ.get(variable)
+        if base:
+            base = Path(base)/'Programs' if variable == 'LOCALAPPDATA' else Path(base)
+            candidates.append(base/'Inno Setup 6'/'ISCC.exe')
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return Path(candidate).resolve()
+    raise FileNotFoundError('Install Inno Setup 6.3+ on the build PC and pass --iscc PATH if needed. '
+                            'End users do not need this compiler. --portable-only builds only a ZIP.')
+
+
+def compile_installer(compiler, app, output, icon):
+    expected = output/f'Wenxianqiao-{VERSION}-windows-x64-Setup.exe'
+    if expected.exists():
+        raise FileExistsError(expected)
+    run([compiler, f'/DAppSource={app.resolve()}', f'/DPackageOutput={output.resolve()}',
+         f'/DAppVersion={VERSION}', f'/DIconFile={icon.resolve()}',
+         ROOT/'desktop/windows/installer.iss'])
+    if not expected.is_file() or expected.stat().st_size < 1024:
+        raise RuntimeError('installer_output_missing_or_empty')
+    with expected.open('rb') as stream:
+        if stream.read(2) != b'MZ':
+            raise RuntimeError('installer_not_windows_executable')
+    return expected
+
+
+def build(output, compiler=None):
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64','x86_64') or sys.maxsize < 2**32:
         raise RuntimeError('Build requires Windows x64 with 64-bit Python; no cross-compilation claim.')
     output.mkdir(parents=True, exist_ok=False)
@@ -59,7 +94,7 @@ def build(output):
     common = [sys.executable,'-m','PyInstaller','--onedir','--noconfirm',
               '--distpath',output/'dist','--workpath',output/'work','--specpath',output,
               '--paths',ROOT/'scripts','--hidden-import','win32crypt','--hidden-import','win32security',
-              '--hidden-import','win32api']
+              '--hidden-import','win32api','--hidden-import','win32event']
     run(common+['--name','helper-engine','--exclude-module','PySide6','--exclude-module','PIL',
         '--collect-all','pypdf','--hidden-import','core_api',ROOT/'scripts/desktop_worker.py'])
     run(common+['--windowed','--name','Wenxianqiao','--icon',icon,
@@ -94,7 +129,11 @@ def build(output):
         for path in sorted(app.rglob('*')):
             if path.is_file():
                 zipout.write(path,path.relative_to(app.parent))
-    print(json.dumps(dict(app=str(app),archive=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest()),indent=2))
+    result = dict(app=str(app),archive=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    if compiler:
+        installer = compile_installer(compiler, app, output, icon)
+        result.update(installer=str(installer),installer_sha256=hashlib.sha256(installer.read_bytes()).hexdigest())
+    print(json.dumps(result,indent=2))
 
 
 def main():
@@ -102,21 +141,25 @@ def main():
     parser.add_argument('--source-bundle',type=Path)
     parser.add_argument('--output-root',type=Path,default=ROOT/'_work/windows-build')
     parser.add_argument('--bootstrap',action='store_true')
+    parser.add_argument('--iscc',type=Path,help='Developer-only path to Inno Setup 6.3+ ISCC.exe')
+    parser.add_argument('--portable-only',action='store_true',help='Explicitly skip the graphical installer')
     args = parser.parse_args()
     if args.source_bundle:
         print(json.dumps(bundle(args.source_bundle),indent=2))
         return
     if sys.platform != 'win32':
         parser.error('Windows EXE must be built on Windows. Use --source-bundle here.')
+    compiler = None if args.portable_only else find_compiler(args.iscc)
     if args.bootstrap:
         venv = args.output_root/'build-venv'
         if not (venv/'Scripts/python.exe').is_file():
             run([sys.executable,'-m','venv',venv])
         python = venv/'Scripts/python.exe'
         run([python,'-m','pip','install','-r',ROOT/'desktop/windows/requirements.txt'])
-        run([python,Path(__file__),'--output-root',args.output_root])
+        options = ['--portable-only'] if args.portable_only else ['--iscc',compiler]
+        run([python,Path(__file__),'--output-root',args.output_root]+options)
         return
-    build(args.output_root/time.strftime('%Y%m%d-%H%M%S'))
+    build(args.output_root/time.strftime('%Y%m%d-%H%M%S'),compiler)
 
 
 if __name__ == '__main__':
