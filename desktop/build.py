@@ -15,7 +15,10 @@ from build_extension import build_extension
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
 parser.add_argument('--python', required=True, type=Path)
+parser.add_argument('--sdk', type=Path, help='Use an explicit installed macOS SDK without changing xcode-select')
 args = parser.parse_args()
+if args.sdk is not None and not (args.sdk / 'SDKSettings.json').is_file():
+    parser.error('--sdk must point to an installed macOS SDK')
 build = root / '_work' / 'desktop-build' / time.strftime('%Y%m%d-%H%M%S')
 build.mkdir(parents=True)
 python = str(args.python.absolute())
@@ -34,11 +37,12 @@ build_icon(root / 'desktop' / 'assets' / 'BookBridge.png', build,
            resources / 'AppIcon.icns')
 shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
 subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macosx14.0',
+    *(['-sdk', str(args.sdk.absolute())] if args.sdk else []),
     '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='39',
-    CFBundleShortVersionString='0.2.14', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='40',
+    CFBundleShortVersionString='0.2.15', CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')

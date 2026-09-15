@@ -171,8 +171,17 @@ func reasonLabel(_ value: String) -> String {
     case "upload_cap_reached": return "已达到本轮上传次数上限。"
     case "duration_complete": return "已达到本轮运行时间。"
     case "worker_busy": return "上一项操作尚未结束，请等待。"
-    case "login_required", "credentials_required": return "请先填写账号和密码并登录。"
-    case "login_or_verification_required", "login_not_confirmed": return "登录未通过。请核对账号；如网站要求验证码，请先手动完成验证。"
+    case "credentials_required": return "请先填写账号和密码并登录。"
+    case "login_required": return "网站要求重新登录，当前会话已失效。"
+    case "login_credentials_rejected": return "网站提示账号或密码校验未通过。请在科研通网页核实，不会自动反复尝试。"
+    case "login_verification_required": return "网站要求验证码或安全验证。请先在科研通网页手动完成，再返回尝试登录。"
+    case "login_rate_limited", "site_http_429": return "网站限制了请求频率。请稍后再试，不会自动重复登录。"
+    case "login_account_restricted": return "网站提示账号受限，请在科研通网页核实账号状态。"
+    case "login_form_expired": return "网站提示登录表单已过期。请稍后重新点击登录，以获取新表单。"
+    case "login_form_unrecognized": return "无法识别网站登录表单，尚未提交密码。请检查网页验证或页面变化。"
+    case "login_rejected_unknown", "login_or_verification_required": return "网站未接受登录，但未识别到具体原因。业务码已记入日志；这不代表密码错误。"
+    case "login_not_confirmed": return "网站返回登录成功，但尚未核实账号会话。请在科研通网页检查登录状态。"
+    case "unexpected_redirect": return "网站返回未识别的跳转，已停止跟随。不是密码错误的判定，请查看日志中的请求阶段。"
     case "browser_verification_required", "challenge_or_oversize_response": return "网站要求验证或响应异常。已停止，不会绕过验证。"
     case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
         return "上传结果仍待确认。请点击“核实待确认上传”查询网站，程序不会重传文件。"
@@ -1637,6 +1646,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             loginTest.receive(["type":"state","state":"needs_review","reason":"verification_required"])
             loginTest.receive(["type":"idle"])
             checks["local_login_challenge_not_retried"] = authCommands.count == beforeChallenge
+            for reason in ["login_required", "unexpected_redirect", "login_verification_required", "login_rate_limited", "login_rejected_unknown", "site_transport_error"] {
+                let redirectTest=AppModel(launch:false)
+                redirectTest.rememberLogin=true; redirectTest.state="signed_out"
+                var commands:[[String:Any]]=[]
+                redirectTest.testCommandObserver={ commands.append($0) }
+                redirectTest.restoreLogin(loginFixture)
+                redirectTest.receive(["type":"state","state":"needs_review","reason":reason])
+                checks["login_idle_gate_\(reason)"] = commands.count == 1
+                redirectTest.receive(["type":"idle"])
+                checks["login_retry_policy_\(reason)"] = commands.count == (reason == "login_required" ? 2 : 1)
+                redirectTest.receive(["type":"state","state":"needs_review","reason":reason])
+                redirectTest.receive(["type":"idle"])
+                checks["login_retry_bounded_\(reason)"] = commands.count == (reason == "login_required" ? 2 : 1)
+            }
             checks["local_login_secrets_not_logged"] = !loginTest.logs.contains { $0.text.contains("fixture-password") || $0.text.contains("fixture-cookie") }
             model.loggedIn=true
             personalModel.enableRequest=true

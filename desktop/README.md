@@ -2,6 +2,21 @@
 
 ## 使用方法
 
+### 登录恢复与安全诊断（0.2.15）
+
+修复旧会话跳回本站登录页被一律标为 unexpected_redirect、从而未触发单次密码
+恢复的问题。仅 HTTPS 同源登录页且来自只读请求的跳转判为会话失效；不跟随跳转，
+跨站、未知地址、登录页自身跳转和所有 POST 跳转仍停止，不自动重发提交。
+保存密码恢复仍最多一次；验证码、限流、网络故障和未知响应不触发循环重登。
+
+网站拒绝登录时保存业务码和固定原因类别，不保存网站响应原文、账号、密码、
+Cookie、CSRF 或跳转参数。明确提示验证码、频率限制、账号受限、凭据校验失败、
+表单过期时分别显示；无法识别时明确说明原因未知，不再暗示密码错误。
+无法识别登录表单时不提交密码。网页验证仍需用户手动完成，不绕过访问控制。
+
+此版采用离线 HTTP、模拟响应、后台回归及独立打包自检，不重复尝试真实账号密码，
+不花积分。仅生成新的安装 ZIP，不停止或替换正在运行的应用；实站登录需升级后验证。
+
 ### CORE 第四配置项与配额协调（0.2.14，优先于下方旧版说明）
 
 “配置免费渠道”在邮箱、OpenAlex、Elsevier 后新增 CORE API key（选填）。
@@ -411,6 +426,9 @@ The engine stays in `scripts/`; no runtime dependency on scansci-pdf or Zotero.
 Build with `python3 desktop/build.py --python /path/to/build/venv/bin/python3`.
 The build Python needs PyInstaller and requirements.txt. Swift command-line tools
 are build-only dependencies. Output lives in `_work/desktop-build/`.
+If the default SDK is missing SwiftUI compiler plugins, pass an installed stable SDK
+with `--sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
+This affects only the build command, not the machine's xcode-select setting.
 
 Initial distribution is an ad-hoc-signed Apple Silicon Mac app, not notarized.
 Other operating systems, Intel Mac and public distribution are not verified.

@@ -286,8 +286,39 @@ def upload_observation(html, owner, filename):
 
 
 class NoRedirect(request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Skip urllib's URL rewriting/parsing entirely. The default HTTP error
+        # handler raises HTTPError with the original headers for our classifier.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, *args, **kwargs):
-        raise Halt('unexpected_redirect')
+        # Refuse to follow (especially POSTs), but let urllib expose HTTPError
+        # so Site can distinguish an expired session from an unknown redirect.
+        return None
+
+
+def login_rejection_reason(result):
+    """Classify explicit server text; never log/echo arbitrary response content.
+
+    Business codes are not assumed to have undocumented meanings. Unknown or
+    ambiguous replies remain unclassified, rather than blaming the password.
+    """
+    message = ' '.join(value[:2048] for key in ('msg', 'message', 'error')
+                       if isinstance(value := result.get(key), str)).casefold()
+    if any(word in message for word in ('验证码', '人机验证', '安全验证', 'captcha', 'two-factor', '二次验证')):
+        return 'login_verification_required'
+    if any(word in message for word in ('过于频繁', '频繁操作', '尝试次数', 'too many', 'rate limit')):
+        return 'login_rate_limited'
+    if any(word in message for word in ('账号已禁用', '账户已禁用', '账号被封', '账户已锁定', 'account locked', 'account disabled')):
+        return 'login_account_restricted'
+    if any(word in message for word in ('csrf', '请求已过期', '页面已过期', 'request expired')):
+        return 'login_form_expired'
+    if any(word in message for word in ('密码错误', '密码不正确', '密码不匹配', '账号或密码', '账户或密码',
+                                         '用户名或密码', '邮箱或密码', 'incorrect password', 'invalid credentials')):
+        return 'login_credentials_rejected'
+    return 'login_rejected_unknown'
 
 
 def safe_host(url, allowed):
@@ -356,9 +387,29 @@ class Site:
                 if r.headers.get('cf-mitigated') == 'challenge' or len(raw) > 4 * 1024 * 1024:
                     raise Halt('challenge_or_oversize_response')
         except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308) and urlparse.urlsplit(
-                    urlparse.urljoin(BASE, e.headers.get('Location', ''))).path == '/site/login':
-                raise Halt('login_required') from None
+            if e.headers.get('cf-mitigated') == 'challenge':
+                progress('site_access_rejected', http_status=e.code, reason='browser_verification_required')
+                e.close()
+                raise Halt('browser_verification_required') from None
+            if e.code in (301, 302, 303, 307, 308):
+                reason = 'unexpected_redirect'
+                try:
+                    target = urlparse.urlsplit(urlparse.urljoin(BASE + path, e.headers.get('Location', '')))
+                    # Only an exact same-origin login redirect on a protected
+                    # read proves session expiry. POST outcomes stay uncertain.
+                    if (fields is None and urlparse.urlsplit(path).path != '/site/login'
+                            and target.scheme == 'https' and target.hostname == urlparse.urlsplit(BASE).hostname
+                            and target.port in (None, 443) and not target.username and not target.password
+                            and not target.fragment and target.path == '/site/login'):
+                        reason = 'login_required'
+                except ValueError:
+                    pass
+                progress('site_redirect_blocked', http_status=e.code, method='GET' if fields is None else 'POST',
+                         route=urlparse.urlsplit(path).path, reason=reason)
+                e.close()
+                raise Halt(reason) from None
+            progress('site_access_rejected', http_status=e.code, reason='site_http_' + str(e.code))
+            e.close()
             raise Halt('site_http_' + str(e.code)) from None
         text = raw.decode('utf-8')
         if '<title>Just a moment' in text or 'cf-chl-' in text:
@@ -375,10 +426,15 @@ class Site:
 
     def login(self, username, password):
         root = Page(self.call('/site/login')).root
-        token = one(n for n in root.all('meta') if n.attrs.get('name') == 'csrf-token').attrs['content']
+        tokens = [n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token']
+        if len(tokens) != 1 or not tokens[0]:
+            raise Halt('login_form_unrecognized')
+        token = tokens[0]
         result = self.call('/site/login', {'_csrf': token, 'email': username, 'password': password, 'remember': ''})
         if result['code'] != 0:
-            raise Halt('login_or_verification_required')
+            reason = login_rejection_reason(result)
+            progress('login_rejected', response_code=result['code'], reason=reason)
+            raise Halt(reason)
         html = self.call('/my/assist-give')
         logout = [a for a in Page(html).root.all('a') if
                   urlparse.urljoin(BASE, a.attrs.get('href', '')) == BASE + '/site/logout']
