@@ -33,6 +33,8 @@ class Scheduler:
         self.negative = OrderedDict()
         self.active_ids = set()
         self.partial = OrderedDict()
+        self.verified = {}
+        self.saved_at = float('-inf')
         from publisher_priority import PublisherStats
         self.publisher_stats = PublisherStats(ledger.db)
         self.performance = self.publisher_stats.summary()
@@ -61,17 +63,21 @@ class Scheduler:
     def prune_partials(self):
         for ident, (folder, expiry, size) in list(self.partial.items()):
             if expiry <= self.clock():
+                self.verified.pop(ident,None)
                 self.partial.pop(ident)[0].cleanup()
         while sum(x[2] for x in self.partial.values()) > 200 * 1024 * 1024 or len(self.partial) > 20:
-            _, value = self.partial.popitem(last=False)
+            ident, value = self.partial.popitem(last=False)
+            self.verified.pop(ident,None)
             value[0].cleanup()
 
     def take_partial(self, ident):
         self.prune_partials()
+        self.verified.pop(ident,None)
         value = self.partial.pop(ident, None)
         return value[0] if value else None
 
     def keep_partial(self, ident, folder):
+        self.verified.pop(ident,None)
         old = self.partial.pop(ident, None)
         if old:
             old[0].cleanup()
@@ -79,7 +85,26 @@ class Scheduler:
         self.partial[ident] = (folder, self.clock() + 1800, size)
         self.prune_partials()
 
+    def keep_verified(self, ident, folder, artifact):
+        self.keep_partial(ident, folder)
+        if ident in self.partial:
+            self.verified[ident] = dict(artifact)
+
+    def take_verified(self, ident, allow_unverified):
+        self.prune_partials()
+        artifact = self.verified.pop(ident,None)
+        value = self.partial.get(ident)
+        if not artifact or not value:
+            return None
+        path = Path(artifact.get('pdf','')).resolve()
+        if (not path.is_relative_to(Path(value[0].name).resolve()) or not path.is_file()
+                or (artifact.get('sharing_policy') == 'user_requested_unverified' and not allow_unverified)):
+            return None
+        self.partial.pop(ident)
+        return value[0],artifact
+
     def close(self):
+        self.verified.clear()
         while self.partial:
             _, value = self.partial.popitem()
             value[0].cleanup()
@@ -114,6 +139,10 @@ class Scheduler:
         if bot.STOP.is_set():
             return
         now = self.clock()
+        if history and now-self.saved_at >= 30:
+            # Local-only recovery sweep; no extra website call and no wait in UI.
+            self.add(self.ledger.candidates([],self.live,20),'old')
+            self.saved_at=now
         if now - self.latest_at >= 30:
             self.add(bot.scan_filtered(self.site, []), 'new')
             self.latest_at = self.clock()
@@ -161,6 +190,7 @@ class Scheduler:
         """A detail-confirmed rejection removes both queued copies immediately."""
         self.new.pop(ident, None)
         self.old.pop(ident, None)
+        self.verified.pop(ident,None)
         value = self.partial.pop(ident, None)
         if value:
             value[0].cleanup()

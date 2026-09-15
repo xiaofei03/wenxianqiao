@@ -7,7 +7,7 @@ Unknown writes never auto-retry. Run scan first; live mode requires explicit fla
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 import getpass
 import hashlib
@@ -45,6 +45,12 @@ class Halt(RuntimeError):
 
 class StopRequested(Halt):
     """Intentional read-side interruption, not a failed or uncertain write."""
+
+
+class WrongDetailPage(Halt):
+    """Exact unrelated journal template; never usable as request identity."""
+    def __init__(self):
+        super().__init__('site_wrong_detail_page')
 
 
 class DetailSchemaError(Halt):
@@ -554,8 +560,8 @@ class Site:
                     raise
                 progress('detail_wrong_page', request_id=ident, attempt=attempt,
                          **getattr(self, 'response_diagnostic', {}), **diagnostic)
-                if attempt == 3:
-                    raise Halt('site_wrong_detail_page') from None
+                if getattr(self, 'defer_wrong_detail', False) or attempt == 3:
+                    raise WrongDetailPage() from None
                 progress('detail_page_retry', request_id=ident, attempt=attempt,
                          delay_seconds=3, reason='site_wrong_detail_page')
                 if STOP.wait(3):
@@ -863,9 +869,12 @@ class Ledger:
 
     @staticmethod
     def detail_retry_due(state, updated, data, now):
-        if state != 'detail_schema_review':
+        if state not in ('detail_schema_review', 'detail_page_deferred'):
             return False
         try:
+            if state == 'detail_page_deferred':
+                attempts = json.loads(data).get('detail_page_attempts', 6)
+                return type(attempts) is int and 0 < attempts < 6 and now - updated >= 300
             attempts = json.loads(data).get('detail_attempts', 3)
             return type(attempts) is int and 0 < attempts < 3 and now - updated >= 300
         except (ValueError, TypeError, AttributeError):
@@ -903,7 +912,7 @@ class Ledger:
         # Only potential resumable work, never materialize the complete ledger.
         saved = self.db.execute("SELECT id,state,updated,data FROM jobs WHERE state IN "
             "('run_deadline','slow_lookup_pending','download_incomplete','ready','file_license_not_confirmed',"
-            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed','detail_schema_review') "
+            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed','detail_schema_review','detail_page_deferred') "
             "ORDER BY updated,id")
         from itertools import islice
         saved = list(islice((row for row in saved if (self.detail_retry_due(row[1],row[2],row[3],now) or
@@ -1027,7 +1036,8 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
 def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False):
     """Observe existing writes only. A closed request does not prove our acceptance."""
     states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
-    due = " AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?" if due_only else ""
+    due = (" AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?"
+           " AND COALESCE(json_extract(data,'$.detail_readback_attempts'),0)<6") if due_only else ""
     rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
                              (time.time(),limit) if due_only else (limit,)).fetchall()
@@ -1043,7 +1053,17 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
             record.update(reconcile_attempts=attempts,
                           reconcile_next_at=time.time()+(300 if attempts < 3 else 1800))
             ledger.save(ident,state,record)
-        result.append(reconcile_record(site, ledger, ident, state, record, own_id))
+        try:
+            result.append(reconcile_record(site, ledger, ident, state, record, own_id))
+        except WrongDetailPage:
+            if not getattr(site, 'defer_wrong_detail', False):
+                raise
+            # A read failure cannot clear or replay a reserved/acknowledged write.
+            record['reconcile_next_at'] = time.time()+300
+            record['detail_readback_attempts'] = min(6, record.get('detail_readback_attempts',0)+1)
+            ledger.save(ident, state, record)
+            progress('detail_readback_deferred', request_id=ident, result=state)
+            result.append({'id':ident, 'local_state':state, 'reason':'site_wrong_detail_page'})
     return result
 
 
@@ -1306,6 +1326,32 @@ def process_candidates(site, ledger, candidates, end, args):
     entries = deque(candidates)
     continuous = getattr(args, 'continuous', False)
     scheduler = getattr(args, 'scheduler', None)
+    def defer_detail(entry, artifact=None):
+        # Only known wrong views are allowed here. A separate account read keeps
+        # authentication failures global; a healthy result is reused for 30s.
+        checked = getattr(args, 'detail_health_checked_at', 0)
+        if not (checked > 0 and 0 <= time.monotonic()-checked < 30):
+            site.confirm_account(args.own_user_id)
+            args.detail_health_checked_at = time.monotonic()
+        ident = entry['id']
+        row = ledger.db.execute('SELECT data FROM jobs WHERE id=?',(ident,)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        attempts = previous.get('detail_page_attempts',
+            previous.get('item',{}).get('_detail_page_attempts', entry.get('_detail_page_attempts', 0)))
+        attempts = attempts if type(attempts) is int and 0 <= attempts < 6 else 5
+        attempts += 1
+        reason = ('网站返回期刊错页；已让位其他论文，5分钟后自动重查' if attempts < 6 else
+                  '网站错页已核查6次；仅此篇需人工核对，其他论文继续')
+        saved_item = dict(previous.get('item',{}), **entry)
+        record = dict(item=saved_item, detail_page_attempts=attempts,
+                      artifact=dict(artifact or {}, reason=reason))
+        ledger.save(ident, 'detail_page_deferred', record)
+        if scheduler:
+            # Do not invalidate: that would discard a retained verified PDF.
+            scheduler.new.pop(ident, None)
+            scheduler.old.pop(ident, None)
+        progress('detail_deferred', request_id=ident, result='detail_page_deferred', reason=reason)
+
     args.result_pending = lambda: any(f.done() for f in pending)
     def discover():
         if any(f.done() for f in pending):
@@ -1354,10 +1400,15 @@ def process_candidates(site, ledger, candidates, end, args):
                     'superseded_unconfirmed', 'upload_quarantined', 'request_no_longer_eligible')):
                 continue
             started = time.monotonic()
-            if previous and previous[0] == 'detail_schema_review' and not ledger.runnable(entry['id'], args.allow_upload):
+            if previous and previous[0] in ('detail_schema_review','detail_page_deferred') and not ledger.runnable(entry['id'], args.allow_upload):
                 continue
             try:
                 item = site.detail(entry['id'])
+            except WrongDetailPage:
+                if not getattr(site, 'defer_wrong_detail', False):
+                    raise
+                defer_detail(entry)
+                continue
             except DetailSchemaError as error:
                 missing_id = (getattr(args, 'isolate_missing_detail_ids', False)
                               and error.field == 'request_id' and error.count == 0)
@@ -1393,6 +1444,10 @@ def process_candidates(site, ledger, candidates, end, args):
                     raise Halt('detail_schema_repeated') from None
                 continue
             args.detail_error_ids = ()
+            prior = ledger.db.execute('SELECT data FROM jobs WHERE id=?',(entry['id'],)).fetchone()
+            prior_record = json.loads(prior[0]) if prior else {}
+            item['_detail_page_attempts'] = prior_record.get('detail_page_attempts',
+                prior_record.get('item',{}).get('_detail_page_attempts',0))
             item['_slow_lane'] = slow
             item['_queue_lane'] = entry.get('lane','new')
             item['publisher_hint'] = entry.get('publisher_hint','')
@@ -1413,7 +1468,7 @@ def process_candidates(site, ledger, candidates, end, args):
                 ledger.save(item['id'], 'run_deadline', dict(item=item))
                 return
             if scheduler:
-                cached = scheduler.cached_failure(item['doi'])
+                cached = (None if item['id'] in scheduler.verified else scheduler.cached_failure(item['doi']))
                 if cached:
                     ledger.save(item['id'], cached['status'], dict(item=item, artifact=cached))
                     progress('lookup_cache_hit', request_id=item['id'], doi=item['doi'])
@@ -1423,15 +1478,22 @@ def process_candidates(site, ledger, candidates, end, args):
                          reason=entry.get('lane', 'saved'))
             root = ledger.root / 'papers'
             temporary = None
+            reusable = (scheduler.take_verified(item['id'], getattr(args,'unverified_sharing',False))
+                        if scheduler and getattr(args,'ephemeral_papers',False) else None)
             if getattr(args, 'ephemeral_papers', False):
-                temporary = scheduler.take_partial(item['id']) if scheduler else None
+                temporary = reusable[0] if reusable else (scheduler.take_partial(item['id']) if scheduler else None)
                 temporary = temporary or TemporaryDirectory(prefix='help-run-', dir=ledger.root)
                 root = Path(temporary.name)
             try:
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
                 lookup_started=time.monotonic()
-                future = pool.submit(lookup_child, root, item['doi'], end,
-                                     max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
+                if reusable:
+                    future = Future()
+                    future.set_result(reusable[1])
+                    progress('verified_pdf_reused', request_id=item['id'], doi=item['doi'])
+                else:
+                    future = pool.submit(lookup_child, root, item['doi'], end,
+                                         max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
                 def finished(_future, target=item, start=lookup_started):
                     target['_lookup_finished_at'] = time.monotonic()
                     target['timings']['lookup_seconds']=round(target['_lookup_finished_at']-start,3)
@@ -1491,15 +1553,20 @@ def process_candidates(site, ledger, candidates, end, args):
                     upload_started=time.monotonic()
                     upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
                 except Halt as error:
-                    # Desktop opt-in: a single ambiguous write is excluded forever,
-                    # not retried. Auth, permission, schema and safety failures stop.
-                    local_uncertainty = str(error) in (
-                        'upload_result_uncertain', 'upload_rejected_needs_review',
-                        'unexpected_json_response', 'site_timeout', 'site_transport_error',
-                        'site_http_502', 'site_http_503', 'site_http_504')
-                    if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
-                            not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
-                        raise
+                    if (isinstance(error, WrongDetailPage) and getattr(site,'defer_wrong_detail',False)
+                            and ledger.state(ident)[0] == 'ready' and not STOP.is_set()):
+                        # upload() has not reserved/submitted anything at this point.
+                        defer_detail(item, artifact)
+                    else:
+                        # Desktop opt-in: a single ambiguous write is excluded forever,
+                        # not retried. Auth, permission, schema and safety failures stop.
+                        local_uncertainty = (isinstance(error, WrongDetailPage) and getattr(site,'defer_wrong_detail',False)) or str(error) in (
+                            'upload_result_uncertain', 'upload_rejected_needs_review',
+                            'unexpected_json_response', 'site_timeout', 'site_transport_error',
+                            'site_http_502', 'site_http_503', 'site_http_504')
+                        if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
+                                not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
+                            raise
             item['timings']['upload_seconds']=round(time.monotonic()-upload_started,3) if upload_started is not None else None
             if scheduler:
                 scheduler.publisher_stats.record(item['doi'], item.get('publisher_hint'), artifact['status'],
@@ -1520,7 +1587,9 @@ def process_candidates(site, ledger, candidates, end, args):
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
             temporary = scratch.pop(future, None)
             if temporary:
-                if scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
+                if scheduler and ledger.state(ident)[0] == 'detail_page_deferred' and not STOP.is_set():
+                    scheduler.keep_verified(ident, temporary, artifact)
+                elif scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
                     scheduler.keep_partial(ident, temporary)
                 else:
                     temporary.cleanup()

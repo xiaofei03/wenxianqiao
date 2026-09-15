@@ -239,7 +239,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined', 'detail_isolated'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined', 'detail_isolated', 'detail_deferred', 'detail_readback_deferred'):
             self.snapshot()
 
     def snapshot(self):
@@ -339,6 +339,7 @@ class DesktopWorker:
         self.lock_file = lock
         self.ledger = bot.Ledger(folder)
         self.ledger.compact_records = True
+        site.defer_wrong_detail = True
         self.site, self.owner = site, owner
         self.checkin = DailyCheckin(folder)
         self.checkin_immediate.set()

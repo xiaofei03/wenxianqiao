@@ -78,6 +78,7 @@ func stateLabel(_ value: String) -> String {
      "skip_missing_info":"求助信息缺失", "skip_own_request":"自己的求助", "skip_restricted":"禁止自动应助",
      "run_deadline":"等待下轮", "download_incomplete":"部分下载，等待重试",
      "detail_schema_review":"详情异常，待核对",
+     "detail_page_deferred":"网站错页，已隔离",
      "download_retry_exhausted":"下载重试已达上限",
      "unsupported_resource":"非论文资源",
      "slow_lookup_pending":"等待慢速补查",
@@ -514,6 +515,8 @@ final class AppModel: ObservableObject {
                         "detail_health_confirmed":"已核实账号正常，仅隔离该条异常详情",
                         "detail_wrong_page":"网站返回期刊错页", "detail_page_retry":"3秒后重新读取当前求助",
                         "detail_page_recovered":"已恢复正确求助页面，继续处理",
+                        "detail_deferred":"已隔离错页，继续其他论文", "detail_readback_deferred":"回读暂缓，保留上传记录",
+                        "verified_pdf_reused":"复用本轮已核验 PDF",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {

@@ -15,6 +15,14 @@ from desktop_worker import DesktopWorker
 
 
 class DesktopTests(unittest.TestCase):
+    def test_wrong_page_events_refresh_isolation_rows_immediately(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            with patch.object(worker,'snapshot') as snapshot:
+                worker.log({'stage':'detail_deferred'})
+                worker.log({'stage':'detail_readback_deferred'})
+                self.assertEqual(snapshot.call_count,2)
+
     def test_filter_bypasses_busy_network_command_queue(self):
         with tempfile.TemporaryDirectory() as folder:
             worker=DesktopWorker(folder,lambda _:None)
