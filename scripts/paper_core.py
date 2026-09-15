@@ -227,6 +227,27 @@ def cached_crossref(root, doi, ttl=86400):
     os.replace(temp,path)
     return meta, False
 
+def opening_doi_tokens(text):
+    """Extract exact opening DOIs, respecting paired citation delimiters.
+
+    HAL uses U+27E8/U+27E9 around a DOI. Remove a closing delimiter only
+    when the matching opener immediately precedes that DOI; never fuzzy-match
+    an arbitrary suffix. Balanced ASCII parentheses can belong to valid DOIs.
+    """
+    tokens=set()
+    pairs={'⟨':'⟩','〈':'〉','《':'》'}
+    for match in re.finditer(r'10\.\d{4,9}/[^\s<>"\u201c\u201d]+',text,re.I):
+        value=match.group().rstrip('.,;:')
+        opener=text[match.start()-1:match.start()] if match.start() else ''
+        if opener in pairs and value.endswith(pairs[opener]):
+            value=value[:-1]
+        closing={')':'(',']':'[','}':'{'}
+        while value and value[-1] in closing and value.count(value[-1])>value.count(closing[value[-1]]):
+            value=value[:-1]
+        tokens.add(value.lower())
+    return tokens
+
+
 def validate_pdf(path, meta):
     result = dict(status='rejected', path=str(path))
     if not path.is_file() or path.stat().st_size < 1000:
@@ -247,7 +268,7 @@ def validate_pdf(path, meta):
     # Match the opening, never a DOI found only in the references.
     front = norm(texts[0] + texts[1][:1500])
     title_ok = norm(meta['title']) in front
-    doi_tokens={d.rstrip('.,;:)]}').lower() for d in re.findall(r'10\.\d{4,9}/[^\s<>"\u201c\u201d]+',texts[0]+'\n'+texts[1][:1500],re.I)}
+    doi_tokens=opening_doi_tokens(texts[0]+'\n'+texts[1][:1500])
     doi_ok = meta['doi'].lower() in doi_tokens
     doi_method = 'opening_text' if doi_ok else None
     if not doi_ok:
@@ -274,7 +295,7 @@ def validate_pdf(path, meta):
                     doi_ok, doi_method = True, 'opening_uri_annotation'
     author_ok = bool(meta['authors']) and norm(meta['authors'][0]) in front
     result.update(title_match=title_ok, doi_match=doi_ok, doi_match_method=doi_method, first_author_match=author_ok)
-    opening_dois={d.rstrip('.,;:)]}').lower() for d in re.findall(r'10\.\d{4,9}/[^\s<>"\u201c\u201d]+',texts[0],re.I)}
+    opening_dois=opening_doi_tokens(texts[0])
     if opening_dois and not doi_ok:
         return {**result,'status':'needs_review','reason':'opening_doi_conflicts',
                 'opening_dois':sorted(opening_dois)}

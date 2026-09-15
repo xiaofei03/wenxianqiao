@@ -6,7 +6,7 @@ Network deadlines are cooperative: DNS/one blocking socket read may overrun them
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, Future, as_completed, wait, FIRST_COMPLETED
 from collections import deque
 import getpass
 import hashlib
@@ -98,6 +98,20 @@ def source_url(url, allowed_hosts):
     p = urlparse.urlsplit(public_url(url))
     if p.scheme != 'https' or p.hostname not in allowed_hosts or p.port not in (None,443):
         raise ValueError('source_url_not_allowed')
+
+
+def candidate_key(url):
+    """Only RFC-equivalent host/default-port/fragment duplicates.
+
+    Do not strip/sort query parameters, fold paths, merge http/https or guess
+    repository versions. The original URL is still used for the actual GET.
+    """
+    p=urlparse.urlsplit(public_url(url))
+    host=p.hostname.lower()
+    if ':' in host: host='['+host+']'
+    if p.port is not None and p.port != {'http':80,'https':443}[p.scheme]:
+        host+=':'+str(p.port)
+    return urlparse.urlunsplit((p.scheme,host,p.path or '/',p.query,''))
 
 
 class NotPDFResponse(ValueError):
@@ -493,10 +507,13 @@ class FreeSources:
         sources=['unpaywall','openalex','publisher_metadata','semantic_scholar']
         if self.config.get('core_api_key'):sources.append('core')
         discovery_pool = ThreadPoolExecutor(max_workers=len(sources))
+        # A 15-paper controlled replay found no request savings from staged
+        # discovery. Retain streaming parallelism rather than delaying fast hits.
         discovery_deadline = min(deadline, time.monotonic()+8)
         discovery_jobs = {discovery_pool.submit(self.cached_provider, source, meta, discovery_deadline)
                           for source in sources}
         winner = []
+        validations = {}
         cancelled = threading.Event()
         def attempt(c):
             if cancelled.is_set():
@@ -524,9 +541,25 @@ class FreeSources:
                 events.append(dict(source=c['source'], status='checksum_mismatch')); return None
             if not data.startswith(b'%PDF-'):
                 events.append(dict(source=c['source'], status='not_pdf')); return None
-            path = doi_dir / (hashlib.sha256(data+url.encode()).hexdigest()[:20] + '.pdf')
-            path.write_bytes(data)
-            check = validate_pdf(path, meta)
+            # Different channels often return identical bytes under different
+            # URLs. Parse the full PDF once per hash *within this same metadata
+            # lookup*. A future merges concurrent validators, including rejects.
+            # No reuse across papers/metadata changes; final upload checks remain.
+            digest=hashlib.sha256(data).hexdigest()
+            path = doi_dir / (digest + '.pdf')
+            with self.lock:
+                reused=digest in validations
+                proof=validations.setdefault(digest,Future())
+            if not reused:
+                try:
+                    path.write_bytes(data)
+                    proof.set_result(validate_pdf(path,meta))
+                except BaseException as error:
+                    proof.set_exception(error)
+                    raise
+            check=proof.result(timeout=max(0,deadline-time.monotonic()))
+            if reused:
+                events.append(dict(source=c['source'],status='identical_pdf_validation_reused'))
             events.append(dict(source=c['source'], status='validation', result=check['status'], reason=check.get('reason')))
             if check['status'] not in (('verified',) if self.require_verified else ('verified','probably_correct')): return None
             # Do not persist keys, email, signed URLs or arbitrary provider query values.
@@ -536,10 +569,12 @@ class FreeSources:
                        source_url=safe_url, source_version=c['version'])
             for key in ('repository_id', 'source_attribution'):
                 if c.get(key): out[key] = c[key]
-            path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')
             result = {**out, 'events':events, 'seconds':round(time.monotonic()-start,3)}
             with self.lock:
                 if not winner:
+                    # Same bytes share one file. Only the selected winner writes
+                    # provenance, so parallel alternatives cannot race/truncate it.
+                    path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')
                     winner.append(result)
             return result
         seen, downloads, visited_pmc = set(), set(), set()
@@ -554,23 +589,31 @@ class FreeSources:
         try:
             while time.monotonic() < deadline:
                 for backup in list(core_backups):
-                    if set(backup.get('fallback_after',[]))<=finished_urls:
+                    if backup['_fallback_keys']<=finished_urls:
                         queue.append(backup);core_backups.remove(backup)
                 # Re-rank pending choices only; do not preempt downloads or wait
                 # for a preferred provider. Each request still shares host limits.
                 queue = deque(sorted(queue,key=candidate_priority))
                 while queue and len(downloads) < 2 and len(seen) < 12:
                     c = queue.popleft()
-                    if c.get('fallback_only') and not set(c.get('fallback_after',[]))<=finished_urls:
-                        core_backups.append(c);continue
+                    if c.get('fallback_only'):
+                        try:
+                            c={**c,'_fallback_keys':{candidate_key(u) for u in c.get('fallback_after',[])}}
+                        except (ValueError,TypeError,AttributeError):
+                            events.append(dict(source=c.get('source','unknown'),status='invalid_fallback_candidate'))
+                            continue
+                        if not c['_fallback_keys']<=finished_urls:
+                            core_backups.append(c);continue
                     if c.get('source') == 'pmc_cloud' and 'url' not in c:
                         if c['pmcid'] not in visited_pmc:
                             visited_pmc.add(c['pmcid'])
                             discovery_jobs.add(discovery_pool.submit(expand_pmc, c))
                         continue
-                    try: url = public_url(c['url'])
+                    try: url = candidate_key(c['url'])
                     except (ValueError,TypeError,AttributeError): continue
-                    if url in seen: continue
+                    if url in seen:
+                        events.append(dict(source=c.get('source','unknown'),status='duplicate_candidate_skipped'))
+                        continue
                     seen.add(url)
                     future=pool.submit(attempt,c)
                     downloads.add(future);download_urls[future]=url

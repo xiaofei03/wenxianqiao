@@ -1,0 +1,1347 @@
+{
+  "scope": "Live S2, Unpaywall, publisher discovery/PDF. OpenAlex/CORE are public-cache-only to avoid competing with running app quotas.",
+  "limitations": "Mixed network/cache sample, not full live A/B or hourly throughput evidence.",
+  "rows": [
+    {
+      "doi": "10.1371/journal.pone.0312438",
+      "discovery_seconds": 5.417,
+      "acquisition_seconds": 15.763,
+      "status": "verified",
+      "source": "publisher_metadata",
+      "validation": {
+        "status": "verified",
+        "pages": 36,
+        "sha256": "1477d0f1a9338c5622a6934209cc983a5ff1f103c8f7b8bc75580cea9b2c81ba",
+        "title_match": true,
+        "doi_match": true,
+        "doi_match_method": "opening_uri_annotation",
+        "first_author_match": true
+      },
+      "redistribution_license_in_file": true,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9615,
+          "candidates": 2,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.952,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.7504,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "rate_limited",
+              "http_status": 429,
+              "host": "api.semanticscholar.org",
+              "phase": "discovery",
+              "seconds": 0.75
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 3.6767,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "dx.plos.org",
+              "seconds": 3.654,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.3390/jcm13051406",
+      "discovery_seconds": 2.847,
+      "acquisition_seconds": 5.017,
+      "status": "verified",
+      "source": "pmc_cloud",
+      "validation": {
+        "status": "verified",
+        "pages": 18,
+        "sha256": "aaf0287c94a75b7cb97f06b08d4d94112165a2d00eca6112002feee72fe164b5",
+        "title_match": true,
+        "doi_match": true,
+        "doi_match_method": "opening_text",
+        "first_author_match": true
+      },
+      "redistribution_license_in_file": true,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9878,
+          "candidates": 1,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.986,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.8188,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "access_denied",
+              "http_status": 403,
+              "host": "www.mdpi.com",
+              "phase": "discovery",
+              "seconds": 0.817
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1371/journal.pone.0196286",
+      "discovery_seconds": 9.046,
+      "acquisition_seconds": 9.771,
+      "status": "verified",
+      "source": "unpaywall",
+      "validation": {
+        "status": "verified",
+        "pages": 15,
+        "sha256": "c9ad85d57adf183c686589fcdf76305eeb907d86cfdbd4c3092c99dd7a2a32d5",
+        "title_match": true,
+        "doi_match": true,
+        "doi_match_method": "opening_uri_annotation",
+        "first_author_match": true
+      },
+      "redistribution_license_in_file": true,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9078,
+          "candidates": 2,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.906,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 7.9032,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "dx.plos.org",
+              "seconds": 7.885,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.33225/jbse/21.20.407",
+      "discovery_seconds": 6.26,
+      "acquisition_seconds": 2.425,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9204,
+          "candidates": 2,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.919,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 1.6113,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "www.scientiasocialis.lt",
+              "seconds": 1.605,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1115/1.4050920",
+      "discovery_seconds": 1.912,
+      "acquisition_seconds": 0.004,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.8998,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.898,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.8038,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "browser_verification_required",
+              "http_status": 403,
+              "host": "asmedigitalcollection.asme.org",
+              "phase": "discovery",
+              "seconds": 0.803
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1257/mic.20200309",
+      "discovery_seconds": 9.948,
+      "acquisition_seconds": 3.558,
+      "status": "verified",
+      "source": "unpaywall",
+      "validation": {
+        "status": "verified",
+        "pages": 48,
+        "sha256": "04accf2539d522a49ddf63c7f0344a2c6098949c187185a7dae076b2c9c5b4b8",
+        "title_match": true,
+        "doi_match": true,
+        "doi_match_method": "opening_text",
+        "first_author_match": true
+      },
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.8958,
+          "candidates": 3,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.894,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.9857,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "browser_verification_required",
+              "http_status": 403,
+              "host": "pubs.aeaweb.org",
+              "phase": "discovery",
+              "seconds": 0.984
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1109/jac-ecc64419.2024.11061245",
+      "discovery_seconds": 0.919,
+      "acquisition_seconds": 0.004,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9185,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.917,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.7114,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "ieeexplore.ieee.org",
+              "seconds": 0.709,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1007/s10946-026-10303-7",
+      "discovery_seconds": 21.782,
+      "acquisition_seconds": 9.613,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9085,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.907,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 5.3091,
+          "candidates": 1,
+          "events": [
+            {
+              "status": "received",
+              "host": "link.springer.com",
+              "seconds": 5.297,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1097/pxr.0000000000000526",
+      "discovery_seconds": 3.107,
+      "acquisition_seconds": 0.005,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9287,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.927,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 3.1061,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "journals.lww.com",
+              "seconds": 3.1,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1093/sleepadvances/zpae095",
+      "discovery_seconds": 0.964,
+      "acquisition_seconds": 1.94,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.8772,
+          "candidates": 3,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.875,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.9624,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "received",
+              "host": "api.semanticscholar.org",
+              "seconds": 0.962,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.7069,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "browser_verification_required",
+              "http_status": 403,
+              "host": "academic.oup.com",
+              "phase": "discovery",
+              "seconds": 0.706
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 2,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1016/j.jrras.2024.100934",
+      "discovery_seconds": 2.125,
+      "acquisition_seconds": 0.004,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9473,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.946,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 2.1242,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "rate_limited",
+              "http_status": 429,
+              "host": "api.semanticscholar.org",
+              "phase": "discovery",
+              "seconds": 2.123
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.96,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "linkinghub.elsevier.com",
+              "seconds": 0.958,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1016/j.ijbiomac.2025.144330",
+      "discovery_seconds": 0.946,
+      "acquisition_seconds": 0.005,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.8724,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.871,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.9451,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "linkinghub.elsevier.com",
+              "seconds": 0.943,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1053/j.ajkd.2021.12.010",
+      "discovery_seconds": 2.283,
+      "acquisition_seconds": 0.003,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.9021,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.901,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 2.2824,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "linkinghub.elsevier.com",
+              "seconds": 2.28,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1016/j.measurement.2026.122958",
+      "discovery_seconds": 1.161,
+      "acquisition_seconds": 0.003,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 1.0366,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 1.035,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0001,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 1.1601,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "linkinghub.elsevier.com",
+              "seconds": 1.158,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "doi": "10.1016/j.tetlet.2026.156236",
+      "discovery_seconds": 0.989,
+      "acquisition_seconds": 0.003,
+      "status": "unresolved",
+      "source": null,
+      "validation": {},
+      "redistribution_license_in_file": false,
+      "discovery": [
+        {
+          "source": "unpaywall",
+          "mode": "live",
+          "seconds": 0.901,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "api.unpaywall.org",
+              "seconds": 0.899,
+              "phase": "discovery"
+            },
+            {
+              "status": "candidates"
+            }
+          ]
+        },
+        {
+          "source": "semantic_scholar",
+          "mode": "live",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "authenticated_api"
+            },
+            {
+              "status": "host_cooldown",
+              "host": "api.semanticscholar.org"
+            }
+          ]
+        },
+        {
+          "source": "publisher_metadata",
+          "mode": "live",
+          "seconds": 0.9876,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "received",
+              "host": "linkinghub.elsevier.com",
+              "seconds": 0.982,
+              "phase": "discovery"
+            },
+            {
+              "status": "invalid_metadata_or_identity"
+            }
+          ]
+        },
+        {
+          "source": "openalex",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "read_only_snapshot"
+            }
+          ]
+        },
+        {
+          "source": "core",
+          "mode": "snapshot",
+          "seconds": 0.0,
+          "candidates": 0,
+          "events": [
+            {
+              "status": "snapshot_unavailable"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "acquisition_seconds": 48.148,
+  "discovery_seconds": 80.603,
+  "replay_summary": [
+    {
+      "headstart": 0,
+      "verified": 4,
+      "seconds": 2.8748,
+      "discovery_calls": 75,
+      "download_calls": 11
+    },
+    {
+      "headstart": 0.5,
+      "verified": 4,
+      "seconds": 2.8379,
+      "discovery_calls": 75,
+      "download_calls": 11
+    },
+    {
+      "headstart": 0.75,
+      "verified": 4,
+      "seconds": 2.8165,
+      "discovery_calls": 75,
+      "download_calls": 11
+    },
+    {
+      "headstart": 1.5,
+      "verified": 4,
+      "seconds": 2.8294,
+      "discovery_calls": 75,
+      "download_calls": 11
+    }
+  ],
+  "cpu_summary": {
+    "baseline": {
+      "cpu_median": 0.5516,
+      "wall_median": 0.5475,
+      "parses": [
+        2,
+        2,
+        2
+      ]
+    },
+    "new": {
+      "cpu_median": 0.2735,
+      "wall_median": 0.2732,
+      "parses": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "package": {
+    "version": "0.2.23",
+    "build": 48,
+    "path": "/Users/xiaofei/Downloads/Wenxianqiao-0.2.23-macos-arm64.zip",
+    "bytes": 13451322,
+    "sha256": "f4c1ab43f95c64a4155e0bf0234dddd5dc9e48c3e6bf7a513acbcf97de961c7d",
+    "binaries": {
+      "Contents/MacOS/AbleSciHelper": "728cea284def55661a65665b1ea0ec91fa8e0fd5b38bf18f391c7c674c38cf06",
+      "Contents/Resources/engine/helper-engine": "2409d43feb63dda2add49198118513385f82e5035ad3fc70d670b2db5f65699e"
+    },
+    "zip_crc": true,
+    "signature": true,
+    "private_values_absent": true,
+    "live_app_unchanged": true,
+    "engine_runs": 10,
+    "ui_scenes": 30
+  },
+  "tests": {
+    "tests": 547,
+    "failures": 0,
+    "errors": 0,
+    "seconds": 12.69,
+    "passed": true
+  }
+}
