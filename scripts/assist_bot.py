@@ -47,6 +47,14 @@ class StopRequested(Halt):
     """Intentional read-side interruption, not a failed or uncertain write."""
 
 
+class DetailSchemaError(Halt):
+    """Fixed, secret-free parser evidence; isolation requires a verified page ID."""
+
+    def __init__(self, field, count, isolatable=False):
+        self.field, self.count, self.isolatable = field, count, isolatable
+        super().__init__(f'detail_schema_changed:{field}:{count}')
+
+
 def progress(stage, **facts):
     TRACE.clear()
     TRACE.update(stage=stage, **facts)
@@ -184,12 +192,18 @@ def skip_reason(item, own_id):
 def detail_page(html, expected_id):
     from paper_core import doi_normalize
     root = Page(html).root
-    badge = one(root.all('span', 'assist-badge'))
-    state = 'waiting' if 'assist-badge-waiting' in badge.attrs.get('class', '').split() else 'closed_or_uploaded'
-    badge_text = badge.text().strip()
-    inactive_reason = ('skip_closed' if badge_text in ('已关闭','已完结','已取消') else
-                       'skip_answered' if badge_text in ('待确认','已应助','已采纳') else 'skip_inactive_unknown')
-    identity = one(root.all('input', 'assist-id-val')).attrs.get('value')
+    # Check access boundaries before even considering a per-paper exception.
+    if ('cf-chl-' in html or any('Just a moment' in n.text() for n in root.all('title'))
+            or any(set(n.attrs.get('class', '').split()) & {'g-recaptcha', 'cf-turnstile', 'h-captcha'} for n in root.all())):
+        raise Halt('browser_verification_required')
+    if (any(n.attrs.get('id') == 'login-form' for n in root.all('form'))
+            or any(n.attrs.get('type', '').lower() == 'password' for n in root.all('input'))
+            or any('need-login-tips' in n.attrs.get('class', '').split() for n in root.all())):
+        raise Halt('login_required')
+    identities = list(root.all('input', 'assist-id-val'))
+    if len(identities) != 1:
+        raise DetailSchemaError('request_id', len(identities))
+    identity = identities[0].attrs.get('value')
     if identity != expected_id:
         raise Halt('request_id_mismatch')
     cells = {}
@@ -197,9 +211,32 @@ def detail_page(html, expected_id):
         for tr in table.all('tr'):
             td = [c for c in tr.children if isinstance(c, Node) and c.tag == 'td']
             if len(td) == 2:
-                cells[' '.join(td[0].text().split())] = td[1]
+                key = ' '.join(td[0].text().split())
+                if key in cells and key in ('标题', 'DOI', '求助人', '备注'):
+                    raise DetailSchemaError('duplicate_identity_row', 2)
+                cells[key] = td[1]
+    owner_cell = cells.get('求助人')
+    owners = [a.attrs.get('data-id') for a in owner_cell.all('a', 'show-user-tips')] if owner_cell else []
+    owner = owners[0] if len(owners) == 1 else None
+    isolatable = bool(owner and re.fullmatch(r'[A-Za-z0-9]{2,40}', owner) and cells.get('标题'))
+    badges = list(root.all('span', 'assist-badge'))
+    if len(badges) != 1:
+        raise DetailSchemaError('status_badge', len(badges), isolatable)
+    badge = badges[0]
+    state = 'waiting' if 'assist-badge-waiting' in badge.attrs.get('class', '').split() else 'closed_or_uploaded'
+    badge_text = badge.text().strip()
+    inactive_reason = ('skip_closed' if badge_text in ('已关闭','已完结','已取消') else
+                       'skip_answered' if badge_text in ('待确认','已应助','已采纳') else 'skip_inactive_unknown')
     title_cell = cells.get('标题')
-    title = one(a for a in title_cell.all('a') if a.attrs.get('title') == '复制标题').attrs['data-clipboard-text'] if title_cell else ''
+    title = ''
+    if title_cell:
+        # Accept an explicit copy-title button as well as a link; duplicate
+        # controls are harmless only when their normalized values agree.
+        titles = {' '.join(n.attrs.get('data-clipboard-text', '').split())
+                  for n in title_cell.all() if n.attrs.get('title') == '复制标题'}
+        if len(titles) != 1 or not next(iter(titles), ''):
+            raise DetailSchemaError('title_copy', len(titles), isolatable)
+        title = next(iter(titles))
     doi_cell = cells.get('DOI')
     dois = [n.attrs['data-clipboard-text'] for n in doi_cell.all() if n.attrs.get('data-clipboard-text')] if doi_cell else []
     doi_input_repaired = False
@@ -215,9 +252,6 @@ def detail_page(html, expected_id):
                 doi_input_repaired = len(parts) > 1
     except ValueError:
         doi = None
-    owner_cell = cells.get('求助人')
-    owners = [a.attrs.get('data-id') for a in owner_cell.all('a', 'show-user-tips')] if owner_cell else []
-    owner = owners[0] if len(owners) == 1 else None
     note = ' '.join(cells['备注'].text().split()) if '备注' in cells else ''
     # Do not interpret arbitrary user notes as executable instructions or assume
     # they request the ordinary article. Supplements and notices are not articles.
@@ -443,7 +477,11 @@ class Site:
 
     def detail(self, ident, owner=None, filename=None):
         html = self.call('/assist/detail?id=' + ident)
-        item = detail_page(html, ident)
+        try:
+            item = detail_page(html, ident)
+        except DetailSchemaError as error:
+            progress('detail_parse_failed', request_id=ident, reason=str(error))
+            raise
         if owner and filename:
             item['upload_observation'] = upload_observation(html, owner, filename)
         return item
@@ -741,6 +779,16 @@ class Ledger:
         return dict(self.db.execute('SELECT state,COUNT(*) FROM jobs GROUP BY state'))
 
     @staticmethod
+    def detail_retry_due(state, updated, data, now):
+        if state != 'detail_schema_review':
+            return False
+        try:
+            attempts = json.loads(data).get('detail_attempts', 3)
+            return type(attempts) is int and 0 < attempts < 3 and now - updated >= 300
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    @staticmethod
     def retry_interval(state, data):
         if state in ('lookup_timeout','lookup_failed'):
             return 300
@@ -760,7 +808,8 @@ class Ledger:
         if previous is None:
             return True
         state, updated, data = previous
-        return (state in ('run_deadline','slow_lookup_pending') or
+        return (self.detail_retry_due(state, updated, data, time.time() if now is None else now) or
+                state in ('run_deadline','slow_lookup_pending') or
                 (state == 'download_incomplete' and (time.time() if now is None else now)-updated >= 120) or (live and state == 'ready') or
                 (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed')
                  and (time.time() if now is None else now) - updated >= self.retry_interval(state,data)))
@@ -771,10 +820,11 @@ class Ledger:
         # Only potential resumable work, never materialize the complete ledger.
         saved = self.db.execute("SELECT id,state,updated,data FROM jobs WHERE state IN "
             "('run_deadline','slow_lookup_pending','download_incomplete','ready','file_license_not_confirmed',"
-            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') "
+            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed','detail_schema_review') "
             "ORDER BY updated,id")
         from itertools import islice
-        saved = list(islice((row for row in saved if (row[1] in ('run_deadline','slow_lookup_pending') or
+        saved = list(islice((row for row in saved if (self.detail_retry_due(row[1],row[2],row[3],now) or
+            row[1] in ('run_deadline','slow_lookup_pending') or
             (row[1] == 'download_incomplete' and now-row[2] >= 120) or
             (live and row[1] == 'ready') or
             (retry_file_license and row[1] == 'file_license_not_confirmed' and (retry_before is None or row[2] < retry_before)) or
@@ -787,7 +837,7 @@ class Ledger:
             if previous is None:
                 return True
             state, updated, data = previous
-            return (state in ('run_deadline','slow_lookup_pending') or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
+            return (self.detail_retry_due(state,updated,data,now) or state in ('run_deadline','slow_lookup_pending') or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
                     (retry_file_license and state == 'file_license_not_confirmed' and
                      (retry_before is None or updated < retry_before)) or
                     (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed') and
@@ -1221,7 +1271,32 @@ def process_candidates(site, ledger, candidates, end, args):
                     'superseded_unconfirmed', 'upload_quarantined', 'request_no_longer_eligible')):
                 continue
             started = time.monotonic()
-            item = site.detail(entry['id'])
+            if previous and previous[0] == 'detail_schema_review' and not ledger.runnable(entry['id'], args.allow_upload):
+                continue
+            try:
+                item = site.detail(entry['id'])
+            except DetailSchemaError as error:
+                if not getattr(args, 'isolate_detail_errors', False) or not error.isolatable:
+                    raise
+                # Only this pre-lookup, read-only boundary is isolated. Errors
+                # during upload/readback must retain strict uncertain-write rules.
+                prior = ledger.db.execute('SELECT data FROM jobs WHERE id=?', (entry['id'],)).fetchone()
+                attempts = json.loads(prior[0]).get('detail_attempts', 0) if prior else 0
+                attempts = (attempts if type(attempts) is int and 0 <= attempts < 3 else 2) + 1
+                explanation = str(error) + ('；5分钟后可重新核对' if attempts < 3 else '；已核对3次，请人工检查')
+                ledger.save(entry['id'], 'detail_schema_review', dict(
+                    item={'id':entry['id'], 'title':str(entry.get('title', ''))[:300]},
+                    detail_attempts=attempts, artifact={'reason':explanation}))
+                progress('detail_isolated', request_id=entry['id'], result='detail_schema_review', reason=explanation)
+                if scheduler:
+                    scheduler.invalidate(entry['id'])
+                failures = set(getattr(args, 'detail_error_ids', ()))
+                failures.add(entry['id'])
+                args.detail_error_ids = tuple(sorted(failures))
+                if len(failures) >= 3:
+                    raise Halt('detail_schema_repeated') from None
+                continue
+            args.detail_error_ids = ()
             item['_slow_lane'] = slow
             item['_queue_lane'] = entry.get('lane','new')
             item['publisher_hint'] = entry.get('publisher_hint','')

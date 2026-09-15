@@ -68,6 +68,7 @@ func stateLabel(_ value: String) -> String {
      "skip_version_request":"指定版本待核对", "skip_note_review":"备注待核对",
      "skip_missing_info":"求助信息缺失", "skip_own_request":"自己的求助", "skip_restricted":"禁止自动应助",
      "run_deadline":"等待下轮", "download_incomplete":"部分下载，等待重试",
+     "detail_schema_review":"详情异常，待核对",
      "download_retry_exhausted":"下载重试已达上限",
      "unsupported_resource":"非论文资源",
      "slow_lookup_pending":"等待慢速补查",
@@ -103,6 +104,9 @@ func logValue(_ key: String, _ value: Any) -> String {
 }
 
 func reasonLabel(_ value: String) -> String {
+    if value.hasPrefix("detail_schema_changed:") {
+        return "求助详情结构无法确认（\(value)）。已暂停，请检查页面；不是账号密码错误。"
+    }
     let taskReasons = [
         "batch_balance_required":"批量科研通求助要求现有积分大于 1000。已发布任务仍会继续跟踪。",
         "batch_doi_invalid":"请输入 1–30 个有效 DOI，每行一个。重复 DOI 会自动合并。",
@@ -195,6 +199,8 @@ func reasonLabel(_ value: String) -> String {
     case "site_http_503", "site_http_502", "site_http_504": return "科研通服务器暂时不可用，正在按有限退避策略处理。"
     case "site_http_403": return "网站拒绝当前访问。请确认账号和访问权限，不会自动绕过。"
     case "site_timeout", "site_transport_error": return "连接超时或网络不可用。请检查网络。"
+    case "page_schema_changed": return "页面结构未通过核验，已暂停。不是密码错误，请查看解析日志。"
+    case "detail_schema_repeated": return "连续3条求助详情解析异常，可能存在较大页面变化，已暂停本轮；请检查解析日志。"
     case "engine_missing": return "安装包缺少后台引擎，请重新安装完整应用。"
     case "protocol_error": return "引擎通信异常，已要求停止。请重启应用。"
     default: return "操作已暂停（\(value)）。请查看日志并核对网站状态。"
@@ -488,6 +494,7 @@ final class AppModel: ObservableObject {
                         "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
                         "upload_quarantined":"已隔离该篇，继续处理其他论文",
                         "worker_state":"运行状态", "publisher_performance":"出版社获取统计",
+                        "detail_parse_failed":"详情解析未通过", "detail_isolated":"已隔离单篇，继续其他文献",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
