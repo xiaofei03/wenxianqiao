@@ -100,7 +100,11 @@ def source_url(url, allowed_hosts):
         raise ValueError('source_url_not_allowed')
 
 
-def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None, on_response=None):
+class NotPDFResponse(ValueError):
+    """An explicitly HTML response to a PDF GET; no response content is logged."""
+
+
+def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None, on_response=None, expect_pdf=False):
     public_url(url)
     if allowed_hosts is not None: source_url(url, allowed_hosts)
     remaining = deadline - time.monotonic()
@@ -117,7 +121,7 @@ def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowe
                     or int(actual[3]) <= int(actual[2])):
                 raise ValueError('invalid_partial_response')
             limit = min(limit, int(wanted[2]) - int(wanted[1]) + 1)
-        parts, count = [], 0
+        parts, count, prefix = [], 0, b''
         while True:
             if time.monotonic() >= deadline: raise TimeoutError('lookup_deadline')
             chunk = r.read1(min(65536, limit + 1 - count))
@@ -125,6 +129,13 @@ def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowe
             count += len(chunk)
             if count > limit: raise ValueError('response_too_large')
             parts.append(chunk)
+            if expect_pdf and not any(k.lower() == 'range' for k in headers) and len(prefix) < 1024:
+                prefix = (prefix+chunk)[:1024]
+                # MIME alone is unreliable. Inspect bounded actual bytes, including
+                # split first reads; never reject PDF bytes with an HTML MIME label.
+                probe = prefix.lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+                if probe.startswith((b'<!doctype html',b'<html',b'<head',b'<body')):
+                    raise NotPDFResponse('html_instead_of_pdf')
         return b''.join(parts), r.geturl()
 
 
@@ -137,9 +148,9 @@ def tls_record_failure(error):
             'record layer failure' in str(cause).lower())
 
 
-def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None, on_response=None):
+def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None, on_response=None, expect_pdf=False):
     try:
-        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts,on_response=on_response)
+        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts,on_response=on_response,expect_pdf=expect_pdf)
     except (ssl.SSLError, urllib.error.URLError) as error:
         if not tls_record_failure(error) or time.monotonic() >= deadline: raise
         # Narrow per-request compatibility retry, no global TLS/proxy/CA change.
@@ -150,11 +161,28 @@ def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=N
         if transport_events is not None:
             transport_events.append(dict(status='tls12_retry', reason='tls_record_error'))
         # Discard any partial bytes. Same deadline/limits and safe redirect handler.
-        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts,on_response=on_response)
+        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts,on_response=on_response,expect_pdf=expect_pdf)
 
 
 def identity(value):
     return re.sub(r'^https?://(?:dx\.)?doi\.org/', '', value or '', flags=re.I).lower()
+
+
+def candidate_priority(candidate):
+    """Rank only already-discovered evidence, not publisher reputation.
+
+    Stable sorting retains arrival order within a tier. No wait for more metadata,
+    no extra requests, no override of version/identity/license verification.
+    """
+    verified_repository = candidate.get('source') == 'pmc_cloud' and bool(candidate.get('expected_md5'))
+    try:
+        direct = bool(re.search(r'(?:/pdf|\.pdf)$',urlparse.urlsplit(candidate.get('url','')).path,re.I))
+    except (ValueError,TypeError,AttributeError):
+        # A malformed alternative must not abort sorting of other candidates.
+        # Admission still validates/rejects it before any network request.
+        direct = False
+    return (bool(candidate.get('fallback_only')),not verified_repository,
+            candidate.get('version') != 'publishedVersion',not direct)
 
 
 class MetaTags(HTMLParser):
@@ -226,7 +254,9 @@ class FreeSources:
                         coordinator.observe_core(self.config['core_api_key'],status,response_headers)
                 options['on_response']=observe
             data, final = download_bytes(url, headers, deadline, 60*1024*1024 if pdf else 4*1024*1024,
-                                         transport_events=transport_events, allowed_hosts=restricted,**options)
+                                         transport_events=transport_events, allowed_hosts=restricted,expect_pdf=pdf,**options)
+            if self.shared and not pdf and not core_api:
+                self.shared.observe_host(host,'received')
             events.append(dict(source=source, status='received', host=host, bytes=len(data),
                                seconds=round(time.monotonic()-start, 3), phase='pdf' if pdf else 'discovery'))
             return data, final
@@ -242,6 +272,8 @@ class FreeSources:
             cause = getattr(e, 'reason', None)
             cause = cause if isinstance(cause, BaseException) else e
             detail = {}
+            if isinstance(e, NotPDFResponse):
+                reason = 'not_pdf'
             if isinstance(cause, ssl.SSLCertVerificationError):
                 reason = 'tls_certificate_error'
                 detail['certificate_verify_code'] = cause.verify_code
@@ -259,6 +291,9 @@ class FreeSources:
                     self.shared.cooldown(host, 300)
                     if final_host:
                         self.shared.cooldown(final_host, 300)
+            if self.shared and not pdf and not core_api:
+                self.shared.observe_host(host,reason,
+                    e.headers.get('Retry-After','') if getattr(e,'headers',None) else '')
             if code in (401, 429, 503) and not core_api:
                 raw = e.headers.get('Retry-After', '') if getattr(e, 'headers', None) else ''
                 from lookup_state import retry_delay
@@ -432,7 +467,7 @@ class FreeSources:
             candidates.append(dict(source='elsevier_api', url='https://api.elsevier.com/content/article/doi/'+
                                    urlparse.quote(meta['doi'],safe='/'), version='publishedVersion'))
         # Prefer reported publisher versions; never change PDF identity gates for a repository copy.
-        candidates.sort(key=lambda c: c['version'] != 'publishedVersion')
+        candidates.sort(key=candidate_priority)
         for source in sorted({c['source'] for c in candidates}):
             events.append(dict(source=source, status='candidates', count=sum(c['source']==source for c in candidates)))
         sources=['unpaywall','openalex','publisher_metadata','semantic_scholar']
@@ -501,6 +536,9 @@ class FreeSources:
                 for backup in list(core_backups):
                     if set(backup.get('fallback_after',[]))<=finished_urls:
                         queue.append(backup);core_backups.remove(backup)
+                # Re-rank pending choices only; do not preempt downloads or wait
+                # for a preferred provider. Each request still shares host limits.
+                queue = deque(sorted(queue,key=candidate_priority))
                 while queue and len(downloads) < 2 and len(seen) < 12:
                     c = queue.popleft()
                     if c.get('fallback_only') and not set(c.get('fallback_after',[]))<=finished_urls:
@@ -511,7 +549,7 @@ class FreeSources:
                             discovery_jobs.add(discovery_pool.submit(expand_pmc, c))
                         continue
                     try: url = public_url(c['url'])
-                    except ValueError: continue
+                    except (ValueError,TypeError,AttributeError): continue
                     if url in seen: continue
                     seen.add(url)
                     future=pool.submit(attempt,c)

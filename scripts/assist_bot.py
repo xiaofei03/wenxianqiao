@@ -1383,7 +1383,12 @@ def process_candidates(site, ledger, candidates, end, args):
         while len(pending) < args.lookup_workers and can_work():
             if any(f.done() for f in pending):
                 return
-            if fast_delay() == 0:
+            # Reserve one bounded upcoming site slot. Starting a 3-4s detail GET
+            # just before the PDF retry is due used to turn 5s into 8-9s.
+            # In-flight lookups keep running; neither HTTP pacing nor concurrency
+            # is changed, and the single-use retry cannot monopolize this lane.
+            delay = fast_delay()
+            if delay is not None and delay <= 3:
                 return
             if not entries and continuous and scheduler:
                 entries.extend(scheduler.take(1))
@@ -1502,6 +1507,7 @@ def process_candidates(site, ledger, candidates, end, args):
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
                 lookup_started=time.monotonic()
                 if reusable:
+                    item['_lookup_reused'] = True
                     future = Future()
                     future.set_result(reusable[1])
                     progress('verified_pdf_reused', request_id=item['id'], doi=item['doi'])
@@ -1527,7 +1533,11 @@ def process_candidates(site, ledger, candidates, end, args):
     def collect(block, allow_writes=True):
         if not pending:
             return
-        done, _ = wait(pending, timeout=0.5 if block else 0, return_when=FIRST_COMPLETED)
+        # Once stopped/deadline-limited, drain children without a zero-timeout
+        # busy loop caused by an expired retry that we are not allowed to run.
+        delay = fast_delay() if allow_writes and can_work() else None
+        timeout = min(.5,delay) if delay is not None else .5
+        done, _ = wait(pending, timeout=timeout if block else 0, return_when=FIRST_COMPLETED)
         # A ready file must not wait behind failures/refills or maintenance.
         def result_order(future):
             ready = not future.cancelled() and future.exception() is None and future.result().get('status') == 'ready'
@@ -1540,6 +1550,10 @@ def process_candidates(site, ledger, candidates, end, args):
             except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
+            if not item.get('_lookup_reused'):
+                artifact['original_lookup_seconds'] = item['timings'].get('lookup_seconds',0)
+            item['timings']['lookup_reused'] = bool(item.get('_lookup_reused'))
+            item['timings']['original_lookup_seconds'] = artifact.get('original_lookup_seconds')
             if (not item.get('_slow_lane') and scheduler and
                     artifact['status'] in ('download_incomplete','no_verified_pdf','lookup_timeout') and
                     artifact.get('diagnostics', {}).get('slow_eligible')):
@@ -1584,7 +1598,8 @@ def process_candidates(site, ledger, candidates, end, args):
             item['timings']['upload_seconds']=round(time.monotonic()-upload_started,3) if upload_started is not None else None
             if scheduler:
                 scheduler.publisher_stats.record(item['doi'], item.get('publisher_hint'), artifact['status'],
-                    item['timings'].get('lookup_seconds',0), ledger.state(ident)[0]=='uploaded')
+                    artifact.get('original_lookup_seconds',item['timings'].get('lookup_seconds',0)),
+                    ledger.state(ident)[0]=='uploaded', reused=bool(item.get('_lookup_reused')))
             # Update only diagnostics, retaining remote upload identity and state.
             record_row=ledger.db.execute('SELECT data FROM jobs WHERE id=?',(ident,)).fetchone()
             record=json.loads(record_row[0])
@@ -1626,6 +1641,7 @@ def process_candidates(site, ledger, candidates, end, args):
                         item,temporary,artifact=cached
                         started=time.monotonic()
                         item=dict(item)
+                        item['_lookup_reused']=True
                         item['timings']=dict(discovery_delay_seconds=None,queue_seconds=0,
                             detail_seconds=0,lookup_seconds=0)
                         item['_lookup_finished_at']=started
@@ -1664,6 +1680,10 @@ def process_candidates(site, ledger, candidates, end, args):
                 temporary.cleanup()
             if scheduler:
                 scheduler.active_ids.clear()
+                # A reserved retry slot can return with undispatched batch items.
+                # Preserve their age/order instead of waiting for a later rescan.
+                for entry in entries:
+                    scheduler.add([entry],entry.get('lane','new'))
                 if STOP.is_set():
                     scheduler.close()
 

@@ -102,14 +102,59 @@ class FastRetryTests(unittest.TestCase):
 
     def test_other_queued_papers_progress_during_countdown(self):
         self.prime()
-        self.now = 2
+        self.now = 1
         page = detail_html().replace('ABC123', 'NEXT01').replace('10.1000/test', '10.1000/other')
         self.site.call.return_value = page
         with patch.object(bot, 'lookup_child', return_value={'status': 'no_verified_pdf'}):
             self.run_ids('NEXT01')
         self.assertEqual(self.ledger.state('NEXT01')[0], 'no_verified_pdf')
         self.site.call.assert_called_once_with('/assist/detail?id=NEXT01')
-        self.assertEqual(self.s.next_fast_delay(), 3)
+        self.assertEqual(self.s.next_fast_delay(), 4)
+
+    def test_upcoming_retry_reserves_site_slot_and_returns_batch_to_queue(self):
+        self.prime()
+        self.now = 2.1
+        with patch.object(bot,'lookup_child') as lookup:
+            self.run_ids('NEXT01')
+        self.site.call.assert_not_called()
+        lookup.assert_not_called()
+        self.assertIn('NEXT01',self.s.new)
+        self.assertAlmostEqual(self.s.next_fast_delay(),2.9)
+
+    def test_cache_recovery_preserves_original_lookup_measurement(self):
+        self.prime()
+        artifact = self.s.verified['ABC123']
+        artifact['original_lookup_seconds'] = 14.54
+        self.now = 5
+        self.site.call.side_effect = [detail_html(), {'code':10}]
+        with patch('paper_core.validate_pdf',return_value={'status':'verified'}):
+            self.run_ids()
+        timings = self.record('ABC123')['timings']
+        self.assertEqual(timings['lookup_seconds'],0)
+        self.assertEqual(timings['original_lookup_seconds'],14.54)
+        self.assertTrue(timings['lookup_reused'])
+
+    def test_stopped_drain_uses_bounded_wait_not_due_timer_spin(self):
+        self.prime()
+        self.args.lookup_workers = 1
+        release = threading.Event()
+        real_wait = bot.wait
+        observed = []
+        def lookup(*args,**kwargs):
+            self.now = 5
+            bot.STOP.set()
+            release.wait(1)
+            return {'status':'no_verified_pdf'}
+        def wait(futures,timeout,**kwargs):
+            observed.append(timeout)
+            release.set()
+            return real_wait(futures,timeout=timeout,**kwargs)
+        page = detail_html().replace('ABC123','NEXT01').replace('10.1000/test','10.1000/other')
+        self.site.call.return_value = page
+        with patch.object(bot,'lookup_child',side_effect=lookup),patch.object(bot,'wait',side_effect=wait):
+            self.run_ids('NEXT01')
+        self.assertTrue(observed)
+        self.assertEqual(observed[0],.5)
 
     def test_due_pdf_precedes_next_new_detail(self):
         self.prime()
