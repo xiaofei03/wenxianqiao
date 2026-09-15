@@ -7,7 +7,7 @@ Unknown writes never auto-retry. Run scan first; live mode requires explicit fla
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import Future, ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 import getpass
 import hashlib
@@ -45,6 +45,20 @@ class Halt(RuntimeError):
 
 class StopRequested(Halt):
     """Intentional read-side interruption, not a failed or uncertain write."""
+
+
+class WrongDetailPage(Halt):
+    """Exact unrelated journal template; never usable as request identity."""
+    def __init__(self):
+        super().__init__('site_wrong_detail_page')
+
+
+class DetailSchemaError(Halt):
+    """Fixed, secret-free parser evidence; isolation requires a verified page ID."""
+
+    def __init__(self, field, count, isolatable=False):
+        self.field, self.count, self.isolatable = field, count, isolatable
+        super().__init__(f'detail_schema_changed:{field}:{count}')
 
 
 def progress(stage, **facts):
@@ -181,15 +195,73 @@ def skip_reason(item, own_id):
     return None
 
 
+def detail_access_guard(root, html):
+    """Access failures are global stops, never per-item schema exceptions."""
+    # Check access boundaries before even considering a per-paper exception.
+    if ('cf-chl-' in html or any('Just a moment' in n.text() for n in root.all('title'))
+            or any(set(n.attrs.get('class', '').split()) & {'g-recaptcha', 'cf-turnstile', 'h-captcha'} for n in root.all())):
+        raise Halt('browser_verification_required')
+    if (any(n.attrs.get('id') == 'login-form' for n in root.all('form'))
+            or any(n.attrs.get('type', '').lower() == 'password' for n in root.all('input'))
+            or any('need-login-tips' in n.attrs.get('class', '').split() for n in root.all())):
+        raise Halt('login_required')
+    # Inspect only page-level/system surfaces, not paper titles or user notes.
+    titles = [' '.join(n.text().split()) for n in root.all('title')]
+    system_text = ' '.join(n.text()[:2048] for n in root.all()
+        if set(n.attrs.get('class', '').split()) & {'site-error', 'alert-danger'})
+    verification_title = any(re.fullmatch(
+        r'(?:安全验证|人机验证|请完成验证|Security Verification|Verify you are human)'
+        r'(?:\s*[-|—]\s*(?:科研通|AbleSci(?:\.com)?|Cloudflare))?', title, re.I) for title in titles)
+    rate_title = any(re.fullmatch(r'(?:429\s+)?Too Many Requests|访问过于频繁|请求过于频繁',
+                                 title, re.I) for title in titles)
+    if verification_title or any(word in system_text.casefold() for word in
+           ('验证码', '人机验证', '安全验证', 'verify you are human', 'security verification')):
+        raise Halt('browser_verification_required')
+    if rate_title or any(word in system_text.casefold() for word in
+           ('访问过于频繁', '请求过于频繁', '操作过于频繁', 'too many requests', 'rate limit exceeded')):
+        raise Halt('site_rate_limited')
+
+
+def wrong_journal_detail(root):
+    """Recognize the observed unrelated view, not arbitrary missing-ID pages.
+
+    This is evidence of a wrong response, never of a valid request identity.
+    Access guards must run before any recovery is considered.
+    """
+    titles = [n.text().strip() for head in root.all('head') for n in head.all('title')]
+    containers = list(root.all('div', 'able-container-body'))
+    return (titles == ['期刊详情 - 科研通'] and len(containers) == 1
+            and 'journal-detail-page' in containers[0].attrs.get('class', '').split()
+            and not any(root.all('input', 'assist-id-val'))
+            and not any(root.all('table', 'stable'))
+            and not any(root.all('span', 'assist-badge'))
+            and not any(root.all('div', 'assist-detail-page')))
+
+
+def detail_diagnostic(html):
+    """Small fixed categories/counts only; never retain HTML, titles or tokens."""
+    root = Page(html).root
+    ids = len(list(root.all('input', 'assist-id-val')))
+    tables = len(list(root.all('table', 'stable')))
+    badges = len(list(root.all('span', 'assist-badge')))
+    kind = 'detail_markers_present' if ids and tables and badges else 'unrecognized_detail'
+    if wrong_journal_detail(root):
+        kind = 'wrong_journal_page'
+    try:
+        detail_access_guard(root, html)
+    except Halt as error:
+        kind = str(error)
+    return dict(page_kind=kind, identity_count=ids, table_count=tables, badge_count=badges)
+
+
 def detail_page(html, expected_id):
     from paper_core import doi_normalize
     root = Page(html).root
-    badge = one(root.all('span', 'assist-badge'))
-    state = 'waiting' if 'assist-badge-waiting' in badge.attrs.get('class', '').split() else 'closed_or_uploaded'
-    badge_text = badge.text().strip()
-    inactive_reason = ('skip_closed' if badge_text in ('已关闭','已完结','已取消') else
-                       'skip_answered' if badge_text in ('待确认','已应助','已采纳') else 'skip_inactive_unknown')
-    identity = one(root.all('input', 'assist-id-val')).attrs.get('value')
+    detail_access_guard(root, html)
+    identities = list(root.all('input', 'assist-id-val'))
+    if len(identities) != 1:
+        raise DetailSchemaError('request_id', len(identities))
+    identity = identities[0].attrs.get('value')
     if identity != expected_id:
         raise Halt('request_id_mismatch')
     cells = {}
@@ -197,9 +269,32 @@ def detail_page(html, expected_id):
         for tr in table.all('tr'):
             td = [c for c in tr.children if isinstance(c, Node) and c.tag == 'td']
             if len(td) == 2:
-                cells[' '.join(td[0].text().split())] = td[1]
+                key = ' '.join(td[0].text().split())
+                if key in cells and key in ('标题', 'DOI', '求助人', '备注'):
+                    raise DetailSchemaError('duplicate_identity_row', 2)
+                cells[key] = td[1]
+    owner_cell = cells.get('求助人')
+    owners = [a.attrs.get('data-id') for a in owner_cell.all('a', 'show-user-tips')] if owner_cell else []
+    owner = owners[0] if len(owners) == 1 else None
+    isolatable = bool(owner and re.fullmatch(r'[A-Za-z0-9]{2,40}', owner) and cells.get('标题'))
+    badges = list(root.all('span', 'assist-badge'))
+    if len(badges) != 1:
+        raise DetailSchemaError('status_badge', len(badges), isolatable)
+    badge = badges[0]
+    state = 'waiting' if 'assist-badge-waiting' in badge.attrs.get('class', '').split() else 'closed_or_uploaded'
+    badge_text = badge.text().strip()
+    inactive_reason = ('skip_closed' if badge_text in ('已关闭','已完结','已取消') else
+                       'skip_answered' if badge_text in ('待确认','已应助','已采纳') else 'skip_inactive_unknown')
     title_cell = cells.get('标题')
-    title = one(a for a in title_cell.all('a') if a.attrs.get('title') == '复制标题').attrs['data-clipboard-text'] if title_cell else ''
+    title = ''
+    if title_cell:
+        # Accept an explicit copy-title button as well as a link; duplicate
+        # controls are harmless only when their normalized values agree.
+        titles = {' '.join(n.attrs.get('data-clipboard-text', '').split())
+                  for n in title_cell.all() if n.attrs.get('title') == '复制标题'}
+        if len(titles) != 1 or not next(iter(titles), ''):
+            raise DetailSchemaError('title_copy', len(titles), isolatable)
+        title = next(iter(titles))
     doi_cell = cells.get('DOI')
     dois = [n.attrs['data-clipboard-text'] for n in doi_cell.all() if n.attrs.get('data-clipboard-text')] if doi_cell else []
     doi_input_repaired = False
@@ -215,9 +310,6 @@ def detail_page(html, expected_id):
                 doi_input_repaired = len(parts) > 1
     except ValueError:
         doi = None
-    owner_cell = cells.get('求助人')
-    owners = [a.attrs.get('data-id') for a in owner_cell.all('a', 'show-user-tips')] if owner_cell else []
-    owner = owners[0] if len(owners) == 1 else None
     note = ' '.join(cells['备注'].text().split()) if '备注' in cells else ''
     # Do not interpret arbitrary user notes as executable instructions or assume
     # they request the ordinary article. Supplements and notices are not articles.
@@ -286,8 +378,39 @@ def upload_observation(html, owner, filename):
 
 
 class NoRedirect(request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Skip urllib's URL rewriting/parsing entirely. The default HTTP error
+        # handler raises HTTPError with the original headers for our classifier.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, *args, **kwargs):
-        raise Halt('unexpected_redirect')
+        # Refuse to follow (especially POSTs), but let urllib expose HTTPError
+        # so Site can distinguish an expired session from an unknown redirect.
+        return None
+
+
+def login_rejection_reason(result):
+    """Classify explicit server text; never log/echo arbitrary response content.
+
+    Business codes are not assumed to have undocumented meanings. Unknown or
+    ambiguous replies remain unclassified, rather than blaming the password.
+    """
+    message = ' '.join(value[:2048] for key in ('msg', 'message', 'error')
+                       if isinstance(value := result.get(key), str)).casefold()
+    if any(word in message for word in ('验证码', '人机验证', '安全验证', 'captcha', 'two-factor', '二次验证')):
+        return 'login_verification_required'
+    if any(word in message for word in ('过于频繁', '频繁操作', '尝试次数', 'too many', 'rate limit')):
+        return 'login_rate_limited'
+    if any(word in message for word in ('账号已禁用', '账户已禁用', '账号被封', '账户已锁定', 'account locked', 'account disabled')):
+        return 'login_account_restricted'
+    if any(word in message for word in ('csrf', '请求已过期', '页面已过期', 'request expired')):
+        return 'login_form_expired'
+    if any(word in message for word in ('密码错误', '密码不正确', '密码不匹配', '账号或密码', '账户或密码',
+                                         '用户名或密码', '邮箱或密码', 'incorrect password', 'invalid credentials')):
+        return 'login_credentials_rejected'
+    return 'login_rejected_unknown'
 
 
 def safe_host(url, allowed):
@@ -307,6 +430,7 @@ class Site:
         self.jar = http.cookiejar.CookieJar()  # memory only; never browser cookie export
         self.opener = request.build_opener(NoRedirect(), request.HTTPCookieProcessor(self.jar))
         self.interval, self.last = interval, 0.0
+        self.response_diagnostic = {}
 
     def call(self, path, fields=None):
         route = urlparse.urlsplit(path).path
@@ -335,10 +459,12 @@ class Site:
                     continue
                 raise Halt('site_timeout' if timeout else 'site_transport_error') from None
             progress('site_response', method=method, route=route,
-                     seconds=round(time.monotonic() - started, 2))
+                     seconds=round(time.monotonic() - started, 2),
+                     **getattr(self, 'response_diagnostic', {}))
             return result
 
     def _call_once(self, path, fields=None):
+        self.response_diagnostic = {}
         if not path.startswith('/') or path.startswith('//'):
             raise Halt('unexpected_site_path')
         if STOP.wait(max(0, self.interval - (time.monotonic() - self.last))):
@@ -353,12 +479,41 @@ class Site:
         try:
             with self.opener.open(request.Request(BASE + path, data=data, headers=headers), timeout=25) as r:
                 raw = r.read(4 * 1024 * 1024 + 1)
+                mime = str(r.headers.get('Content-Type', '')).split(';', 1)[0].strip().lower()
+                code = r.getcode()
+                self.response_diagnostic = dict(response_bytes=len(raw),
+                    content_type=mime if mime in ('text/html', 'text/plain', 'application/json', 'application/xhtml+xml') else 'other')
+                if type(code) is int:
+                    self.response_diagnostic['http_status'] = code
                 if r.headers.get('cf-mitigated') == 'challenge' or len(raw) > 4 * 1024 * 1024:
                     raise Halt('challenge_or_oversize_response')
         except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308) and urlparse.urlsplit(
-                    urlparse.urljoin(BASE, e.headers.get('Location', ''))).path == '/site/login':
-                raise Halt('login_required') from None
+            if e.headers.get('cf-mitigated') == 'challenge':
+                progress('site_access_rejected', http_status=e.code, reason='browser_verification_required')
+                e.close()
+                raise Halt('browser_verification_required') from None
+            if e.code in (301, 302, 303, 307, 308):
+                reason = 'unexpected_redirect'
+                try:
+                    target = urlparse.urlsplit(urlparse.urljoin(BASE + path, e.headers.get('Location', '')))
+                    # Classify the site's observed HTTP login Location without
+                    # following it. Login always starts afresh at HTTPS BASE;
+                    # never send cookies/passwords to the downgraded URL.
+                    login_transport = (target.scheme == 'https' and target.port in (None, 443)
+                                       or target.scheme == 'http' and target.port in (None, 80))
+                    if (fields is None and urlparse.urlsplit(path).path != '/site/login'
+                            and login_transport and target.hostname == urlparse.urlsplit(BASE).hostname
+                            and not target.username and not target.password
+                            and not target.fragment and target.path == '/site/login'):
+                        reason = 'login_required'
+                except ValueError:
+                    pass
+                progress('site_redirect_blocked', http_status=e.code, method='GET' if fields is None else 'POST',
+                         route=urlparse.urlsplit(path).path, reason=reason)
+                e.close()
+                raise Halt(reason) from None
+            progress('site_access_rejected', http_status=e.code, reason='site_http_' + str(e.code))
+            e.close()
             raise Halt('site_http_' + str(e.code)) from None
         text = raw.decode('utf-8')
         if '<title>Just a moment' in text or 'cf-chl-' in text:
@@ -375,10 +530,15 @@ class Site:
 
     def login(self, username, password):
         root = Page(self.call('/site/login')).root
-        token = one(n for n in root.all('meta') if n.attrs.get('name') == 'csrf-token').attrs['content']
+        tokens = [n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token']
+        if len(tokens) != 1 or not tokens[0]:
+            raise Halt('login_form_unrecognized')
+        token = tokens[0]
         result = self.call('/site/login', {'_csrf': token, 'email': username, 'password': password, 'remember': ''})
         if result['code'] != 0:
-            raise Halt('login_or_verification_required')
+            reason = login_rejection_reason(result)
+            progress('login_rejected', response_code=result['code'], reason=reason)
+            raise Halt(reason)
         html = self.call('/my/assist-give')
         logout = [a for a in Page(html).root.all('a') if
                   urlparse.urljoin(BASE, a.attrs.get('href', '')) == BASE + '/site/logout']
@@ -386,14 +546,37 @@ class Site:
             raise Halt('login_not_confirmed')
 
     def detail(self, ident, owner=None, filename=None):
-        html = self.call('/assist/detail?id=' + ident)
-        item = detail_page(html, ident)
-        if owner and filename:
-            item['upload_observation'] = upload_observation(html, owner, filename)
-        return item
+        # Same-operation GET recovery works before lookup, before a POST and on
+        # readback. It never repeats a POST or accepts the list's ID as proof.
+        for attempt in range(1, 4):
+            html = self.call('/assist/detail?id=' + ident)
+            try:
+                item = detail_page(html, ident)
+            except DetailSchemaError as error:
+                diagnostic = detail_diagnostic(html)
+                if diagnostic['page_kind'] != 'wrong_journal_page':
+                    progress('detail_parse_failed', request_id=ident, reason=str(error),
+                             **getattr(self, 'response_diagnostic', {}), **diagnostic)
+                    raise
+                progress('detail_wrong_page', request_id=ident, attempt=attempt,
+                         **getattr(self, 'response_diagnostic', {}), **diagnostic)
+                if getattr(self, 'defer_wrong_detail', False) or attempt == 3:
+                    raise WrongDetailPage() from None
+                progress('detail_page_retry', request_id=ident, attempt=attempt,
+                         delay_seconds=3, reason='site_wrong_detail_page')
+                if STOP.wait(3):
+                    raise StopRequested('stopped')
+                continue
+            if attempt > 1:
+                progress('detail_page_recovered', request_id=ident, attempt=attempt)
+            if owner and filename:
+                item['upload_observation'] = upload_observation(html, owner, filename)
+            return item
 
     def confirm_account(self, expected):
-        root = Page(self.call('/my/home')).root
+        html = self.call('/my/home')
+        root = Page(html).root
+        detail_access_guard(root, html)
         ids = set()
         for a in root.all('a'):
             p = urlparse.urlsplit(urlparse.urljoin(BASE, a.attrs.get('href', '')))
@@ -685,6 +868,19 @@ class Ledger:
         return dict(self.db.execute('SELECT state,COUNT(*) FROM jobs GROUP BY state'))
 
     @staticmethod
+    def detail_retry_due(state, updated, data, now):
+        if state not in ('detail_schema_review', 'detail_page_deferred'):
+            return False
+        try:
+            if state == 'detail_page_deferred':
+                attempts = json.loads(data).get('detail_page_attempts', 6)
+                return type(attempts) is int and 0 < attempts < 6 and now - updated >= 300
+            attempts = json.loads(data).get('detail_attempts', 3)
+            return type(attempts) is int and 0 < attempts < 3 and now - updated >= 300
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    @staticmethod
     def retry_interval(state, data):
         if state in ('lookup_timeout','lookup_failed'):
             return 300
@@ -704,7 +900,8 @@ class Ledger:
         if previous is None:
             return True
         state, updated, data = previous
-        return (state in ('run_deadline','slow_lookup_pending') or
+        return (self.detail_retry_due(state, updated, data, time.time() if now is None else now) or
+                state in ('run_deadline','slow_lookup_pending') or
                 (state == 'download_incomplete' and (time.time() if now is None else now)-updated >= 120) or (live and state == 'ready') or
                 (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed')
                  and (time.time() if now is None else now) - updated >= self.retry_interval(state,data)))
@@ -715,10 +912,11 @@ class Ledger:
         # Only potential resumable work, never materialize the complete ledger.
         saved = self.db.execute("SELECT id,state,updated,data FROM jobs WHERE state IN "
             "('run_deadline','slow_lookup_pending','download_incomplete','ready','file_license_not_confirmed',"
-            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed') "
+            "'no_verified_pdf','lookup_timeout','lookup_failed','metadata_lookup_failed','detail_schema_review','detail_page_deferred') "
             "ORDER BY updated,id")
         from itertools import islice
-        saved = list(islice((row for row in saved if (row[1] in ('run_deadline','slow_lookup_pending') or
+        saved = list(islice((row for row in saved if (self.detail_retry_due(row[1],row[2],row[3],now) or
+            row[1] in ('run_deadline','slow_lookup_pending') or
             (row[1] == 'download_incomplete' and now-row[2] >= 120) or
             (live and row[1] == 'ready') or
             (retry_file_license and row[1] == 'file_license_not_confirmed' and (retry_before is None or row[2] < retry_before)) or
@@ -731,7 +929,7 @@ class Ledger:
             if previous is None:
                 return True
             state, updated, data = previous
-            return (state in ('run_deadline','slow_lookup_pending') or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
+            return (self.detail_retry_due(state,updated,data,now) or state in ('run_deadline','slow_lookup_pending') or (state == 'download_incomplete' and now-updated >= 120) or (live and state == 'ready') or
                     (retry_file_license and state == 'file_license_not_confirmed' and
                      (retry_before is None or updated < retry_before)) or
                     (state in ('no_verified_pdf', 'lookup_timeout', 'lookup_failed', 'metadata_lookup_failed') and
@@ -838,7 +1036,8 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
 def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False):
     """Observe existing writes only. A closed request does not prove our acceptance."""
     states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
-    due = " AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?" if due_only else ""
+    due = (" AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?"
+           " AND COALESCE(json_extract(data,'$.detail_readback_attempts'),0)<6") if due_only else ""
     rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
                              (time.time(),limit) if due_only else (limit,)).fetchall()
@@ -854,7 +1053,17 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
             record.update(reconcile_attempts=attempts,
                           reconcile_next_at=time.time()+(300 if attempts < 3 else 1800))
             ledger.save(ident,state,record)
-        result.append(reconcile_record(site, ledger, ident, state, record, own_id))
+        try:
+            result.append(reconcile_record(site, ledger, ident, state, record, own_id))
+        except WrongDetailPage:
+            if not getattr(site, 'defer_wrong_detail', False):
+                raise
+            # A read failure cannot clear or replay a reserved/acknowledged write.
+            record['reconcile_next_at'] = time.time()+300
+            record['detail_readback_attempts'] = min(6, record.get('detail_readback_attempts',0)+1)
+            ledger.save(ident, state, record)
+            progress('detail_readback_deferred', request_id=ident, result=state)
+            result.append({'id':ident, 'local_state':state, 'reason':'site_wrong_detail_page'})
     return result
 
 
@@ -1117,9 +1326,46 @@ def process_candidates(site, ledger, candidates, end, args):
     entries = deque(candidates)
     continuous = getattr(args, 'continuous', False)
     scheduler = getattr(args, 'scheduler', None)
-    args.result_pending = lambda: any(f.done() for f in pending)
+    def defer_detail(entry, artifact=None):
+        # Only known wrong views are allowed here. A separate account read keeps
+        # authentication failures global; a healthy result is reused for 30s.
+        checked = getattr(args, 'detail_health_checked_at', 0)
+        if not (checked > 0 and 0 <= time.monotonic()-checked < 30):
+            site.confirm_account(args.own_user_id)
+            args.detail_health_checked_at = time.monotonic()
+        ident = entry['id']
+        row = ledger.db.execute('SELECT data FROM jobs WHERE id=?',(ident,)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        attempts = previous.get('detail_page_attempts',
+            previous.get('item',{}).get('_detail_page_attempts', entry.get('_detail_page_attempts', 0)))
+        attempts = attempts if type(attempts) is int and 0 <= attempts < 6 else 5
+        attempts += 1
+        fast_used=previous.get('item',{}).get('_detail_fast_retry_used',entry.get('_detail_fast_retry_used',False))
+        fast=bool(scheduler and scheduler.live and args.allow_upload and artifact
+                  and artifact.get('status')=='ready' and not fast_used and attempts<6)
+        reason = ('网站返回期刊错页；已让位其他论文，5分钟后自动重查' if attempts < 6 else
+                  '网站错页已核查6次；仅此篇需人工核对，其他论文继续')
+        if fast:
+            reason='PDF已核验；5秒后优先重查一次，等待期间继续其他论文'
+        saved_item = dict(previous.get('item',{}), **entry)
+        saved_item['_detail_page_attempts']=attempts
+        saved_item['_detail_fast_retry_used']=bool(fast_used or fast)
+        record = dict(item=saved_item, detail_page_attempts=attempts,
+                      detail_fast_retry_pending=fast,
+                      artifact=dict(artifact or {}, reason=reason))
+        ledger.save(ident, 'detail_page_deferred', record)
+        if scheduler:
+            # Do not invalidate: that would discard a retained verified PDF.
+            scheduler.new.pop(ident, None)
+            scheduler.old.pop(ident, None)
+        progress('detail_deferred', request_id=ident, result='detail_page_deferred', reason=reason)
+
+    def fast_delay():
+        return scheduler.next_fast_delay(active_dois) if scheduler and args.allow_upload else None
+
+    args.result_pending = lambda: any(f.done() for f in pending) or fast_delay() is not None
     def discover():
-        if any(f.done() for f in pending):
+        if args.result_pending():
             return
         if scheduler and time.monotonic() < end and not STOP.is_set():
             scheduler.tick(history=continuous)
@@ -1136,6 +1382,13 @@ def process_candidates(site, ledger, candidates, end, args):
         from tempfile import TemporaryDirectory
         while len(pending) < args.lookup_workers and can_work():
             if any(f.done() for f in pending):
+                return
+            # Reserve one bounded upcoming site slot. Starting a 3-4s detail GET
+            # just before the PDF retry is due used to turn 5s into 8-9s.
+            # In-flight lookups keep running; neither HTTP pacing nor concurrency
+            # is changed, and the single-use retry cannot monopolize this lane.
+            delay = fast_delay()
+            if delay is not None and delay <= 3:
                 return
             if not entries and continuous and scheduler:
                 entries.extend(scheduler.take(1))
@@ -1165,7 +1418,55 @@ def process_candidates(site, ledger, candidates, end, args):
                     'superseded_unconfirmed', 'upload_quarantined', 'request_no_longer_eligible')):
                 continue
             started = time.monotonic()
-            item = site.detail(entry['id'])
+            if previous and previous[0] in ('detail_schema_review','detail_page_deferred') and not ledger.runnable(entry['id'], args.allow_upload):
+                continue
+            try:
+                item = site.detail(entry['id'])
+            except WrongDetailPage:
+                if not getattr(site, 'defer_wrong_detail', False):
+                    raise
+                defer_detail(entry)
+                continue
+            except DetailSchemaError as error:
+                missing_id = (getattr(args, 'isolate_missing_detail_ids', False)
+                              and error.field == 'request_id' and error.count == 0)
+                if not getattr(args, 'isolate_detail_errors', False) or not (error.isolatable or missing_id):
+                    raise
+                if missing_id:
+                    # An unknown detail response never becomes an uploadable item.
+                    # Only a separate, strict same-account GET allows shelving this
+                    # read failure. Auth/challenge/identity conflicts still stop.
+                    checked = getattr(args, 'detail_health_checked_at', 0)
+                    if not (checked > 0 and 0 <= time.monotonic() - checked < 30):
+                        site.confirm_account(args.own_user_id)
+                        args.detail_health_checked_at = time.monotonic()
+                    progress('detail_health_confirmed', request_id=entry['id'])
+                # Only this pre-lookup, read-only boundary is isolated. Errors
+                # during upload/readback must retain strict uncertain-write rules.
+                prior = ledger.db.execute('SELECT data FROM jobs WHERE id=?', (entry['id'],)).fetchone()
+                prior_data = json.loads(prior[0]) if prior else {}
+                attempts = prior_data.get('detail_attempts', 0)
+                attempts = (attempts if type(attempts) is int and 0 <= attempts < 3 else 2) + 1
+                explanation = str(error) + ('；5分钟后可重新核对' if attempts < 3 else '；已核对3次，请人工检查')
+                ledger.save(entry['id'], 'detail_schema_review', dict(
+                    item={'id':entry['id'], 'title':str(entry.get('title') or prior_data.get('item', {}).get('title', ''))[:300]},
+                    detail_attempts=attempts, artifact={'reason':explanation,
+                        'detail_identity_verified':not missing_id}))
+                progress('detail_isolated', request_id=entry['id'], result='detail_schema_review', reason=explanation)
+                if scheduler:
+                    scheduler.invalidate(entry['id'])
+                failures = set(getattr(args, 'detail_error_ids', ()))
+                failures.add(entry['id'])
+                args.detail_error_ids = tuple(sorted(failures))
+                if len(failures) >= 3:
+                    raise Halt('detail_schema_repeated') from None
+                continue
+            args.detail_error_ids = ()
+            prior = ledger.db.execute('SELECT data FROM jobs WHERE id=?',(entry['id'],)).fetchone()
+            prior_record = json.loads(prior[0]) if prior else {}
+            item['_detail_page_attempts'] = prior_record.get('detail_page_attempts',
+                prior_record.get('item',{}).get('_detail_page_attempts',0))
+            item['_detail_fast_retry_used'] = prior_record.get('item',{}).get('_detail_fast_retry_used',False)
             item['_slow_lane'] = slow
             item['_queue_lane'] = entry.get('lane','new')
             item['publisher_hint'] = entry.get('publisher_hint','')
@@ -1186,7 +1487,7 @@ def process_candidates(site, ledger, candidates, end, args):
                 ledger.save(item['id'], 'run_deadline', dict(item=item))
                 return
             if scheduler:
-                cached = scheduler.cached_failure(item['doi'])
+                cached = (None if item['id'] in scheduler.verified else scheduler.cached_failure(item['doi']))
                 if cached:
                     ledger.save(item['id'], cached['status'], dict(item=item, artifact=cached))
                     progress('lookup_cache_hit', request_id=item['id'], doi=item['doi'])
@@ -1196,15 +1497,23 @@ def process_candidates(site, ledger, candidates, end, args):
                          reason=entry.get('lane', 'saved'))
             root = ledger.root / 'papers'
             temporary = None
+            reusable = (scheduler.take_verified(item['id'], getattr(args,'unverified_sharing',False))
+                        if scheduler and getattr(args,'ephemeral_papers',False) else None)
             if getattr(args, 'ephemeral_papers', False):
-                temporary = scheduler.take_partial(item['id']) if scheduler else None
+                temporary = reusable[0] if reusable else (scheduler.take_partial(item['id']) if scheduler else None)
                 temporary = temporary or TemporaryDirectory(prefix='help-run-', dir=ledger.root)
                 root = Path(temporary.name)
             try:
                 options = {'unverified_sharing': True} if getattr(args, 'unverified_sharing', False) else {}
                 lookup_started=time.monotonic()
-                future = pool.submit(lookup_child, root, item['doi'], end,
-                                     max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
+                if reusable:
+                    item['_lookup_reused'] = True
+                    future = Future()
+                    future.set_result(reusable[1])
+                    progress('verified_pdf_reused', request_id=item['id'], doi=item['doi'])
+                else:
+                    future = pool.submit(lookup_child, root, item['doi'], end,
+                                         max(args.lookup_seconds, 75) if slow else args.lookup_seconds, **options)
                 def finished(_future, target=item, start=lookup_started):
                     target['_lookup_finished_at'] = time.monotonic()
                     target['timings']['lookup_seconds']=round(target['_lookup_finished_at']-start,3)
@@ -1224,7 +1533,11 @@ def process_candidates(site, ledger, candidates, end, args):
     def collect(block, allow_writes=True):
         if not pending:
             return
-        done, _ = wait(pending, timeout=0.5 if block else 0, return_when=FIRST_COMPLETED)
+        # Once stopped/deadline-limited, drain children without a zero-timeout
+        # busy loop caused by an expired retry that we are not allowed to run.
+        delay = fast_delay() if allow_writes and can_work() else None
+        timeout = min(.5,delay) if delay is not None else .5
+        done, _ = wait(pending, timeout=timeout if block else 0, return_when=FIRST_COMPLETED)
         # A ready file must not wait behind failures/refills or maintenance.
         def result_order(future):
             ready = not future.cancelled() and future.exception() is None and future.result().get('status') == 'ready'
@@ -1237,6 +1550,10 @@ def process_candidates(site, ledger, candidates, end, args):
             except StopRequested:
                 artifact = {'status': 'run_deadline', 'reason': 'stopped'}
             ident = item['id']
+            if not item.get('_lookup_reused'):
+                artifact['original_lookup_seconds'] = item['timings'].get('lookup_seconds',0)
+            item['timings']['lookup_reused'] = bool(item.get('_lookup_reused'))
+            item['timings']['original_lookup_seconds'] = artifact.get('original_lookup_seconds')
             if (not item.get('_slow_lane') and scheduler and
                     artifact['status'] in ('download_incomplete','no_verified_pdf','lookup_timeout') and
                     artifact.get('diagnostics', {}).get('slow_eligible')):
@@ -1264,19 +1581,25 @@ def process_candidates(site, ledger, candidates, end, args):
                     upload_started=time.monotonic()
                     upload(site, ledger, item, artifact, args.own_user_id, set(args.upload_host))
                 except Halt as error:
-                    # Desktop opt-in: a single ambiguous write is excluded forever,
-                    # not retried. Auth, permission, schema and safety failures stop.
-                    local_uncertainty = str(error) in (
-                        'upload_result_uncertain', 'upload_rejected_needs_review',
-                        'unexpected_json_response', 'site_timeout', 'site_transport_error',
-                        'site_http_502', 'site_http_503', 'site_http_504')
-                    if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
-                            not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
-                        raise
+                    if (isinstance(error, WrongDetailPage) and getattr(site,'defer_wrong_detail',False)
+                            and ledger.state(ident)[0] == 'ready' and not STOP.is_set()):
+                        # upload() has not reserved/submitted anything at this point.
+                        defer_detail(item, artifact)
+                    else:
+                        # Desktop opt-in: a single ambiguous write is excluded forever,
+                        # not retried. Auth, permission, schema and safety failures stop.
+                        local_uncertainty = (isinstance(error, WrongDetailPage) and getattr(site,'defer_wrong_detail',False)) or str(error) in (
+                            'upload_result_uncertain', 'upload_rejected_needs_review',
+                            'unexpected_json_response', 'site_timeout', 'site_transport_error',
+                            'site_http_502', 'site_http_503', 'site_http_504')
+                        if (not getattr(args, 'continue_uncertain', False) or STOP.is_set() or
+                                not local_uncertainty or not quarantine_upload(ledger, ident, str(error))):
+                            raise
             item['timings']['upload_seconds']=round(time.monotonic()-upload_started,3) if upload_started is not None else None
             if scheduler:
                 scheduler.publisher_stats.record(item['doi'], item.get('publisher_hint'), artifact['status'],
-                    item['timings'].get('lookup_seconds',0), ledger.state(ident)[0]=='uploaded')
+                    artifact.get('original_lookup_seconds',item['timings'].get('lookup_seconds',0)),
+                    ledger.state(ident)[0]=='uploaded', reused=bool(item.get('_lookup_reused')))
             # Update only diagnostics, retaining remote upload identity and state.
             record_row=ledger.db.execute('SELECT data FROM jobs WHERE id=?',(ident,)).fetchone()
             record=json.loads(record_row[0])
@@ -1293,7 +1616,10 @@ def process_candidates(site, ledger, candidates, end, args):
                      result=ledger.state(ident)[0], timing_scope='candidate_cycle_to_final_state')
             temporary = scratch.pop(future, None)
             if temporary:
-                if scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
+                if scheduler and ledger.state(ident)[0] == 'detail_page_deferred' and not STOP.is_set():
+                    scheduler.keep_verified(ident, temporary, artifact,
+                        fast=record.get('detail_fast_retry_pending') is True)
+                elif scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
                     scheduler.keep_partial(ident, temporary)
                 else:
                     temporary.cleanup()
@@ -1309,8 +1635,30 @@ def process_candidates(site, ledger, candidates, end, args):
                 if any(f.done() for f in pending):
                     collect(False, allow_writes=can_work())
                     continue
+                if scheduler and can_work() and args.allow_upload:
+                    cached=scheduler.take_fast_retry(getattr(args,'unverified_sharing',False),active_dois)
+                    if cached:
+                        item,temporary,artifact=cached
+                        started=time.monotonic()
+                        item=dict(item)
+                        item['_lookup_reused']=True
+                        item['timings']=dict(discovery_delay_seconds=None,queue_seconds=0,
+                            detail_seconds=0,lookup_seconds=0)
+                        item['_lookup_finished_at']=started
+                        future=Future()
+                        future.set_result(artifact)
+                        scratch[future]=temporary
+                        pending[future]=(item,started)
+                        active_dois.add(item['doi'].lower())
+                        scheduler.active_ids.add(item['id'])
+                        progress('detail_fast_retry',request_id=item['id'],reason='复用合格PDF；现在仅重新执行上传前完整核验')
+                        # No discovery GET here: upload() performs the one fresh
+                        # detail read, then all identity/hash/license/write guards.
+                        continue
                 fill_slots()
                 if not pending:
+                    if fast_delay() == 0 and can_work():
+                        continue
                     break
                 collect(True, allow_writes=can_work())
         except BaseException:
@@ -1332,6 +1680,10 @@ def process_candidates(site, ledger, candidates, end, args):
                 temporary.cleanup()
             if scheduler:
                 scheduler.active_ids.clear()
+                # A reserved retry slot can return with undispatched batch items.
+                # Preserve their age/order instead of waiting for a later rescan.
+                for entry in entries:
+                    scheduler.add([entry],entry.get('lane','new'))
                 if STOP.is_set():
                     scheduler.close()
 

@@ -6,7 +6,7 @@ Network deadlines are cooperative: DNS/one blocking socket read may overrun them
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, Future, as_completed, wait, FIRST_COMPLETED
 from collections import deque
 import getpass
 import hashlib
@@ -27,8 +27,8 @@ import urllib.request as request
 CONFIG = Path.home() / '.config/ablesci-helper/config.json'
 ENV = {'email': 'SCANSCI_EMAIL', 'openalex_api_key': 'OPENALEX_API_KEY',
        'elsevier_api_key': 'ELSEVIER_API_KEY', 'elsevier_insttoken': 'ELSEVIER_INSTTOKEN',
-       'core_api_key': 'CORE_API_KEY'}
-SECRET_HEADERS = ('X-els-apikey', 'X-els-insttoken', 'Authorization')
+       'core_api_key': 'CORE_API_KEY', 'semantic_scholar_api_key':'SEMANTIC_SCHOLAR_API_KEY'}
+SECRET_HEADERS = ('X-els-apikey', 'X-els-insttoken', 'Authorization', 'X-api-key')
 
 
 def settings(path=None):
@@ -100,7 +100,25 @@ def source_url(url, allowed_hosts):
         raise ValueError('source_url_not_allowed')
 
 
-def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None, on_response=None):
+def candidate_key(url):
+    """Only RFC-equivalent host/default-port/fragment duplicates.
+
+    Do not strip/sort query parameters, fold paths, merge http/https or guess
+    repository versions. The original URL is still used for the actual GET.
+    """
+    p=urlparse.urlsplit(public_url(url))
+    host=p.hostname.lower()
+    if ':' in host: host='['+host+']'
+    if p.port is not None and p.port != {'http':80,'https':443}[p.scheme]:
+        host+=':'+str(p.port)
+    return urlparse.urlunsplit((p.scheme,host,p.path or '/',p.query,''))
+
+
+class NotPDFResponse(ValueError):
+    """An explicitly HTML response to a PDF GET; no response content is logged."""
+
+
+def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowed_hosts=None, on_response=None, expect_pdf=False):
     public_url(url)
     if allowed_hosts is not None: source_url(url, allowed_hosts)
     remaining = deadline - time.monotonic()
@@ -117,7 +135,7 @@ def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowe
                     or int(actual[3]) <= int(actual[2])):
                 raise ValueError('invalid_partial_response')
             limit = min(limit, int(wanted[2]) - int(wanted[1]) + 1)
-        parts, count = [], 0
+        parts, count, prefix = [], 0, b''
         while True:
             if time.monotonic() >= deadline: raise TimeoutError('lookup_deadline')
             chunk = r.read1(min(65536, limit + 1 - count))
@@ -125,6 +143,13 @@ def _download_bytes(url, headers, deadline, limit, timeout, context=None, allowe
             count += len(chunk)
             if count > limit: raise ValueError('response_too_large')
             parts.append(chunk)
+            if expect_pdf and not any(k.lower() == 'range' for k in headers) and len(prefix) < 1024:
+                prefix = (prefix+chunk)[:1024]
+                # MIME alone is unreliable. Inspect bounded actual bytes, including
+                # split first reads; never reject PDF bytes with an HTML MIME label.
+                probe = prefix.lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+                if probe.startswith((b'<!doctype html',b'<html',b'<head',b'<body')):
+                    raise NotPDFResponse('html_instead_of_pdf')
         return b''.join(parts), r.geturl()
 
 
@@ -137,9 +162,9 @@ def tls_record_failure(error):
             'record layer failure' in str(cause).lower())
 
 
-def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None, on_response=None):
+def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=None, allowed_hosts=None, on_response=None, expect_pdf=False):
     try:
-        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts,on_response=on_response)
+        return _download_bytes(url, headers, deadline, limit, timeout, allowed_hosts=allowed_hosts,on_response=on_response,expect_pdf=expect_pdf)
     except (ssl.SSLError, urllib.error.URLError) as error:
         if not tls_record_failure(error) or time.monotonic() >= deadline: raise
         # Narrow per-request compatibility retry, no global TLS/proxy/CA change.
@@ -150,11 +175,28 @@ def download_bytes(url, headers, deadline, limit, timeout=12, transport_events=N
         if transport_events is not None:
             transport_events.append(dict(status='tls12_retry', reason='tls_record_error'))
         # Discard any partial bytes. Same deadline/limits and safe redirect handler.
-        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts,on_response=on_response)
+        return _download_bytes(url, headers, deadline, limit, timeout, context=context, allowed_hosts=allowed_hosts,on_response=on_response,expect_pdf=expect_pdf)
 
 
 def identity(value):
     return re.sub(r'^https?://(?:dx\.)?doi\.org/', '', value or '', flags=re.I).lower()
+
+
+def candidate_priority(candidate):
+    """Rank only already-discovered evidence, not publisher reputation.
+
+    Stable sorting retains arrival order within a tier. No wait for more metadata,
+    no extra requests, no override of version/identity/license verification.
+    """
+    verified_repository = candidate.get('source') == 'pmc_cloud' and bool(candidate.get('expected_md5'))
+    try:
+        direct = bool(re.search(r'(?:/pdf|\.pdf)$',urlparse.urlsplit(candidate.get('url','')).path,re.I))
+    except (ValueError,TypeError,AttributeError):
+        # A malformed alternative must not abort sorting of other candidates.
+        # Admission still validates/rejects it before any network request.
+        direct = False
+    return (bool(candidate.get('fallback_only')),not verified_repository,
+            candidate.get('version') != 'publishedVersion',not direct)
 
 
 class MetaTags(HTMLParser):
@@ -178,9 +220,13 @@ class FreeSources:
         from lookup_state import configured_state
         self.shared = configured_state()
         self.core_state = self.shared
+        self.semantic_state = self.shared
         if self.config.get('core_api_key') and self.core_state is None:
             from lookup_state import LookupState
             self.core_state = LookupState(self.root.parent/'core-coordination')
+        if self.config.get('semantic_scholar_api_key') and self.semantic_state is None:
+            from lookup_state import LookupState
+            self.semantic_state = LookupState(self.root.parent/'s2-coordination')
 
     def fetch(self, source, url, headers, deadline, events, pdf=False):
         host = urlparse.urlsplit(url).hostname or ''
@@ -198,7 +244,9 @@ class FreeSources:
         transport_events = []
         lease = None
         core_api = source == 'core' and host == 'api.core.ac.uk'
-        coordinator = self.core_state if core_api else self.shared
+        s2_api = source == 'semantic_scholar' and host == 'api.semanticscholar.org' and bool(self.config.get('semantic_scholar_api_key'))
+        coordinator = self.core_state if core_api else self.semantic_state if s2_api else self.shared
+        coordination_host = ('s2-key:'+coordinator.key(self.config['semantic_scholar_api_key'])) if s2_api else host
         try:
             if coordinator:
                 # Share host admission across short-lived lookup subprocesses.
@@ -206,9 +254,9 @@ class FreeSources:
                 def admit():
                     duration=max(30,deadline-time.monotonic()+5)
                     return (coordinator.admit_core(self.config['core_api_key'],duration) if core_api
-                            else coordinator.admit(host,lease_seconds=duration))
+                            else coordinator.admit(coordination_host,lease_seconds=duration))
                 lease, reason = admit()
-                admission_end = min(deadline, start+(8 if core_api and pdf else 2))
+                admission_end = min(deadline, start+(8 if core_api and pdf else 5 if s2_api else 2))
                 while reason in ('shared_host_busy','core_rate_deferred') and time.monotonic() < admission_end:
                     time.sleep(min(.1,max(0,admission_end-time.monotonic())))
                     lease, reason = admit()
@@ -216,6 +264,9 @@ class FreeSources:
                     events.append(dict(source=source, status=reason, host=host))
                     return None
             restricted = None
+            if s2_api:
+                restricted = {'api.semanticscholar.org'}
+                source_url(url,restricted)
             if source.startswith('pmc_cloud'):
                 restricted = {'pmc-oa-opendata.s3.amazonaws.com'}
                 source_url(url, restricted)
@@ -226,7 +277,9 @@ class FreeSources:
                         coordinator.observe_core(self.config['core_api_key'],status,response_headers)
                 options['on_response']=observe
             data, final = download_bytes(url, headers, deadline, 60*1024*1024 if pdf else 4*1024*1024,
-                                         transport_events=transport_events, allowed_hosts=restricted,**options)
+                                         transport_events=transport_events, allowed_hosts=restricted,expect_pdf=pdf,**options)
+            if coordinator and not pdf and not core_api:
+                coordinator.observe_host(coordination_host,'received')
             events.append(dict(source=source, status='received', host=host, bytes=len(data),
                                seconds=round(time.monotonic()-start, 3), phase='pdf' if pdf else 'discovery'))
             return data, final
@@ -242,6 +295,8 @@ class FreeSources:
             cause = getattr(e, 'reason', None)
             cause = cause if isinstance(cause, BaseException) else e
             detail = {}
+            if isinstance(e, NotPDFResponse):
+                reason = 'not_pdf'
             if isinstance(cause, ssl.SSLCertVerificationError):
                 reason = 'tls_certificate_error'
                 detail['certificate_verify_code'] = cause.verify_code
@@ -255,17 +310,20 @@ class FreeSources:
                     final_host = urlparse.urlsplit(e.geturl()).hostname
                     if final_host: self.challenge_hosts.add(final_host)
                 detail['action'] = 'use_other_source_or_user_verification'
-                if self.shared:
-                    self.shared.cooldown(host, 300)
-                    if final_host:
-                        self.shared.cooldown(final_host, 300)
+                if coordinator and not core_api:
+                    coordinator.cooldown(coordination_host, 300)
+                    if final_host and final_host != host:
+                        coordinator.cooldown(final_host, 300)
+            if coordinator and not pdf and not core_api:
+                coordinator.observe_host(coordination_host,reason,
+                    e.headers.get('Retry-After','') if getattr(e,'headers',None) else '')
             if code in (401, 429, 503) and not core_api:
                 raw = e.headers.get('Retry-After', '') if getattr(e, 'headers', None) else ''
                 from lookup_state import retry_delay
                 delay = retry_delay(raw)
                 with self.lock: self.cooldowns[host] = time.monotonic()+delay
-                if self.shared:
-                    self.shared.cooldown(host, delay)
+                if coordinator:
+                    coordinator.cooldown(coordination_host, max(300,delay) if s2_api and code==401 else delay)
             if source == 'elsevier_api' and isinstance(e, urllib.error.HTTPError):
                 try:
                     raw = e.read(8192)
@@ -309,6 +367,12 @@ class FreeSources:
             url = 'https://api.unpaywall.org/v2/' + quoted + '?' + urlparse.urlencode({'email':cfg['email']})
         elif source == 'semantic_scholar':
             url = 'https://api.semanticscholar.org/graph/v1/paper/DOI:'+quoted+'?fields=externalIds,openAccessPdf'
+            if cfg.get('semantic_scholar_api_key'):
+                key = cfg['semantic_scholar_api_key']
+                if len(key)>2048 or any(c in key for c in '\r\n'):
+                    return [],[dict(source=source,status='invalid_configuration')]
+                headers['x-api-key'] = key
+                events.append(dict(source=source,status='authenticated_api'))
         else: url = meta['url']
         result = self.fetch(source, url, headers, deadline, events)
         if not result: return candidates, events
@@ -328,7 +392,8 @@ class FreeSources:
                     if identity((record.get('externalIds') or {}).get('DOI')) != doi:
                         raise ValueError('identity_mismatch')
                     pdf = (record.get('openAccessPdf') or {}).get('url')
-                    return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), [dict(source=source,status='candidates',count=int(bool(pdf)))]
+                    events.append(dict(source=source,status='candidates',count=int(bool(pdf))))
+                    return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), events
                 if identity(record.get('doi')) != doi: raise ValueError('identity_mismatch')
                 locations = (record.get('locations', []) if source == 'openalex' else
                              [record.get('best_oa_location')] + record.get('oa_locations', []))
@@ -351,6 +416,10 @@ class FreeSources:
         if source == 'core':
             return self.cached_core(meta,deadline)
         key = 'candidates-v1:'+source+':'+meta['doi']
+        if source == 'semantic_scholar' and self.config.get('semantic_scholar_api_key'):
+            # An old anonymous empty response must not hide the newly authorized
+            # channel. Public results can be shared without storing the API key.
+            key = 'candidates-v2:semantic_scholar:authenticated:'+meta['doi']
         if self.shared:
             cached = self.shared.get(key)
             if cached and cached.get('doi') == meta['doi']:
@@ -432,16 +501,19 @@ class FreeSources:
             candidates.append(dict(source='elsevier_api', url='https://api.elsevier.com/content/article/doi/'+
                                    urlparse.quote(meta['doi'],safe='/'), version='publishedVersion'))
         # Prefer reported publisher versions; never change PDF identity gates for a repository copy.
-        candidates.sort(key=lambda c: c['version'] != 'publishedVersion')
+        candidates.sort(key=candidate_priority)
         for source in sorted({c['source'] for c in candidates}):
             events.append(dict(source=source, status='candidates', count=sum(c['source']==source for c in candidates)))
         sources=['unpaywall','openalex','publisher_metadata','semantic_scholar']
         if self.config.get('core_api_key'):sources.append('core')
         discovery_pool = ThreadPoolExecutor(max_workers=len(sources))
+        # A 15-paper controlled replay found no request savings from staged
+        # discovery. Retain streaming parallelism rather than delaying fast hits.
         discovery_deadline = min(deadline, time.monotonic()+8)
         discovery_jobs = {discovery_pool.submit(self.cached_provider, source, meta, discovery_deadline)
                           for source in sources}
         winner = []
+        validations = {}
         cancelled = threading.Event()
         def attempt(c):
             if cancelled.is_set():
@@ -469,9 +541,25 @@ class FreeSources:
                 events.append(dict(source=c['source'], status='checksum_mismatch')); return None
             if not data.startswith(b'%PDF-'):
                 events.append(dict(source=c['source'], status='not_pdf')); return None
-            path = doi_dir / (hashlib.sha256(data+url.encode()).hexdigest()[:20] + '.pdf')
-            path.write_bytes(data)
-            check = validate_pdf(path, meta)
+            # Different channels often return identical bytes under different
+            # URLs. Parse the full PDF once per hash *within this same metadata
+            # lookup*. A future merges concurrent validators, including rejects.
+            # No reuse across papers/metadata changes; final upload checks remain.
+            digest=hashlib.sha256(data).hexdigest()
+            path = doi_dir / (digest + '.pdf')
+            with self.lock:
+                reused=digest in validations
+                proof=validations.setdefault(digest,Future())
+            if not reused:
+                try:
+                    path.write_bytes(data)
+                    proof.set_result(validate_pdf(path,meta))
+                except BaseException as error:
+                    proof.set_exception(error)
+                    raise
+            check=proof.result(timeout=max(0,deadline-time.monotonic()))
+            if reused:
+                events.append(dict(source=c['source'],status='identical_pdf_validation_reused'))
             events.append(dict(source=c['source'], status='validation', result=check['status'], reason=check.get('reason')))
             if check['status'] not in (('verified',) if self.require_verified else ('verified','probably_correct')): return None
             # Do not persist keys, email, signed URLs or arbitrary provider query values.
@@ -481,10 +569,12 @@ class FreeSources:
                        source_url=safe_url, source_version=c['version'])
             for key in ('repository_id', 'source_attribution'):
                 if c.get(key): out[key] = c[key]
-            path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')
             result = {**out, 'events':events, 'seconds':round(time.monotonic()-start,3)}
             with self.lock:
                 if not winner:
+                    # Same bytes share one file. Only the selected winner writes
+                    # provenance, so parallel alternatives cannot race/truncate it.
+                    path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')
                     winner.append(result)
             return result
         seen, downloads, visited_pmc = set(), set(), set()
@@ -499,20 +589,31 @@ class FreeSources:
         try:
             while time.monotonic() < deadline:
                 for backup in list(core_backups):
-                    if set(backup.get('fallback_after',[]))<=finished_urls:
+                    if backup['_fallback_keys']<=finished_urls:
                         queue.append(backup);core_backups.remove(backup)
+                # Re-rank pending choices only; do not preempt downloads or wait
+                # for a preferred provider. Each request still shares host limits.
+                queue = deque(sorted(queue,key=candidate_priority))
                 while queue and len(downloads) < 2 and len(seen) < 12:
                     c = queue.popleft()
-                    if c.get('fallback_only') and not set(c.get('fallback_after',[]))<=finished_urls:
-                        core_backups.append(c);continue
+                    if c.get('fallback_only'):
+                        try:
+                            c={**c,'_fallback_keys':{candidate_key(u) for u in c.get('fallback_after',[])}}
+                        except (ValueError,TypeError,AttributeError):
+                            events.append(dict(source=c.get('source','unknown'),status='invalid_fallback_candidate'))
+                            continue
+                        if not c['_fallback_keys']<=finished_urls:
+                            core_backups.append(c);continue
                     if c.get('source') == 'pmc_cloud' and 'url' not in c:
                         if c['pmcid'] not in visited_pmc:
                             visited_pmc.add(c['pmcid'])
                             discovery_jobs.add(discovery_pool.submit(expand_pmc, c))
                         continue
-                    try: url = public_url(c['url'])
-                    except ValueError: continue
-                    if url in seen: continue
+                    try: url = candidate_key(c['url'])
+                    except (ValueError,TypeError,AttributeError): continue
+                    if url in seen:
+                        events.append(dict(source=c.get('source','unknown'),status='duplicate_candidate_skipped'))
+                        continue
                     seen.add(url)
                     future=pool.submit(attempt,c)
                     downloads.add(future);download_urls[future]=url

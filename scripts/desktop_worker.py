@@ -227,7 +227,8 @@ class DesktopWorker:
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
                 'delay_seconds', 'inspected', 'reason', 'status', 'phase',
-                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached')
+                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached',
+                'content_type', 'page_kind', 'identity_count', 'table_count', 'badge_count')
         clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
         self.emit('log', event=clean)
         try:
@@ -238,7 +239,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined', 'detail_isolated', 'detail_deferred', 'detail_readback_deferred'):
             self.snapshot()
 
     def snapshot(self):
@@ -338,6 +339,7 @@ class DesktopWorker:
         self.lock_file = lock
         self.ledger = bot.Ledger(folder)
         self.ledger.compact_records = True
+        site.defer_wrong_detail = True
         self.site, self.owner = site, owner
         self.checkin = DailyCheckin(folder)
         self.checkin_immediate.set()
@@ -457,7 +459,8 @@ class DesktopWorker:
         self.run_initial_attempts = initial
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
             max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
-            lookup_workers=3, lookup_seconds=25, continue_uncertain=True,
+            lookup_workers=3, lookup_seconds=25, continue_uncertain=True, isolate_detail_errors=True,
+            isolate_missing_detail_ids=True,
             unverified_sharing=command.get('unverified_sharing') is True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         scheduler = Scheduler(self.site, self.ledger, live)
@@ -484,14 +487,15 @@ class DesktopWorker:
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
             self.service_request()
-            self.maintenance_tick()
+            if scheduler.next_fast_delay() is None:
+                self.maintenance_tick()
             remaining = cap - (self.attempts() - initial)
             if live and remaining <= 0:
                 reason = 'upload_cap_reached'
                 break
             args.max_daily_uploads = self.ledger.attempted_today() + remaining
             try:
-                if live:
+                if live and scheduler.next_fast_delay() is None:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
                 scheduler.tick(history=True)
                 candidates = scheduler.take(3)
@@ -505,6 +509,9 @@ class DesktopWorker:
                 # Per-site 3s request spacing and bounded PDF workers are unchanged.
                 backlog = bool(scheduler.new or scheduler.old)
                 delay = 3 if backlog else 30
+                fast_delay=scheduler.next_fast_delay()
+                if fast_delay is not None:
+                    delay=min(delay,fast_delay)
                 bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
             except bot.Halt as exc:
                 # A queue failure sets STOP to drain child lookups. Recovery is
@@ -640,7 +647,7 @@ class DesktopWorker:
             email = command.get('SCANSCI_EMAIL', '')
             if email and (not isinstance(email, str) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email)):
                 raise bot.Halt('invalid_contact_email')
-            keys=('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'CORE_API_KEY', 'SCANSCI_EMAIL')
+            keys=('OPENALEX_API_KEY', 'ELSEVIER_API_KEY', 'CORE_API_KEY', 'SEMANTIC_SCHOLAR_API_KEY', 'SCANSCI_EMAIL')
             for key in keys:
                 value = command.get(key, '')
                 if not isinstance(value, str) or len(value) > 2048 or '\n' in value or '\r' in value:

@@ -1,10 +1,21 @@
-# 文献桥 · Windows 预览版
+# 文献桥 · macOS 与 Windows
 
 中文桌面文献工具：开放渠道检索、受预算限制的科研通求助、PDF核验及Zotero分类导入。
 Windows 使用独立 Qt 界面，沿用共享检索引擎。首次使用须自行配置和登录；
 仓库和安装包不包含真实账号、API key、登录会话、论文或任务库。
 
-## 安装包
+## macOS 0.2.23（构建 48）
+
+本次同步共享引擎及原生 SwiftUI 客户端。优化同一论文重复候选 PDF 的解析开销，
+修正 Unicode 引用分隔符的 DOI 精确识别；保留文件身份、可读性、许可核验及请求限额。
+不把局部 CPU 改善等同于整体下载翻倍，也不保证每篇论文可获取全文。
+
+Apple Silicon、macOS 14 及以上；当前为 ad-hoc 签名，尚未公证。
+本次已完成 547 项 Python 回归、10 项打包引擎检查及 30 个离屏界面场景。
+构建说明见 [macOS 文档](desktop/README.md)。源码推送不代表 GitHub Release 已上传安装包。
+安装后用户自行配置账号及渠道，打开程序不自动启动新的应助上传轮次。
+
+## Windows 安装包
 
 本仓库的 Windows 云构建生成 `Wenxianqiao-0.3.0-preview2-windows-x64-Setup.exe`。
 普通用户双击 Setup，选择可写安装路径并完成向导，不需要 Python 或 CMD。

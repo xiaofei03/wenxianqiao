@@ -85,13 +85,30 @@ def parse_outputs(payload, meta):
     expected = doi_normalize(meta['doi'])
     originals, backups, seen = [], [], set()
     matched = 0
+    rejected = dict(invalid_record=0,disabled_record=0,doi_missing=0,doi_mismatch=0,
+                    title_missing=0,title_mismatch=0)
     for row in rows[:5]:
-        if not isinstance(row, dict) or row.get('disabled') or row.get('deleted'):
+        if not isinstance(row, dict):
+            rejected['invalid_record'] += 1
+            continue
+        if row.get('disabled') or row.get('deleted'):
+            rejected['disabled_record'] += 1
+            continue
+        if not isinstance(row.get('doi'),str) or not row['doi'].strip():
+            rejected['doi_missing'] += 1
             continue
         try:
-            if doi_normalize(row.get('doi') or '') != expected or norm(row.get('title') or '') != norm(meta['title']):
+            if doi_normalize(row['doi']) != expected:
+                rejected['doi_mismatch'] += 1
                 continue
         except ValueError:
+            rejected['doi_mismatch'] += 1
+            continue
+        if not isinstance(row.get('title'),str) or not row['title'].strip():
+            rejected['title_missing'] += 1
+            continue
+        if norm(row['title']) != norm(meta['title']):
+            rejected['title_mismatch'] += 1
             continue
         matched += 1
         direct = row.get('downloadUrl') or row.get('download_url')
@@ -119,7 +136,7 @@ def parse_outputs(payload, meta):
             except (ValueError,TypeError):
                 pass
     return (originals+backups)[:12], {'matched_records':matched,'original_candidates':len(originals),
-                                    'api_fallbacks':len(backups),'returned_records':len(rows)}
+                                    'api_fallbacks':len(backups),'returned_records':len(rows),**rejected}
 
 
 def search_candidates(fetch, meta, key, deadline):
@@ -133,12 +150,17 @@ def search_candidates(fetch, meta, key, deadline):
     result = fetch('core',url,api_headers(url,key),min(deadline,time.monotonic()+8),events)
     if not result:
         return [], events
+    reason = 'invalid_json'
     try:
-        found, stats = parse_outputs(json.loads(result[0]),meta)
+        payload = json.loads(result[0])
+        reason = 'invalid_schema'
+        found, stats = parse_outputs(payload,meta)
         if stats['returned_records'] and not stats['matched_records']:
-            raise ValueError('core_identity_mismatch')
+            events.append(dict(source='core',status='invalid_metadata_or_identity',
+                               reason_code='identity_mismatch',**stats))
+            return [], events
         events.append(dict(source='core',status='candidates',count=len(found),**stats))
         return found, events
     except (ValueError,TypeError,KeyError):
-        events.append(dict(source='core',status='invalid_metadata_or_identity'))
+        events.append(dict(source='core',status='invalid_metadata_or_identity',reason_code=reason))
         return [], events

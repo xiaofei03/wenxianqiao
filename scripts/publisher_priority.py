@@ -26,17 +26,27 @@ class PublisherStats:
         db.execute('CREATE TABLE IF NOT EXISTS publisher_trials (doi TEXT PRIMARY KEY,publisher TEXT,pdf_ok INTEGER,uploaded INTEGER,seconds REAL,updated REAL)')
         db.commit()
 
-    def record(self, doi, publisher, status, seconds, uploaded=False):
+    def record(self, doi, publisher, status, seconds, uploaded=False, reused=False):
         publisher=publisher_key(publisher)
         if not publisher or not doi or status not in ('ready','no_verified_pdf','lookup_timeout','lookup_failed','download_retry_exhausted'):
             return
         with self.db:
-            self.db.execute('INSERT OR REPLACE INTO publisher_trials VALUES (?,?,?,?,?,?)',
-                (doi.lower(),publisher,int(status=='ready'),int(uploaded),seconds,time.time()))
+            # A cache/recovery cycle updates the outcome, not the original lookup
+            # measurement. Missing measurements are NULL, never a false 0s win.
+            seconds = seconds if isinstance(seconds,(int,float)) and math.isfinite(seconds) and seconds>0 else None
+            if reused:
+                self.db.execute('''INSERT INTO publisher_trials VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(doi) DO UPDATE SET pdf_ok=MAX(pdf_ok,excluded.pdf_ok),
+                    uploaded=MAX(uploaded,excluded.uploaded),updated=excluded.updated,
+                    seconds=CASE WHEN seconds>0 THEN seconds ELSE excluded.seconds END''',
+                    (doi.lower(),publisher,int(status=='ready'),int(uploaded),seconds,time.time()))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO publisher_trials VALUES (?,?,?,?,?,?)',
+                    (doi.lower(),publisher,int(status=='ready'),int(uploaded),seconds,time.time()))
             self.db.execute('DELETE FROM publisher_trials WHERE doi NOT IN (SELECT doi FROM publisher_trials ORDER BY updated DESC LIMIT 2000)')
 
     def summary(self):
-        rows=self.db.execute('SELECT publisher,COUNT(*),SUM(pdf_ok),SUM(uploaded),AVG(seconds) FROM publisher_trials GROUP BY publisher').fetchall()
+        rows=self.db.execute('SELECT publisher,COUNT(*),SUM(pdf_ok),SUM(uploaded),AVG(CASE WHEN seconds>0 THEN seconds END) FROM publisher_trials GROUP BY publisher').fetchall()
         return {p:dict(samples=n,pdf_success=ok,uploaded=up,pdf_rate=ok/n,
-                      mean_seconds=round(seconds,2),lower95=lower_bound(ok,n),
+                      mean_seconds=round(seconds,2) if seconds is not None else None,lower95=lower_bound(ok,n),
                       high_confidence=n>=30 and lower_bound(ok,n)>=.9) for p,n,ok,up,seconds in rows if publisher_key(p)}
