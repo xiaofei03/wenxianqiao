@@ -39,7 +39,8 @@ class LoginDiagnosticsTests(unittest.TestCase):
 
     def test_same_origin_read_login_redirect_is_expired_session(self):
         for target in ('/site/login', bot.BASE + '/site/login?return=PRIVATE_TOKEN',
-                       'https://www.ablesci.com:443/site/login'):
+                       'https://www.ablesci.com:443/site/login',
+                       'http://www.ablesci.com/site/login', 'http://www.ablesci.com:80/site/login'):
             for code in (301, 302, 303, 307, 308):
                 with self.subTest(target=target, code=code):
                     reason, events = self.redirect(target, status=code)
@@ -48,7 +49,8 @@ class LoginDiagnosticsTests(unittest.TestCase):
                     self.assertNotIn('PRIVATE_TOKEN', json.dumps(events))
 
     def test_unknown_or_untrusted_redirect_does_not_trigger_login(self):
-        for target in ('https://other.example/site/login', 'http://www.ablesci.com/site/login',
+        for target in ('https://other.example/site/login', 'http://other.example/site/login',
+                       'http://www.ablesci.com:443/site/login', 'http://www.ablesci.com:81/site/login',
                        'https://www.ablesci.com:444/site/login', '/site/login/extra', '/verify',
                        'https://user:secret@www.ablesci.com/site/login', '/site/login#verify',
                        'https://www.ablesci.com:bad/site/login', 'https://[bad', ''):
@@ -67,6 +69,15 @@ class LoginDiagnosticsTests(unittest.TestCase):
                     reason, events = self.redirect('/site/login', path, {'password':'PRIVATE_PASSWORD'}, code)
                     self.assertEqual(reason, 'unexpected_redirect')
                     self.assertNotIn('PRIVATE_PASSWORD', json.dumps(events))
+
+    def test_downgrade_location_on_post_or_login_page_is_never_recovered(self):
+        for code in (301,302,303,307,308):
+            for path,fields in (('/site/login',None),('/site/login',{'password':'PRIVATE_PASSWORD'}),
+                                ('/assist/upload-request',{'_csrf':'PRIVATE_CSRF'})):
+                with self.subTest(code=code,path=path,post=fields is not None):
+                    reason,events=self.redirect('http://www.ablesci.com/site/login',path,fields,code)
+                    self.assertEqual(reason,'unexpected_redirect')
+                    self.assertNotIn('PRIVATE',json.dumps(events))
 
     def test_rejection_diagnostics_are_fixed_and_secret_free(self):
         for message, expected in (

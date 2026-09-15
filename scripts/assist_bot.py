@@ -490,11 +490,14 @@ class Site:
                 reason = 'unexpected_redirect'
                 try:
                     target = urlparse.urlsplit(urlparse.urljoin(BASE + path, e.headers.get('Location', '')))
-                    # Only an exact same-origin login redirect on a protected
-                    # read proves session expiry. POST outcomes stay uncertain.
+                    # Classify the site's observed HTTP login Location without
+                    # following it. Login always starts afresh at HTTPS BASE;
+                    # never send cookies/passwords to the downgraded URL.
+                    login_transport = (target.scheme == 'https' and target.port in (None, 443)
+                                       or target.scheme == 'http' and target.port in (None, 80))
                     if (fields is None and urlparse.urlsplit(path).path != '/site/login'
-                            and target.scheme == 'https' and target.hostname == urlparse.urlsplit(BASE).hostname
-                            and target.port in (None, 443) and not target.username and not target.password
+                            and login_transport and target.hostname == urlparse.urlsplit(BASE).hostname
+                            and not target.username and not target.password
                             and not target.fragment and target.path == '/site/login'):
                         reason = 'login_required'
                 except ValueError:
