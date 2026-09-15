@@ -4,6 +4,7 @@ Polling progresses while PDF subprocesses work, not during an atomic site write.
 No daemon, additional cookie jar, inferred pagination URL or increased concurrency.
 """
 from collections import OrderedDict
+import json
 from pathlib import Path
 import time
 from urllib.parse import urlsplit, urljoin, parse_qs
@@ -34,6 +35,7 @@ class Scheduler:
         self.active_ids = set()
         self.partial = OrderedDict()
         self.verified = {}
+        self.fast_due = {}
         self.saved_at = float('-inf')
         from publisher_priority import PublisherStats
         self.publisher_stats = PublisherStats(ledger.db)
@@ -63,20 +65,24 @@ class Scheduler:
     def prune_partials(self):
         for ident, (folder, expiry, size) in list(self.partial.items()):
             if expiry <= self.clock():
+                self.fast_due.pop(ident,None)
                 self.verified.pop(ident,None)
                 self.partial.pop(ident)[0].cleanup()
         while sum(x[2] for x in self.partial.values()) > 200 * 1024 * 1024 or len(self.partial) > 20:
             ident, value = self.partial.popitem(last=False)
+            self.fast_due.pop(ident,None)
             self.verified.pop(ident,None)
             value[0].cleanup()
 
     def take_partial(self, ident):
         self.prune_partials()
+        self.fast_due.pop(ident,None)
         self.verified.pop(ident,None)
         value = self.partial.pop(ident, None)
         return value[0] if value else None
 
     def keep_partial(self, ident, folder):
+        self.fast_due.pop(ident,None)
         self.verified.pop(ident,None)
         old = self.partial.pop(ident, None)
         if old:
@@ -85,13 +91,64 @@ class Scheduler:
         self.partial[ident] = (folder, self.clock() + 1800, size)
         self.prune_partials()
 
-    def keep_verified(self, ident, folder, artifact):
+    def keep_verified(self, ident, folder, artifact, fast=False):
         self.keep_partial(ident, folder)
         if ident in self.partial:
             self.verified[ident] = dict(artifact)
+            if fast:
+                self.fast_due[ident] = self.clock()+5
+
+    def fast_candidates(self, exclude_dois=()):
+        """At most 20 local cache entries; no network, sleep or extra worker."""
+        self.prune_partials()
+        result=[]
+        for ident,due in list(self.fast_due.items()):
+            row=self.ledger.db.execute('SELECT state,data FROM jobs WHERE id=?',(ident,)).fetchone()
+            record=json.loads(row[1]) if row else {}
+            attempts=record.get('detail_page_attempts')
+            if (not self.live or not row or row[0]!='detail_page_deferred'
+                    or record.get('detail_fast_retry_pending') is not True
+                    or type(attempts) is not int or not 0<attempts<6
+                    or record.get('item',{}).get('_detail_fast_retry_used') is not True
+                    or ident not in self.verified or ident not in self.partial):
+                self.fast_due.pop(ident,None)
+                continue
+            if self.verified[ident].get('doi','').lower() not in exclude_dois:
+                result.append((due,ident,record))
+        return sorted(result,key=lambda entry:entry[:2])
+
+    def next_fast_delay(self, exclude_dois=()):
+        rows=self.fast_candidates(exclude_dois)
+        return max(0,rows[0][0]-self.clock()) if rows else None
+
+    def take_fast_retry(self, allow_unverified, exclude_dois=()):
+        if bot.STOP.is_set():
+            return None
+        for due,ident,record in self.fast_candidates(exclude_dois):
+            if due>self.clock():
+                break
+            # Consume before reading the site; no second fast attempt on restart.
+            self.fast_due.pop(ident,None)
+            record['detail_fast_retry_pending']=False
+            self.ledger.save(ident,'detail_page_deferred',record)
+            reusable=self.take_verified(ident,allow_unverified)
+            if not reusable:
+                continue
+            folder,artifact=reusable
+            item=dict(record.get('item',{}))
+            if (item.get('id')!=ident or item.get('doi')!=artifact.get('doi')
+                    or artifact.get('status')!='ready'):
+                self.keep_partial(ident,folder)
+                continue
+            item['_detail_page_attempts']=record['detail_page_attempts']
+            self.new.pop(ident,None)
+            self.old.pop(ident,None)
+            return item,folder,artifact
+        return None
 
     def take_verified(self, ident, allow_unverified):
         self.prune_partials()
+        self.fast_due.pop(ident,None)
         artifact = self.verified.pop(ident,None)
         value = self.partial.get(ident)
         if not artifact or not value:
@@ -104,6 +161,7 @@ class Scheduler:
         return value[0],artifact
 
     def close(self):
+        self.fast_due.clear()
         self.verified.clear()
         while self.partial:
             _, value = self.partial.popitem()
@@ -137,6 +195,9 @@ class Scheduler:
             self.stats_at=self.clock()
         self.prune_partials()
         if bot.STOP.is_set():
+            return
+        if self.next_fast_delay() is not None:
+            # Do not start slow list/history reads ahead of a 5-second recovery.
             return
         now = self.clock()
         if history and now-self.saved_at >= 30:
@@ -190,6 +251,7 @@ class Scheduler:
         """A detail-confirmed rejection removes both queued copies immediately."""
         self.new.pop(ident, None)
         self.old.pop(ident, None)
+        self.fast_due.pop(ident,None)
         self.verified.pop(ident,None)
         value = self.partial.pop(ident, None)
         if value:

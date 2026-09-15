@@ -487,14 +487,15 @@ class DesktopWorker:
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
             self.service_request()
-            self.maintenance_tick()
+            if scheduler.next_fast_delay() is None:
+                self.maintenance_tick()
             remaining = cap - (self.attempts() - initial)
             if live and remaining <= 0:
                 reason = 'upload_cap_reached'
                 break
             args.max_daily_uploads = self.ledger.attempted_today() + remaining
             try:
-                if live:
+                if live and scheduler.next_fast_delay() is None:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
                 scheduler.tick(history=True)
                 candidates = scheduler.take(3)
@@ -508,6 +509,9 @@ class DesktopWorker:
                 # Per-site 3s request spacing and bounded PDF workers are unchanged.
                 backlog = bool(scheduler.new or scheduler.old)
                 delay = 3 if backlog else 30
+                fast_delay=scheduler.next_fast_delay()
+                if fast_delay is not None:
+                    delay=min(delay,fast_delay)
                 bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
             except bot.Halt as exc:
                 # A queue failure sets STOP to drain child lookups. Recovery is

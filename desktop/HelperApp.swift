@@ -517,6 +517,7 @@ final class AppModel: ObservableObject {
                         "detail_page_recovered":"已恢复正确求助页面，继续处理",
                         "detail_deferred":"已隔离错页，继续其他论文", "detail_readback_deferred":"回读暂缓，保留上传记录",
                         "verified_pdf_reused":"复用本轮已核验 PDF",
+                        "detail_fast_retry":"合格 PDF 优先复核",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {

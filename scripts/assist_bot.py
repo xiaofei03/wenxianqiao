@@ -1340,10 +1340,18 @@ def process_candidates(site, ledger, candidates, end, args):
             previous.get('item',{}).get('_detail_page_attempts', entry.get('_detail_page_attempts', 0)))
         attempts = attempts if type(attempts) is int and 0 <= attempts < 6 else 5
         attempts += 1
+        fast_used=previous.get('item',{}).get('_detail_fast_retry_used',entry.get('_detail_fast_retry_used',False))
+        fast=bool(scheduler and scheduler.live and args.allow_upload and artifact
+                  and artifact.get('status')=='ready' and not fast_used and attempts<6)
         reason = ('网站返回期刊错页；已让位其他论文，5分钟后自动重查' if attempts < 6 else
                   '网站错页已核查6次；仅此篇需人工核对，其他论文继续')
+        if fast:
+            reason='PDF已核验；5秒后优先重查一次，等待期间继续其他论文'
         saved_item = dict(previous.get('item',{}), **entry)
+        saved_item['_detail_page_attempts']=attempts
+        saved_item['_detail_fast_retry_used']=bool(fast_used or fast)
         record = dict(item=saved_item, detail_page_attempts=attempts,
+                      detail_fast_retry_pending=fast,
                       artifact=dict(artifact or {}, reason=reason))
         ledger.save(ident, 'detail_page_deferred', record)
         if scheduler:
@@ -1352,9 +1360,12 @@ def process_candidates(site, ledger, candidates, end, args):
             scheduler.old.pop(ident, None)
         progress('detail_deferred', request_id=ident, result='detail_page_deferred', reason=reason)
 
-    args.result_pending = lambda: any(f.done() for f in pending)
+    def fast_delay():
+        return scheduler.next_fast_delay(active_dois) if scheduler and args.allow_upload else None
+
+    args.result_pending = lambda: any(f.done() for f in pending) or fast_delay() is not None
     def discover():
-        if any(f.done() for f in pending):
+        if args.result_pending():
             return
         if scheduler and time.monotonic() < end and not STOP.is_set():
             scheduler.tick(history=continuous)
@@ -1371,6 +1382,8 @@ def process_candidates(site, ledger, candidates, end, args):
         from tempfile import TemporaryDirectory
         while len(pending) < args.lookup_workers and can_work():
             if any(f.done() for f in pending):
+                return
+            if fast_delay() == 0:
                 return
             if not entries and continuous and scheduler:
                 entries.extend(scheduler.take(1))
@@ -1448,6 +1461,7 @@ def process_candidates(site, ledger, candidates, end, args):
             prior_record = json.loads(prior[0]) if prior else {}
             item['_detail_page_attempts'] = prior_record.get('detail_page_attempts',
                 prior_record.get('item',{}).get('_detail_page_attempts',0))
+            item['_detail_fast_retry_used'] = prior_record.get('item',{}).get('_detail_fast_retry_used',False)
             item['_slow_lane'] = slow
             item['_queue_lane'] = entry.get('lane','new')
             item['publisher_hint'] = entry.get('publisher_hint','')
@@ -1588,7 +1602,8 @@ def process_candidates(site, ledger, candidates, end, args):
             temporary = scratch.pop(future, None)
             if temporary:
                 if scheduler and ledger.state(ident)[0] == 'detail_page_deferred' and not STOP.is_set():
-                    scheduler.keep_verified(ident, temporary, artifact)
+                    scheduler.keep_verified(ident, temporary, artifact,
+                        fast=record.get('detail_fast_retry_pending') is True)
                 elif scheduler and artifact['status'] in ('download_incomplete','slow_lookup_pending') and not STOP.is_set():
                     scheduler.keep_partial(ident, temporary)
                 else:
@@ -1605,8 +1620,29 @@ def process_candidates(site, ledger, candidates, end, args):
                 if any(f.done() for f in pending):
                     collect(False, allow_writes=can_work())
                     continue
+                if scheduler and can_work() and args.allow_upload:
+                    cached=scheduler.take_fast_retry(getattr(args,'unverified_sharing',False),active_dois)
+                    if cached:
+                        item,temporary,artifact=cached
+                        started=time.monotonic()
+                        item=dict(item)
+                        item['timings']=dict(discovery_delay_seconds=None,queue_seconds=0,
+                            detail_seconds=0,lookup_seconds=0)
+                        item['_lookup_finished_at']=started
+                        future=Future()
+                        future.set_result(artifact)
+                        scratch[future]=temporary
+                        pending[future]=(item,started)
+                        active_dois.add(item['doi'].lower())
+                        scheduler.active_ids.add(item['id'])
+                        progress('detail_fast_retry',request_id=item['id'],reason='复用合格PDF；现在仅重新执行上传前完整核验')
+                        # No discovery GET here: upload() performs the one fresh
+                        # detail read, then all identity/hash/license/write guards.
+                        continue
                 fill_slots()
                 if not pending:
+                    if fast_delay() == 0 and can_work():
+                        continue
                     break
                 collect(True, allow_writes=can_work())
         except BaseException:
