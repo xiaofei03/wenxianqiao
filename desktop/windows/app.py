@@ -395,13 +395,14 @@ class Window(QMainWindow):
             field.toggled.connect(self.policy_changed)
 
     def build_settings(self, layout):
-        note = QLabel('联系邮箱必填；四个检索配置项在两个工作台共用。\n记住配置仅存本机，API 请求仍需向对应服务商发送密钥。')
+        note = QLabel('联系邮箱必填，四个 API key 选填，两个工作台共用。\n记住配置仅存本机，API 请求仍需向对应服务商发送密钥。\n数据来源：Semantic Scholar https://www.semanticscholar.org/product/api')
         note.setWordWrap(True)
         layout.addWidget(note)
         self.provider_fields = {}
         form = QFormLayout()
         for key,name in [('SCANSCI_EMAIL','联系邮箱'),('OPENALEX_API_KEY','OpenAlex API key'),
-                         ('ELSEVIER_API_KEY','Elsevier API key'),('CORE_API_KEY','CORE API key')]:
+                         ('ELSEVIER_API_KEY','Elsevier API key'),('CORE_API_KEY','CORE API key'),
+                         ('SEMANTIC_SCHOLAR_API_KEY','Semantic Scholar API key')]:
             field = QLineEdit()
             field.setMaxLength(2048)
             if key != 'SCANSCI_EMAIL':

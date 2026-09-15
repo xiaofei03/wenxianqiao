@@ -83,7 +83,10 @@ class LookupState:
     def admit(self, host, lease_seconds=30):
         now = time.time()
         # The unkeyed Semantic Scholar channel was repeatedly rate-limited.
-        limit, gap = (1, 3) if host == 'api.semanticscholar.org' else (2, 0)
+        # A real keyed probe still saw 429 at 1.3s. Leave wider headroom below
+        # the account's combined 1 request/second ceiling; never burst endpoints.
+        limit, gap = ((1,2.0) if host.startswith('s2-key:') else
+                      (1,3) if host == 'api.semanticscholar.org' else (2,0))
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM leases WHERE expires<=?', (now,))
@@ -111,7 +114,7 @@ class LookupState:
         uses 60s -> ... -> 900s, never less than the server's Retry-After.
         A late success from an already-in-flight request cannot cancel cooldown.
         """
-        if host not in ('api.unpaywall.org','api.semanticscholar.org','api.openalex.org'):
+        if host not in ('api.unpaywall.org','api.semanticscholar.org','api.openalex.org') and not host.startswith('s2-key:'):
             return
         if outcome not in ('received','not_found','bad_request','timeout','server_error','tls_record_error',
                            'tls_handshake_error','rate_limited'):

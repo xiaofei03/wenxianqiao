@@ -27,8 +27,8 @@ import urllib.request as request
 CONFIG = Path.home() / '.config/ablesci-helper/config.json'
 ENV = {'email': 'SCANSCI_EMAIL', 'openalex_api_key': 'OPENALEX_API_KEY',
        'elsevier_api_key': 'ELSEVIER_API_KEY', 'elsevier_insttoken': 'ELSEVIER_INSTTOKEN',
-       'core_api_key': 'CORE_API_KEY'}
-SECRET_HEADERS = ('X-els-apikey', 'X-els-insttoken', 'Authorization')
+       'core_api_key': 'CORE_API_KEY', 'semantic_scholar_api_key':'SEMANTIC_SCHOLAR_API_KEY'}
+SECRET_HEADERS = ('X-els-apikey', 'X-els-insttoken', 'Authorization', 'X-api-key')
 
 
 def settings(path=None):
@@ -206,9 +206,13 @@ class FreeSources:
         from lookup_state import configured_state
         self.shared = configured_state()
         self.core_state = self.shared
+        self.semantic_state = self.shared
         if self.config.get('core_api_key') and self.core_state is None:
             from lookup_state import LookupState
             self.core_state = LookupState(self.root.parent/'core-coordination')
+        if self.config.get('semantic_scholar_api_key') and self.semantic_state is None:
+            from lookup_state import LookupState
+            self.semantic_state = LookupState(self.root.parent/'s2-coordination')
 
     def fetch(self, source, url, headers, deadline, events, pdf=False):
         host = urlparse.urlsplit(url).hostname or ''
@@ -226,7 +230,9 @@ class FreeSources:
         transport_events = []
         lease = None
         core_api = source == 'core' and host == 'api.core.ac.uk'
-        coordinator = self.core_state if core_api else self.shared
+        s2_api = source == 'semantic_scholar' and host == 'api.semanticscholar.org' and bool(self.config.get('semantic_scholar_api_key'))
+        coordinator = self.core_state if core_api else self.semantic_state if s2_api else self.shared
+        coordination_host = ('s2-key:'+coordinator.key(self.config['semantic_scholar_api_key'])) if s2_api else host
         try:
             if coordinator:
                 # Share host admission across short-lived lookup subprocesses.
@@ -234,9 +240,9 @@ class FreeSources:
                 def admit():
                     duration=max(30,deadline-time.monotonic()+5)
                     return (coordinator.admit_core(self.config['core_api_key'],duration) if core_api
-                            else coordinator.admit(host,lease_seconds=duration))
+                            else coordinator.admit(coordination_host,lease_seconds=duration))
                 lease, reason = admit()
-                admission_end = min(deadline, start+(8 if core_api and pdf else 2))
+                admission_end = min(deadline, start+(8 if core_api and pdf else 5 if s2_api else 2))
                 while reason in ('shared_host_busy','core_rate_deferred') and time.monotonic() < admission_end:
                     time.sleep(min(.1,max(0,admission_end-time.monotonic())))
                     lease, reason = admit()
@@ -244,6 +250,9 @@ class FreeSources:
                     events.append(dict(source=source, status=reason, host=host))
                     return None
             restricted = None
+            if s2_api:
+                restricted = {'api.semanticscholar.org'}
+                source_url(url,restricted)
             if source.startswith('pmc_cloud'):
                 restricted = {'pmc-oa-opendata.s3.amazonaws.com'}
                 source_url(url, restricted)
@@ -255,8 +264,8 @@ class FreeSources:
                 options['on_response']=observe
             data, final = download_bytes(url, headers, deadline, 60*1024*1024 if pdf else 4*1024*1024,
                                          transport_events=transport_events, allowed_hosts=restricted,expect_pdf=pdf,**options)
-            if self.shared and not pdf and not core_api:
-                self.shared.observe_host(host,'received')
+            if coordinator and not pdf and not core_api:
+                coordinator.observe_host(coordination_host,'received')
             events.append(dict(source=source, status='received', host=host, bytes=len(data),
                                seconds=round(time.monotonic()-start, 3), phase='pdf' if pdf else 'discovery'))
             return data, final
@@ -287,20 +296,20 @@ class FreeSources:
                     final_host = urlparse.urlsplit(e.geturl()).hostname
                     if final_host: self.challenge_hosts.add(final_host)
                 detail['action'] = 'use_other_source_or_user_verification'
-                if self.shared:
-                    self.shared.cooldown(host, 300)
-                    if final_host:
-                        self.shared.cooldown(final_host, 300)
-            if self.shared and not pdf and not core_api:
-                self.shared.observe_host(host,reason,
+                if coordinator and not core_api:
+                    coordinator.cooldown(coordination_host, 300)
+                    if final_host and final_host != host:
+                        coordinator.cooldown(final_host, 300)
+            if coordinator and not pdf and not core_api:
+                coordinator.observe_host(coordination_host,reason,
                     e.headers.get('Retry-After','') if getattr(e,'headers',None) else '')
             if code in (401, 429, 503) and not core_api:
                 raw = e.headers.get('Retry-After', '') if getattr(e, 'headers', None) else ''
                 from lookup_state import retry_delay
                 delay = retry_delay(raw)
                 with self.lock: self.cooldowns[host] = time.monotonic()+delay
-                if self.shared:
-                    self.shared.cooldown(host, delay)
+                if coordinator:
+                    coordinator.cooldown(coordination_host, max(300,delay) if s2_api and code==401 else delay)
             if source == 'elsevier_api' and isinstance(e, urllib.error.HTTPError):
                 try:
                     raw = e.read(8192)
@@ -344,6 +353,12 @@ class FreeSources:
             url = 'https://api.unpaywall.org/v2/' + quoted + '?' + urlparse.urlencode({'email':cfg['email']})
         elif source == 'semantic_scholar':
             url = 'https://api.semanticscholar.org/graph/v1/paper/DOI:'+quoted+'?fields=externalIds,openAccessPdf'
+            if cfg.get('semantic_scholar_api_key'):
+                key = cfg['semantic_scholar_api_key']
+                if len(key)>2048 or any(c in key for c in '\r\n'):
+                    return [],[dict(source=source,status='invalid_configuration')]
+                headers['x-api-key'] = key
+                events.append(dict(source=source,status='authenticated_api'))
         else: url = meta['url']
         result = self.fetch(source, url, headers, deadline, events)
         if not result: return candidates, events
@@ -363,7 +378,8 @@ class FreeSources:
                     if identity((record.get('externalIds') or {}).get('DOI')) != doi:
                         raise ValueError('identity_mismatch')
                     pdf = (record.get('openAccessPdf') or {}).get('url')
-                    return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), [dict(source=source,status='candidates',count=int(bool(pdf)))]
+                    events.append(dict(source=source,status='candidates',count=int(bool(pdf))))
+                    return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), events
                 if identity(record.get('doi')) != doi: raise ValueError('identity_mismatch')
                 locations = (record.get('locations', []) if source == 'openalex' else
                              [record.get('best_oa_location')] + record.get('oa_locations', []))
@@ -386,6 +402,10 @@ class FreeSources:
         if source == 'core':
             return self.cached_core(meta,deadline)
         key = 'candidates-v1:'+source+':'+meta['doi']
+        if source == 'semantic_scholar' and self.config.get('semantic_scholar_api_key'):
+            # An old anonymous empty response must not hide the newly authorized
+            # channel. Public results can be shared without storing the API key.
+            key = 'candidates-v2:semantic_scholar:authenticated:'+meta['doi']
         if self.shared:
             cached = self.shared.get(key)
             if cached and cached.get('doi') == meta['doi']:

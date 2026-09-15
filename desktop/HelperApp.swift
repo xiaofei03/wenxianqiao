@@ -257,6 +257,7 @@ final class AppModel: ObservableObject {
     @Published var openAlex = ""
     @Published var elsevier = ""
     @Published var coreAPI = ""
+    @Published var semanticScholarAPI = ""
     @Published var rememberProviders = false
     @Published var providerError = ""
     var providerRestorePending = false
@@ -661,7 +662,8 @@ final class AppModel: ObservableObject {
         openAlex=openAlex.trimmingCharacters(in:.whitespacesAndNewlines)
         elsevier=elsevier.trimmingCharacters(in:.whitespacesAndNewlines)
         coreAPI=coreAPI.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard [openAlex,elsevier,coreAPI].allSatisfy({ $0.count <= 2048 && !$0.contains("\n") && !$0.contains("\r") }) else {
+        semanticScholarAPI=semanticScholarAPI.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard [openAlex,elsevier,coreAPI,semanticScholarAPI].allSatisfy({ $0.count <= 2048 && !$0.contains("\n") && !$0.contains("\r") }) else {
             providerError="API key 格式无效，请检查后重试。"; return
         }
         let command=providerCommand
@@ -675,12 +677,13 @@ final class AppModel: ObservableObject {
         if !CommandLine.arguments.contains("--self-test") { UserDefaults.standard.set(rememberProviders,forKey:"rememberProviders") }
         providerPeer?.contactEmail=contactEmail; providerPeer?.openAlex=openAlex; providerPeer?.elsevier=elsevier
         providerPeer?.coreAPI=coreAPI
+        providerPeer?.semanticScholarAPI=semanticScholarAPI
         providerPeer?.rememberProviders=rememberProviders
         send(command)
         providerPeer?.send(command)
     }
     var providerCommand: [String:String] {
-        ["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier,"CORE_API_KEY":coreAPI]
+        ["action":"configure","SCANSCI_EMAIL":contactEmail,"OPENALEX_API_KEY":openAlex,"ELSEVIER_API_KEY":elsevier,"CORE_API_KEY":coreAPI,"SEMANTIC_SCHOLAR_API_KEY":semanticScholarAPI]
     }
     func applyRestoredProvidersIfIdle() {
         if seenHello && providerRestorePending && !busy &&
@@ -695,6 +698,7 @@ final class AppModel: ObservableObject {
               values.values.allSatisfy({ $0.count <= 2048 && !$0.contains("\n") && !$0.contains("\r") }) else { return false }
         contactEmail=email; openAlex=values["OPENALEX_API_KEY"] ?? ""; elsevier=values["ELSEVIER_API_KEY"] ?? ""
         coreAPI=values["CORE_API_KEY"] ?? ""
+        semanticScholarAPI=values["SEMANTIC_SCHOLAR_API_KEY"] ?? ""
         rememberProviders=true; providerRestorePending=true
         return true
     }
@@ -1157,20 +1161,24 @@ struct ProviderSettingsView: View {
     @State private var openAlex = ""
     @State private var elsevier = ""
     @State private var coreAPI = ""
+    @State private var semanticScholarAPI = ""
     @State private var remember = false
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             Text("免费渠道配置").font(.title2.bold())
-            Text("联系邮箱必填，三个 API key 选填。配置在两个工作台共用。")
+            Text("联系邮箱必填，四个 API key 选填。配置在两个工作台共用。")
                 .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             Form {
                 TextField("联系邮箱（必填）",text:$email)
                 SecureField("OpenAlex API key（选填）",text:$openAlex)
                 SecureField("Elsevier API key（选填）",text:$elsevier)
                 SecureField("CORE API key（选填）",text:$coreAPI).accessibilityIdentifier("core-api-key")
+                SecureField("Semantic Scholar API key（选填）",text:$semanticScholarAPI).accessibilityIdentifier("semantic-scholar-api-key")
             }.textFieldStyle(.roundedBorder)
             Text("CORE 补充仓储全文；自动复用查询与控制频率，限流时其他渠道继续。")
                 .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+            Link("数据来源：Semantic Scholar · 密钥调用间隔至少2秒",destination:URL(string:"https://www.semanticscholar.org/product/api")!)
+                .font(.caption)
             Toggle("记住配置",isOn:$remember).accessibilityIdentifier("remember-providers")
             Text("仅保存到本机，下次自动恢复，无需钥匙串。取消勾选并应用后清除。加密密钥也在本机，同一账户下的程序仍可能读取。")
                 .font(.caption).foregroundStyle(Theme.muted)
@@ -1183,10 +1191,11 @@ struct ProviderSettingsView: View {
                 Button(remember ? "保存并应用" : "应用配置") {
                     model.contactEmail=email; model.openAlex=openAlex; model.elsevier=elsevier; model.rememberProviders=remember
                     model.coreAPI=coreAPI
+                    model.semanticScholarAPI=semanticScholarAPI
                     model.configure()
                 }.buttonStyle(.borderedProminent).disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
         }.padding(28).frame(width:480)
-        .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; coreAPI=model.coreAPI; remember=model.rememberProviders }
+        .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; coreAPI=model.coreAPI; semanticScholarAPI=model.semanticScholarAPI; remember=model.rememberProviders }
     }
 }
 
@@ -1649,14 +1658,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             configTest.clearProviderData={ savedConfig=nil; return true }
             configTest.contactEmail="reader@example.org"; configTest.openAlex="fixture-key"; configTest.rememberProviders=true
             configTest.coreAPI="core-fixture-key"
+            configTest.semanticScholarAPI="s2-fixture-key"
             configTest.configure()
             let restored=AppModel(launch:false)
             checks["provider_saved_restore"] = savedConfig != nil && restored.restoreProviders(savedConfig!) && restored.openAlex == "fixture-key" && restored.contactEmail == "reader@example.org"
             checks["provider_shared_optional_keys"] = configPeer.contactEmail == configTest.contactEmail && configPeer.openAlex == "fixture-key" && configPeer.elsevier.isEmpty
             checks["core_saved_restored_and_shared"] = restored.coreAPI == "core-fixture-key" && configPeer.coreAPI == "core-fixture-key"
+            checks["s2_saved_restored_and_shared"] = restored.semanticScholarAPI == "s2-fixture-key" && configPeer.semanticScholarAPI == "s2-fixture-key"
             let legacyProviders=try! JSONSerialization.data(withJSONObject:["SCANSCI_EMAIL":"reader@example.org","OPENALEX_API_KEY":"old-key"])
             let legacyRestore=AppModel(launch:false)
             checks["core_legacy_config_compatible"] = legacyRestore.restoreProviders(legacyProviders) && legacyRestore.coreAPI.isEmpty && legacyRestore.openAlex == "old-key"
+            checks["s2_legacy_config_compatible"] = legacyRestore.semanticScholarAPI.isEmpty
             checks["provider_restore_waits_for_idle"] = restored.providerRestorePending
             configTest.rememberProviders=false; configTest.configure()
             checks["provider_forget_clears_saved"] = savedConfig == nil
