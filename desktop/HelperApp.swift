@@ -77,7 +77,12 @@ func stateLabel(_ value: String) -> String {
 }
 
 func licenseReasonLabel(_ value: String) -> String {
-    ["crossref_has_no_license_records":"Crossref没有返回许可记录，不代表该论文没有许可。",
+    if value.hasPrefix("detail_schema_changed:request_id:0") {
+        let suffix = value.contains("已核对3次") ? "已核对3次，请人工检查。" :
+            value.contains("5分钟后") ? "已隔离，5分钟后可重新核对。" : "请查看详情诊断。"
+        return "本次页面未返回可确认的求助编号。" + suffix
+    }
+    return ["crossref_has_no_license_records":"Crossref没有返回许可记录，不代表该论文没有许可。",
      "no_explicit_vor_license":"许可记录未明确适用于期刊正式版。",
      "publisher_or_unrecognized_terms":"仅发现出版商或其他条款，尚未确认适用于本次自动分享。",
      "unrecognized_cc_terms":"检测到CC条款，但不在当前自动核验支持范围内。",
@@ -179,7 +184,7 @@ func reasonLabel(_ value: String) -> String {
     case "login_required": return "网站要求重新登录，当前会话已失效。"
     case "login_credentials_rejected": return "网站提示账号或密码校验未通过。请在科研通网页核实，不会自动反复尝试。"
     case "login_verification_required": return "网站要求验证码或安全验证。请先在科研通网页手动完成，再返回尝试登录。"
-    case "login_rate_limited", "site_http_429": return "网站限制了请求频率。请稍后再试，不会自动重复登录。"
+    case "login_rate_limited": return "网站限制了请求频率。请稍后再试，不会自动重复登录。"
     case "login_account_restricted": return "网站提示账号受限，请在科研通网页核实账号状态。"
     case "login_form_expired": return "网站提示登录表单已过期。请稍后重新点击登录，以获取新表单。"
     case "login_form_unrecognized": return "无法识别网站登录表单，尚未提交密码。请检查网页验证或页面变化。"
@@ -199,6 +204,7 @@ func reasonLabel(_ value: String) -> String {
     case "site_http_503", "site_http_502", "site_http_504": return "科研通服务器暂时不可用，正在按有限退避策略处理。"
     case "site_http_403": return "网站拒绝当前访问。请确认账号和访问权限，不会自动绕过。"
     case "site_timeout", "site_transport_error": return "连接超时或网络不可用。请检查网络。"
+    case "site_rate_limited", "site_http_429": return "网站提示访问频繁，已暂停本轮。请稍后再试，不会连续重试或绕过限制。"
     case "page_schema_changed": return "页面结构未通过核验，已暂停。不是密码错误，请查看解析日志。"
     case "detail_schema_repeated": return "连续3条求助详情解析异常，可能存在较大页面变化，已暂停本轮；请检查解析日志。"
     case "engine_missing": return "安装包缺少后台引擎，请重新安装完整应用。"
@@ -495,6 +501,7 @@ final class AppModel: ObservableObject {
                         "upload_quarantined":"已隔离该篇，继续处理其他论文",
                         "worker_state":"运行状态", "publisher_performance":"出版社获取统计",
                         "detail_parse_failed":"详情解析未通过", "detail_isolated":"已隔离单篇，继续其他文献",
+                        "detail_health_confirmed":"已核实账号正常，仅隔离该条异常详情",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {

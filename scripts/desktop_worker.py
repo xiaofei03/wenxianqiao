@@ -227,7 +227,8 @@ class DesktopWorker:
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
                 'delay_seconds', 'inspected', 'reason', 'status', 'phase',
-                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached')
+                'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached',
+                'content_type', 'page_kind', 'identity_count', 'table_count', 'badge_count')
         clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
         self.emit('log', event=clean)
         try:
@@ -238,7 +239,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined', 'detail_isolated'):
             self.snapshot()
 
     def snapshot(self):
@@ -458,6 +459,7 @@ class DesktopWorker:
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
             max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
             lookup_workers=3, lookup_seconds=25, continue_uncertain=True, isolate_detail_errors=True,
+            isolate_missing_detail_ids=True,
             unverified_sharing=command.get('unverified_sharing') is True,
             upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
         scheduler = Scheduler(self.site, self.ledger, live)

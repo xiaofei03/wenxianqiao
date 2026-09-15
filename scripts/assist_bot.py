@@ -189,9 +189,8 @@ def skip_reason(item, own_id):
     return None
 
 
-def detail_page(html, expected_id):
-    from paper_core import doi_normalize
-    root = Page(html).root
+def detail_access_guard(root, html):
+    """Access failures are global stops, never per-item schema exceptions."""
     # Check access boundaries before even considering a per-paper exception.
     if ('cf-chl-' in html or any('Just a moment' in n.text() for n in root.all('title'))
             or any(set(n.attrs.get('class', '').split()) & {'g-recaptcha', 'cf-turnstile', 'h-captcha'} for n in root.all())):
@@ -200,6 +199,41 @@ def detail_page(html, expected_id):
             or any(n.attrs.get('type', '').lower() == 'password' for n in root.all('input'))
             or any('need-login-tips' in n.attrs.get('class', '').split() for n in root.all())):
         raise Halt('login_required')
+    # Inspect only page-level/system surfaces, not paper titles or user notes.
+    titles = [' '.join(n.text().split()) for n in root.all('title')]
+    system_text = ' '.join(n.text()[:2048] for n in root.all()
+        if set(n.attrs.get('class', '').split()) & {'site-error', 'alert-danger'})
+    verification_title = any(re.fullmatch(
+        r'(?:安全验证|人机验证|请完成验证|Security Verification|Verify you are human)'
+        r'(?:\s*[-|—]\s*(?:科研通|AbleSci(?:\.com)?|Cloudflare))?', title, re.I) for title in titles)
+    rate_title = any(re.fullmatch(r'(?:429\s+)?Too Many Requests|访问过于频繁|请求过于频繁',
+                                 title, re.I) for title in titles)
+    if verification_title or any(word in system_text.casefold() for word in
+           ('验证码', '人机验证', '安全验证', 'verify you are human', 'security verification')):
+        raise Halt('browser_verification_required')
+    if rate_title or any(word in system_text.casefold() for word in
+           ('访问过于频繁', '请求过于频繁', '操作过于频繁', 'too many requests', 'rate limit exceeded')):
+        raise Halt('site_rate_limited')
+
+
+def detail_diagnostic(html):
+    """Small fixed categories/counts only; never retain HTML, titles or tokens."""
+    root = Page(html).root
+    ids = len(list(root.all('input', 'assist-id-val')))
+    tables = len(list(root.all('table', 'stable')))
+    badges = len(list(root.all('span', 'assist-badge')))
+    kind = 'detail_markers_present' if ids and tables and badges else 'unrecognized_detail'
+    try:
+        detail_access_guard(root, html)
+    except Halt as error:
+        kind = str(error)
+    return dict(page_kind=kind, identity_count=ids, table_count=tables, badge_count=badges)
+
+
+def detail_page(html, expected_id):
+    from paper_core import doi_normalize
+    root = Page(html).root
+    detail_access_guard(root, html)
     identities = list(root.all('input', 'assist-id-val'))
     if len(identities) != 1:
         raise DetailSchemaError('request_id', len(identities))
@@ -372,6 +406,7 @@ class Site:
         self.jar = http.cookiejar.CookieJar()  # memory only; never browser cookie export
         self.opener = request.build_opener(NoRedirect(), request.HTTPCookieProcessor(self.jar))
         self.interval, self.last = interval, 0.0
+        self.response_diagnostic = {}
 
     def call(self, path, fields=None):
         route = urlparse.urlsplit(path).path
@@ -400,10 +435,12 @@ class Site:
                     continue
                 raise Halt('site_timeout' if timeout else 'site_transport_error') from None
             progress('site_response', method=method, route=route,
-                     seconds=round(time.monotonic() - started, 2))
+                     seconds=round(time.monotonic() - started, 2),
+                     **getattr(self, 'response_diagnostic', {}))
             return result
 
     def _call_once(self, path, fields=None):
+        self.response_diagnostic = {}
         if not path.startswith('/') or path.startswith('//'):
             raise Halt('unexpected_site_path')
         if STOP.wait(max(0, self.interval - (time.monotonic() - self.last))):
@@ -418,6 +455,12 @@ class Site:
         try:
             with self.opener.open(request.Request(BASE + path, data=data, headers=headers), timeout=25) as r:
                 raw = r.read(4 * 1024 * 1024 + 1)
+                mime = str(r.headers.get('Content-Type', '')).split(';', 1)[0].strip().lower()
+                code = r.getcode()
+                self.response_diagnostic = dict(response_bytes=len(raw),
+                    content_type=mime if mime in ('text/html', 'text/plain', 'application/json', 'application/xhtml+xml') else 'other')
+                if type(code) is int:
+                    self.response_diagnostic['http_status'] = code
                 if r.headers.get('cf-mitigated') == 'challenge' or len(raw) > 4 * 1024 * 1024:
                     raise Halt('challenge_or_oversize_response')
         except urllib.error.HTTPError as e:
@@ -480,14 +523,17 @@ class Site:
         try:
             item = detail_page(html, ident)
         except DetailSchemaError as error:
-            progress('detail_parse_failed', request_id=ident, reason=str(error))
+            progress('detail_parse_failed', request_id=ident, reason=str(error),
+                     **getattr(self, 'response_diagnostic', {}), **detail_diagnostic(html))
             raise
         if owner and filename:
             item['upload_observation'] = upload_observation(html, owner, filename)
         return item
 
     def confirm_account(self, expected):
-        root = Page(self.call('/my/home')).root
+        html = self.call('/my/home')
+        root = Page(html).root
+        detail_access_guard(root, html)
         ids = set()
         for a in root.all('a'):
             p = urlparse.urlsplit(urlparse.urljoin(BASE, a.attrs.get('href', '')))
@@ -1276,17 +1322,30 @@ def process_candidates(site, ledger, candidates, end, args):
             try:
                 item = site.detail(entry['id'])
             except DetailSchemaError as error:
-                if not getattr(args, 'isolate_detail_errors', False) or not error.isolatable:
+                missing_id = (getattr(args, 'isolate_missing_detail_ids', False)
+                              and error.field == 'request_id' and error.count == 0)
+                if not getattr(args, 'isolate_detail_errors', False) or not (error.isolatable or missing_id):
                     raise
+                if missing_id:
+                    # An unknown detail response never becomes an uploadable item.
+                    # Only a separate, strict same-account GET allows shelving this
+                    # read failure. Auth/challenge/identity conflicts still stop.
+                    checked = getattr(args, 'detail_health_checked_at', 0)
+                    if not (checked > 0 and 0 <= time.monotonic() - checked < 30):
+                        site.confirm_account(args.own_user_id)
+                        args.detail_health_checked_at = time.monotonic()
+                    progress('detail_health_confirmed', request_id=entry['id'])
                 # Only this pre-lookup, read-only boundary is isolated. Errors
                 # during upload/readback must retain strict uncertain-write rules.
                 prior = ledger.db.execute('SELECT data FROM jobs WHERE id=?', (entry['id'],)).fetchone()
-                attempts = json.loads(prior[0]).get('detail_attempts', 0) if prior else 0
+                prior_data = json.loads(prior[0]) if prior else {}
+                attempts = prior_data.get('detail_attempts', 0)
                 attempts = (attempts if type(attempts) is int and 0 <= attempts < 3 else 2) + 1
                 explanation = str(error) + ('；5分钟后可重新核对' if attempts < 3 else '；已核对3次，请人工检查')
                 ledger.save(entry['id'], 'detail_schema_review', dict(
-                    item={'id':entry['id'], 'title':str(entry.get('title', ''))[:300]},
-                    detail_attempts=attempts, artifact={'reason':explanation}))
+                    item={'id':entry['id'], 'title':str(entry.get('title') or prior_data.get('item', {}).get('title', ''))[:300]},
+                    detail_attempts=attempts, artifact={'reason':explanation,
+                        'detail_identity_verified':not missing_id}))
                 progress('detail_isolated', request_id=entry['id'], result='detail_schema_review', reason=explanation)
                 if scheduler:
                     scheduler.invalidate(entry['id'])
