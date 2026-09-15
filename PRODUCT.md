@@ -61,6 +61,13 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 
 ## Design Principles
 
+- The sidebar footer displays the running bundle version and build number. It is
+  selectable native caption text, not a network update check or a "latest" badge.
+- The observed unrelated journal page can be reread twice within the same GET
+  operation, at 3-second intervals, without repeating lookup or POST. Authentication,
+  rate limits, unknown structures and identity conflicts remain strict; do not
+  present bounded client recovery as fixing the remote website.
+
 - Since 0.2.9, loopback MCP defaults on; a user's off preference persists. Login
   restores the preferred connection with current shared budgets, never starts helping.
   External clients still require configuration and an explicit destination collection.

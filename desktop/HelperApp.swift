@@ -1,6 +1,15 @@
 import AppKit
 import SwiftUI
 
+enum AppVersion {
+    static func makeLabel(_ info:[String:Any]) -> String {
+        guard let version=info["CFBundleShortVersionString"] as? String, !version.isEmpty else { return "开发版本" }
+        if let build=info["CFBundleVersion"] as? String, !build.isEmpty { return "v\(version) · 构建 \(build)" }
+        return "v\(version)"
+    }
+    static let label=makeLabel(Bundle.main.infoDictionary ?? [:])
+}
+
 enum VaultIO {
     // Keep file restoration off AppKit's main thread.
     static let queue=DispatchQueue(label:"org.ablescihelper.vault",qos:.userInitiated)
@@ -205,6 +214,7 @@ func reasonLabel(_ value: String) -> String {
     case "site_http_403": return "网站拒绝当前访问。请确认账号和访问权限，不会自动绕过。"
     case "site_timeout", "site_transport_error": return "连接超时或网络不可用。请检查网络。"
     case "site_rate_limited", "site_http_429": return "网站提示访问频繁，已暂停本轮。请稍后再试，不会连续重试或绕过限制。"
+    case "site_wrong_detail_page": return "网站连续返回了期刊页面，而非求助详情；两次短程重取仍未恢复，已暂停。不是编号或密码错误，不会据此上传。"
     case "page_schema_changed": return "页面结构未通过核验，已暂停。不是密码错误，请查看解析日志。"
     case "detail_schema_repeated": return "连续3条求助详情解析异常，可能存在较大页面变化，已暂停本轮；请检查解析日志。"
     case "engine_missing": return "安装包缺少后台引擎，请重新安装完整应用。"
@@ -502,6 +512,8 @@ final class AppModel: ObservableObject {
                         "worker_state":"运行状态", "publisher_performance":"出版社获取统计",
                         "detail_parse_failed":"详情解析未通过", "detail_isolated":"已隔离单篇，继续其他文献",
                         "detail_health_confirmed":"已核实账号正常，仅隔离该条异常详情",
+                        "detail_wrong_page":"网站返回期刊错页", "detail_page_retry":"3秒后重新读取当前求助",
+                        "detail_page_recovered":"已恢复正确求助页面，继续处理",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
             for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
@@ -935,7 +947,7 @@ struct ContentView: View {
     }
     var sidebar: some View {
         GeometryReader { geometry in
-            let sectionGap: CGFloat = min(32,max(16,(geometry.size.height-520)/5))
+            let sectionGap: CGFloat = min(32,max(12,(geometry.size.height-550)/5))
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
                     Image(nsImage:NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? "") ?? NSImage())
@@ -1041,6 +1053,11 @@ struct ContentView: View {
                     Text("深色").tag("dark")
                 }.pickerStyle(.menu).accessibilityIdentifier("appearance-picker")
                 }
+                Spacer(minLength:8)
+                Text(AppVersion.label).font(.caption).foregroundStyle(Theme.muted)
+                    .textSelection(.enabled)
+                    .help("当前运行的安装版本；此标识不代表已联网检查更新。")
+                    .accessibilityIdentifier("app-version")
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
         .background(Color(nsColor:.controlBackgroundColor))
@@ -1549,6 +1566,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var checks:[String:Bool]=[:]
             checks["keychain_load_nonblocking"] = vaultNonblocking && vaultReadOffMain && vaultCallbackOnMain
             checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["version_label_uses_bundle_values"] = AppVersion.makeLabel(["CFBundleShortVersionString":"9.8.7","CFBundleVersion":"123"]) == "v9.8.7 · 构建 123"
+            checks["version_missing_is_not_latest_claim"] = AppVersion.makeLabel([:]) == "开发版本"
+            checks["packaged_version_available"] = AppVersion.label != "开发版本"
             checks["sidebar_bounds_at_min_window"] = LayoutBounds.sidebar(400,total:880) == 324
             checks["sidebar_min_width"] = LayoutBounds.sidebar(100,total:1080) == 240
             checks["sidebar_max_width"] = LayoutBounds.sidebar(900,total:1400) == 400

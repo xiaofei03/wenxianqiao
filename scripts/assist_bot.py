@@ -216,6 +216,22 @@ def detail_access_guard(root, html):
         raise Halt('site_rate_limited')
 
 
+def wrong_journal_detail(root):
+    """Recognize the observed unrelated view, not arbitrary missing-ID pages.
+
+    This is evidence of a wrong response, never of a valid request identity.
+    Access guards must run before any recovery is considered.
+    """
+    titles = [n.text().strip() for head in root.all('head') for n in head.all('title')]
+    containers = list(root.all('div', 'able-container-body'))
+    return (titles == ['期刊详情 - 科研通'] and len(containers) == 1
+            and 'journal-detail-page' in containers[0].attrs.get('class', '').split()
+            and not any(root.all('input', 'assist-id-val'))
+            and not any(root.all('table', 'stable'))
+            and not any(root.all('span', 'assist-badge'))
+            and not any(root.all('div', 'assist-detail-page')))
+
+
 def detail_diagnostic(html):
     """Small fixed categories/counts only; never retain HTML, titles or tokens."""
     root = Page(html).root
@@ -223,6 +239,8 @@ def detail_diagnostic(html):
     tables = len(list(root.all('table', 'stable')))
     badges = len(list(root.all('span', 'assist-badge')))
     kind = 'detail_markers_present' if ids and tables and badges else 'unrecognized_detail'
+    if wrong_journal_detail(root):
+        kind = 'wrong_journal_page'
     try:
         detail_access_guard(root, html)
     except Halt as error:
@@ -519,16 +537,32 @@ class Site:
             raise Halt('login_not_confirmed')
 
     def detail(self, ident, owner=None, filename=None):
-        html = self.call('/assist/detail?id=' + ident)
-        try:
-            item = detail_page(html, ident)
-        except DetailSchemaError as error:
-            progress('detail_parse_failed', request_id=ident, reason=str(error),
-                     **getattr(self, 'response_diagnostic', {}), **detail_diagnostic(html))
-            raise
-        if owner and filename:
-            item['upload_observation'] = upload_observation(html, owner, filename)
-        return item
+        # Same-operation GET recovery works before lookup, before a POST and on
+        # readback. It never repeats a POST or accepts the list's ID as proof.
+        for attempt in range(1, 4):
+            html = self.call('/assist/detail?id=' + ident)
+            try:
+                item = detail_page(html, ident)
+            except DetailSchemaError as error:
+                diagnostic = detail_diagnostic(html)
+                if diagnostic['page_kind'] != 'wrong_journal_page':
+                    progress('detail_parse_failed', request_id=ident, reason=str(error),
+                             **getattr(self, 'response_diagnostic', {}), **diagnostic)
+                    raise
+                progress('detail_wrong_page', request_id=ident, attempt=attempt,
+                         **getattr(self, 'response_diagnostic', {}), **diagnostic)
+                if attempt == 3:
+                    raise Halt('site_wrong_detail_page') from None
+                progress('detail_page_retry', request_id=ident, attempt=attempt,
+                         delay_seconds=3, reason='site_wrong_detail_page')
+                if STOP.wait(3):
+                    raise StopRequested('stopped')
+                continue
+            if attempt > 1:
+                progress('detail_page_recovered', request_id=ident, attempt=attempt)
+            if owner and filename:
+                item['upload_observation'] = upload_observation(html, owner, filename)
+            return item
 
     def confirm_account(self, expected):
         html = self.call('/my/home')
