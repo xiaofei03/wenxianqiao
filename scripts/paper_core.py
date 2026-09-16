@@ -296,6 +296,14 @@ def validate_pdf(path, meta):
     author_ok = bool(meta['authors']) and norm(meta['authors'][0]) in front
     result.update(title_match=title_ok, doi_match=doi_ok, doi_match_method=doi_method, first_author_match=author_ok)
     opening_dois=opening_doi_tokens(texts[0])
+    from arxiv_identity import from_doi, opening_ids, matches
+    arxiv_id = from_doi(meta['doi'])
+    arxiv_ids = opening_ids(texts[0]) if arxiv_id else set()
+    arxiv_ok = bool(arxiv_ids) and all(matches(arxiv_id, ident) for ident in arxiv_ids)
+    if arxiv_id:
+        result.update(arxiv_match=arxiv_ok, arxiv_ids=sorted(arxiv_ids))
+        if arxiv_ids and not arxiv_ok:
+            return {**result, 'status':'needs_review', 'reason':'opening_arxiv_conflicts'}
     if opening_dois and not doi_ok:
         return {**result,'status':'needs_review','reason':'opening_doi_conflicts',
                 'opening_dois':sorted(opening_dois)}
@@ -315,6 +323,7 @@ def validate_pdf(path, meta):
                     'version_review':review}
         return {**result, 'reason': 'fewer_pages_than_published_range'}
     if title_ok and author_ok:
-        return {**result, 'status': 'verified' if doi_ok else 'probably_correct',
+        return {**result, 'status': 'verified' if doi_ok or arxiv_ok else 'probably_correct',
+                'identity_match_method': doi_method if doi_ok else 'opening_arxiv_id' if arxiv_ok else 'title_and_author',
                 'warning': 'automated identity/readability check; not a page-by-page completeness certification'}
     return {**result, 'status': 'needs_review', 'reason': 'opening_identity_not_confirmed'}

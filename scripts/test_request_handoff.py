@@ -64,14 +64,14 @@ class HandoffTests(unittest.TestCase):
             w.accept(dict(action='queue_request'))
             self.assertFalse(w.request_pending.is_set())
 
-    def test_points_five_seconds_and_failure_backoff(self):
+    def test_points_one_minute_and_failure_backoff(self):
         points = AccountPoints()
         site = MagicMock()
         site.call.return_value = '<span id="point-has">801</span>'
         with patch('account_points.time.monotonic', return_value=100):
             points.tick(site, lambda *a, **kw: None)
-        self.assertEqual(points.next_balance, 105)
+        self.assertEqual(points.next_balance, 160)
         site.call.side_effect = TimeoutError()
-        with patch('account_points.time.monotonic', return_value=105):
+        with patch('account_points.time.monotonic', return_value=160):
             points.tick(site, lambda *a, **kw: None)
-        self.assertEqual(points.next_balance, 165)
+        self.assertEqual(points.next_balance, 220)

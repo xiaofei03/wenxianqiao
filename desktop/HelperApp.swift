@@ -119,6 +119,11 @@ func logValue(_ key: String, _ value: Any) -> String {
 }
 
 func reasonLabel(_ value: String) -> String {
+    if value.hasPrefix("request_form_changed:") {
+        let field=String(value.dropFirst("request_form_changed:".count))
+        let label=["form":"求助表单","action":"提交地址","csrf":"会话校验字段","balance":"余额字段","close_date":"截止日期"][field] ?? "表单字段"
+        return "发帖准备失败：无法核实\(label)。本次尚未发帖或扣分；重新核对会先重查免费全文。"
+    }
     if value.hasPrefix("detail_schema_changed:") {
         return "求助详情结构无法确认（\(value)）。已暂停，请检查页面；不是账号密码错误。"
     }
@@ -180,7 +185,8 @@ func reasonLabel(_ value: String) -> String {
     case "request_identity_mismatch", "request_duplicate_review": return "求助身份不一致或存在多个同名帖子，请先在科研通核实。"
     case "request_history_incomplete": return "未能完整核对求助历史，未发帖，避免重复求助。"
     case "request_fast_price_changed": return "高速下载计费说明已变化，未请求高速下载。请核实新规则。"
-    case "request_schema_changed", "request_download_schema_changed", "request_download_redirect_blocked": return "网站页面或下载格式发生变化，已保留原帖，请稍后检查。"
+    case "request_schema_changed": return "求助页面解析失败，未能确认当前阶段。请查看任务日志；这不代表已发帖或已下载。"
+    case "request_download_schema_changed", "request_download_redirect_blocked": return "原帖下载页面或地址未通过校验，尚未取得 PDF。重试将核对原帖，不重新发帖。"
     case "request_transfer_failed", "request_transfer_timeout", "request_file_size_mismatch": return "文件传输失败、超时或字节数不符，未保存为成功文件。原帖保留，可再次尝试。"
     case "request_metadata_failed": return "无法核实 DOI 和题名，未发帖。"
     case "download_identity_failed": return "文件未通过论文身份或完整性核验，没有保存到目标文件夹。"
@@ -225,6 +231,12 @@ func reasonLabel(_ value: String) -> String {
 }
 
 final class AppModel: ObservableObject {
+    @Published var titleQuery = ""
+    @Published var titleSearching = false
+    @Published var titleResults: [[String:String]] = []
+    @Published var titleSearchMessage = ""
+    @Published var titleResultsExpanded = false
+    private var titleRequestID = ""
     @Published var state = "booting"
     @Published var account = ""
     @Published var loggedIn = false
@@ -409,6 +421,24 @@ final class AppModel: ObservableObject {
             return
         }
         switch object["type"] as? String {
+        case "title_results":
+            guard object["request_id"] as? String == titleRequestID else { return }
+            titleSearching=false
+            if let error=object["error"] as? String {
+                titleSearchMessage = error == "invalid_title_query" ? "请输入 3–300 字的论文题名。" : error == "title_search_busy" ? "题名检索正在处理或冷却中，请稍后再试。" : "题名检索未完成，请稍后重试；下载队列不受影响。"
+                return
+            }
+            titleResults=object["results"] as? [[String:String]] ?? []
+            let providers=object["providers"] as? [[String:Any]] ?? []
+            let unavailable=providers.filter { $0["status"] as? String != "ok" }.count
+            titleSearchMessage = titleResults.isEmpty ? "未找到含 DOI 的结果。可尝试缩短题名，或直接输入 DOI。" : "找到 \(titleResults.count) 篇；请核对作者、年份与版本后添加。"
+            if unavailable > 0 { titleSearchMessage += " \(unavailable) 个来源暂未完成。" }
+            titleResultsExpanded=true
+        case "library_failure":
+            let stage=object["stage"] as? String ?? "unknown"
+            let phase=["retrieving":"免费检索","free_miss":"求助准备","waiting":"跟踪与下载","awaiting_pdf":"补充全文","importing":"保存与导入"][stage] ?? stage
+            let doi=(object["task_id"] as? String ?? "").prefix(8)
+            appendLog("任务 \(doi) · \(phase) · " + reasonLabel(object["reason"] as? String ?? "unknown"))
         case "library_tasks":
             if let pending=pendingLibraryView {
                 guard object["filter"] as? String == pending.filter else { return }
@@ -744,7 +774,35 @@ final class AppModel: ObservableObject {
               "enable_request":source.enableRequest,"reward":reward,"point_cap":cap,"batch_cap":source.doiCount > 1 ? total : cap,
               "wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward])
     }
-    var doiCount: Int { Set(downloadDOI.components(separatedBy:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",;，；"))).filter { !$0.isEmpty }).count }
+    static func normalizedDOI(_ value:String)->String {
+        value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of:"^https?://(?:dx\\.)?doi\\.org/",with:"",options:.regularExpression)
+    }
+    var doiTokens: Set<String> { Set(downloadDOI.components(separatedBy:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:",;，；"))).filter { !$0.isEmpty }.map(Self.normalizedDOI)) }
+    var doiCount: Int { doiTokens.count }
+    func searchTitles() {
+        let query=titleQuery.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !titleSearching, (3...300).contains(query.count), state != "engine_exited" else { return }
+        titleSearching=true; titleRequestID=UUID().uuidString
+        titleResults=[]; titleSearchMessage="正在检索题名，不影响已排队的下载…"
+        titleResultsExpanded=true
+        let ident=titleRequestID
+        // The account engine owns the shared host quotas for library downloads.
+        (isPersonal ? (providerPeer ?? self) : self).send(["action":"title_search","request_id":ident,"query":query])
+        DispatchQueue.main.asyncAfter(deadline:.now()+14) { [weak self] in
+            guard let self, self.titleRequestID == ident, self.titleSearching else { return }
+            self.titleSearching=false; self.titleRequestID=""
+            self.titleSearchMessage="题名检索超时，已结束本次等待。可重试；下载队列不受影响。"
+        }
+    }
+    func addTitleDOI(_ doi:String) {
+        let value=Self.normalizedDOI(doi)
+        guard value.range(of:"^10\\.\\d{4,9}/\\S+$",options:.regularExpression) != nil else { return }
+        if doiTokens.contains(value) { titleSearchMessage="该 DOI 已在输入框中。"; return }
+        guard doiCount < 30, !librarySubmitting else { titleSearchMessage="本批最多 30 篇；请先提交当前 DOI。"; return }
+        downloadDOI += (downloadDOI.isEmpty || downloadDOI.hasSuffix("\n") ? "" : "\n") + value
+        titleSearchMessage="已添加到 DOI 框；可继续搜索，最后点击“加入检索队列”。"
+    }
     func configureAI(from source:AppModel) {
         if !aiEnabled { send(["action":"mcp_config","enabled":false]); return }
         guard let reward=Int(source.requestReward), let cap=Int(source.requestCap),
@@ -1237,6 +1295,7 @@ struct PersonalDownloadView: View {
             Divider()
             ScrollView {
                 VStack(alignment:.leading,spacing:16) {
+                    titleSearch
                     if geometry.size.width >= 700 {
                         HStack(alignment:.top,spacing:20) {
                             doiInput.frame(maxWidth:.infinity)
@@ -1248,7 +1307,7 @@ struct PersonalDownloadView: View {
                     }
                     requestSettings
                 }.padding(.trailing,4)
-            }.frame(height:min(advanced ? 330 : (geometry.size.width >= 700 ? 160 : 270),max(180,geometry.size.height-310)))
+            }.frame(height:min(advanced || model.titleResultsExpanded ? 350 : (geometry.size.width >= 700 ? 205 : 315),max(180,geometry.size.height-310)))
                 .accessibilityIdentifier("request-form")
             HStack {
                 Toggle("启用科研通求助",isOn:$model.enableRequest)
@@ -1304,6 +1363,41 @@ struct PersonalDownloadView: View {
                     .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
                 Text("每行一个 DOI 或链接；先查免费全文。").font(.caption).foregroundStyle(Theme.muted)
             }
+    }
+    var titleSearch: some View {
+        VStack(alignment:.leading,spacing:6) {
+            HStack {
+                TextField("按论文题名查找 DOI",text:$model.titleQuery)
+                    .textFieldStyle(.roundedBorder).onSubmit { model.searchTitles() }
+                    .accessibilityIdentifier("title-search-input")
+                Button(model.titleSearching ? "检索中…" : "搜索题名",action:model.searchTitles)
+                    .disabled(model.titleSearching || !(3...300).contains(model.titleQuery.trimmingCharacters(in:.whitespacesAndNewlines).count))
+                    .accessibilityIdentifier("title-search-button")
+            }
+            if !model.titleSearchMessage.isEmpty {
+                DisclosureGroup(isExpanded:$model.titleResultsExpanded) {
+                    if !model.titleResults.isEmpty {
+                        ScrollView {
+                            LazyVStack(alignment:.leading,spacing:10) {
+                                ForEach(model.titleResults,id:\.self) { paper in
+                                    HStack(alignment:.top,spacing:12) {
+                                        VStack(alignment:.leading,spacing:3) {
+                                            Text(paper["title"] ?? "").font(.callout.weight(.medium)).lineLimit(2).help(paper["title"] ?? "")
+                                            Text([paper["authors"],paper["year"],paper["journal"],paper["kind"],paper["source"]].compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · "))
+                                                .font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+                                            Text(paper["doi"] ?? "").font(.caption.monospaced()).textSelection(.enabled)
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                        Button(model.doiTokens.contains(paper["doi"] ?? "") ? "已添加" : "添加 DOI") { model.addTitleDOI(paper["doi"] ?? "") }
+                                            .disabled(model.librarySubmitting || model.doiCount >= 30 || model.doiTokens.contains(paper["doi"] ?? ""))
+                                    }
+                                    Divider()
+                                }
+                            }.padding(8)
+                        }.frame(height:140).background(Theme.muted.opacity(0.04))
+                    }
+                } label: { Text(model.titleSearchMessage).font(.caption).foregroundStyle(Theme.muted).lineLimit(2) }
+            }
+        }
     }
     var destination: some View {
             VStack(alignment:.leading,spacing:8) {
@@ -1577,6 +1671,35 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let vaultNonblocking=Date().timeIntervalSince(vaultStart) < 0.1
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
+            let searchModel=AppModel(launch:false)
+            var titleCommands:[[String:Any]]=[]
+            searchModel.testCommandObserver={ titleCommands.append($0) }
+            searchModel.titleQuery="The Price of Intelligence"
+            searchModel.searchTitles()
+            let requestID=titleCommands.last?["request_id"] as? String ?? ""
+            checks["title_search_single_command"] = titleCommands.count == 1 && titleCommands[0]["action"] as? String == "title_search"
+            searchModel.receive(["type":"title_results","request_id":"stale","results":[]])
+            checks["title_search_stale_ignored"] = searchModel.titleSearching
+            searchModel.receive(["type":"title_results","request_id":requestID,"results":[["doi":"10.1234/test","title":"Title"]],"providers":[["status":"ok"]]])
+            checks["title_search_results_received"] = !searchModel.titleSearching && searchModel.titleResults.count == 1
+            searchModel.downloadDOI="https://doi.org/10.1234/TEST"
+            searchModel.addTitleDOI("10.1234/test")
+            checks["title_add_deduplicates_links"] = searchModel.doiCount == 1 && !searchModel.downloadDOI.contains("\n")
+            searchModel.addTitleDOI("10.1234/second")
+            checks["title_add_appends_without_submit"] = searchModel.doiCount == 2 && titleCommands.count == 1
+            searchModel.downloadDOI=(0..<30).map { "10.1234/t\($0)" }.joined(separator:"\n")
+            searchModel.addTitleDOI("10.1234/overflow")
+            checks["title_add_cap"] = searchModel.doiCount == 30
+            let titleAccount=AppModel(launch:false), titlePersonal=AppModel(launch:false,personal:true)
+            titleAccount.providerPeer=titlePersonal; titlePersonal.providerPeer=titleAccount
+            var routedCommands:[[String:Any]]=[]
+            titleAccount.testCommandObserver={ routedCommands.append($0) }
+            titlePersonal.titleQuery="Title Test"; titlePersonal.searchTitles()
+            checks["title_search_shares_account_quota"] = routedCommands.count == 1
+            let routedID=routedCommands.last?["request_id"] as? String ?? ""
+            titleAccount.receive(["type":"title_results","scope":"request","request_id":routedID,"results":[],"providers":[]])
+            checks["title_results_routed_to_request_view"] = !titlePersonal.titleSearching
+            checks["form_failure_not_fake_post"] = reasonLabel("request_form_changed:close_date").contains("尚未发帖")
             checks["keychain_load_nonblocking"] = vaultNonblocking && vaultReadOffMain && vaultCallbackOnMain
             checks["packaged_engine_started"] = model.state == "signed_out"
             checks["version_label_uses_bundle_values"] = AppVersion.makeLabel(["CFBundleShortVersionString":"9.8.7","CFBundleVersion":"123"]) == "v9.8.7 · 构建 123"
@@ -1804,6 +1927,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     ["id":"two","doi":"10.1234/another","title":"示例：开放获取全文已导入","state":"complete","item_key":"ITEMKEY2"]]])
                 if scene == "library-compact" { window.setContentSize(NSSize(width:880,height:660)) }
                 if scene == "library-dark" { window.appearance=NSAppearance(named:.darkAqua) }
+                if scene.hasPrefix("library-title") {
+                    personalModel.titleQuery="The Price of Intelligence"
+                    personalModel.titleResultsExpanded=true
+                    personalModel.titleSearchMessage="找到 2 篇；请核对作者、年份与版本后添加。"
+                    personalModel.titleResults=[
+                        ["doi":"10.48550/arxiv.2608.29843","title":"The Price of Intelligence: A Quality-Adjusted Price Index for AI Services","authors":"Zhu, Louis Yiven","year":"2026","journal":"arXiv","source":"DataCite","kind":"Preprint"],
+                        ["doi":"10.1234/related","title":"Related paper with a different version — choose the intended article","authors":"Sample Author","year":"2025","source":"Crossref","kind":"journal-article"]]
+                    if scene == "library-title-compact" { window.setContentSize(NSSize(width:880,height:660)) }
+                    if scene == "library-title-dark" { window.appearance=NSAppearance(named:.darkAqua) }
+                }
                 if scene == "library-wide" { window.setContentSize(NSSize(width:1400,height:800)) }
                 if scene == "library-acceptance" {
                     personalModel.receive(["type":"library_tasks","tasks":[

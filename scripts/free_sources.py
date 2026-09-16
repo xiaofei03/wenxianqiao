@@ -382,10 +382,18 @@ class FreeSources:
                 from paper_core import norm
                 parser = MetaTags(); parser.feed(data.decode('utf-8', errors='replace'))
                 v = parser.values
-                if identity(v.get('citation_doi')) != doi or norm(v.get('citation_title', '')) != norm(meta['title']):
+                from arxiv_identity import page_matches
+                arxiv_ok = page_matches(doi, v, final)
+                if (v.get('citation_doi') and identity(v['citation_doi']) != doi) or (identity(v.get('citation_doi')) != doi and not arxiv_ok) or norm(v.get('citation_title', '')) != norm(meta['title']):
                     raise ValueError('identity_mismatch')
                 if v.get('citation_pdf_url'):
-                    candidates.append(dict(source=source, url=urlparse.urljoin(final, v['citation_pdf_url']), version='unknown'))
+                    pdf_url = urlparse.urljoin(final, v['citation_pdf_url'])
+                    if arxiv_ok:
+                        from arxiv_identity import from_doi, matches
+                        pdf = urlparse.urlsplit(pdf_url)
+                        if pdf.scheme != 'https' or pdf.netloc != 'arxiv.org' or not pdf.path.startswith('/pdf/') or not matches(from_doi(doi), pdf.path[5:].removesuffix('.pdf')):
+                            raise ValueError('identity_mismatch')
+                    candidates.append(dict(source=source, url=pdf_url, version='submittedVersion' if arxiv_ok else 'unknown'))
             else:
                 record = json.loads(data)
                 if source == 'semantic_scholar':

@@ -191,15 +191,15 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
             print('PARENT_FINAL_RESULT_AND_REAP_SECONDS='+str(round(elapsed,3)))
 
-    def test_busy_points_poll_throttled_idle_five_seconds_preserved(self):
+    def test_busy_points_poll_every_two_minutes(self):
         from account_points import AccountPoints
         points=AccountPoints(); site=Mock(); site.call.return_value='<span id="point-has">1000</span>'
-        for now in range(0,61):
+        for now in range(0,241):
             with patch('account_points.time.monotonic',return_value=now):
                 points.tick(site,Mock(),busy=True)
         self.assertEqual(site.call.call_count,3)
-        with patch('account_points.time.monotonic',return_value=65):
-            points.tick(site,Mock())
+        with patch('account_points.time.monotonic',return_value=361):
+            points.tick(site,Mock(),busy=True)
         self.assertEqual(site.call.call_count,4)
 
     def test_invalid_fast_response_does_not_cancel_valid_slow_pdf(self):

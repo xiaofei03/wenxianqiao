@@ -101,7 +101,6 @@ class PointsTests(unittest.TestCase):
         poll=AccountPoints(); site=Mock(); emit=Mock()
         site.call.side_effect=['<span id="point-has">20</span>',
             table([('A','待审核',10)], '<a href="/my/assist-give?page=2">下页</a>'),
-            '<span id="point-has">20</span>',
             table([('A','待审核',10),('B','待审核',30)])]
         with patch('account_points.time.monotonic',return_value=100): poll.tick(site,emit)
         with patch('account_points.time.monotonic',return_value=101): poll.tick(site,emit)

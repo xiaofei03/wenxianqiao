@@ -252,7 +252,7 @@ class LibraryTasks:
         start = self.view_page*PAGE_SIZE
         visible = [{k:(r[k][:300] if isinstance(r[k],str) else r[k]) for k in
                   ('id', 'doi', 'state', 'reason', 'title', 'item_key', 'request_id', 'next_check', 'reserved',
-                   'site_status', 'site_badge', 'acceptance', 'acceptance_reason', 'metadata_reason') if k in r}
+                   'site_status', 'site_badge', 'acceptance', 'acceptance_reason', 'metadata_reason', 'failure_stage') if k in r}
                   | {'category':self.category(r), 'tracking_acceptance':bool(self.needs_acceptance(r))}
                   for r in selected[start:start+PAGE_SIZE]]
         payload = dict(tasks=visible,total=len(rows),counts=counts,filter=self.view_filter,
@@ -338,8 +338,8 @@ class LibraryTasks:
         if task['state'] not in ('review','cancelled','closed'):
             return
         task['state'] = ('importing' if task.get('pdf') else 'waiting' if task.get('request_id')
-                         else 'free_miss' if task.get('metadata') and task['paid'] else 'queued')
-        task.update(next_check=self.clock(), reason='', failures=0)
+                         else 'queued')
+        task.update(next_check=self.clock(), reason='', failure_stage='', failures=0)
         self.store.save(task)
         self.snapshot(task['account'])
 
@@ -520,6 +520,10 @@ class LibraryTasks:
     def _error(self, task, exc):
         reason = str(exc) if isinstance(exc, (pd.DownloadError, bot.Halt)) else type(exc).__name__
         task['reason'] = reason[:100]
+        task['failure_stage'] = task['state']
+        self.emit('library_failure', scope='request', task_id=task['id'],
+                  stage=task['failure_stage'], reason=task['reason'],
+                  has_request=bool(task.get('request_id')), has_pdf=bool(task.get('pdf')))
         task['failures'] += 1
         if reason == 'request_closed_without_pdf':
             task['state'] = 'closed'

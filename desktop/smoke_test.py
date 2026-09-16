@@ -97,13 +97,13 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','zotero','library','library-compact','library-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall'):
+for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()
     run=subprocess.run([str(ui),'--self-test'],env={**env,'HELPER_TEST_DIR':str(folder),'HELPER_TEST_SCENE':scene,
                        **({'HELPER_TEST_PRESENT':'offscreen'} if args.offscreen_window else {}),
-                       'HELPER_TEST_THEME':'dark' if scene in ('dark','request-dark','library-dark') else 'light'},
+                       'HELPER_TEST_THEME':'dark' if 'dark' in scene else 'light'},
                        capture_output=True,text=True,timeout=20)
     checks=json.loads((folder/'ui-checks.json').read_text())
     assert run.returncode==0 and all(checks.values()), (scene,run.returncode,checks)

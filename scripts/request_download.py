@@ -253,29 +253,45 @@ class Requests:
         root = authenticated(html)
         if '请先处理完毕再发起新的求助' in root.text():
             raise pd.DownloadError('request_pending_acceptance')
-        form = bot.one(n for n in root.all('form') if n.attrs.get('id') == 'assist-create-form')
-        action = bot.one(n for n in root.all('input') if n.attrs.get('id') == 'action-url').attrs.get('value')
-        if site_path(action, '/assist/create') != '/assist/create':
-            raise pd.DownloadError('request_schema_changed')
+        def required(nodes, field):
+            nodes = list(nodes)
+            if len(nodes) != 1:
+                raise pd.DownloadError('request_form_changed:' + field)
+            return nodes[0]
+        form = required((n for n in root.all('form') if n.attrs.get('id') == 'assist-create-form'), 'form')
+        action = required((n for n in root.all('input') if n.attrs.get('id') == 'action-url'), 'action').attrs.get('value')
+        try:
+            if site_path(action, '/assist/create') != '/assist/create':
+                raise ValueError()
+        except (ValueError, TypeError, pd.DownloadError):
+            raise pd.DownloadError('request_form_changed:action') from None
         fields = {}
         for n in form.all('input'):
             if n.attrs.get('type') == 'hidden' or (n.attrs.get('type') == 'radio' and 'checked' in n.attrs):
                 fields[n.attrs.get('name', '')] = n.attrs.get('value', '')
         if not fields.get('_csrf'):
-            raise pd.DownloadError('request_schema_changed')
-        balance = bot.one(n for n in root.all() if n.attrs.get('id') == 'point-has').text().strip()
+            raise pd.DownloadError('request_form_changed:csrf')
+        balance = required((n for n in root.all() if n.attrs.get('id') == 'point-has'), 'balance').text().strip()
         if not balance.isdigit() or settings['reward'] > int(balance):
             raise pd.DownloadError('request_insufficient_points')
         if settings.get('batch') and int(balance) <= 1000:
             raise pd.DownloadError('batch_balance_required')
         # Use the website's current close-date default, not a guessed site lifetime.
-        dates = re.findall(r"\$\('#Assist-close_at'\)\.val\('([0-9 :\-]+)'\)", html)
+        dates = set(re.findall(r'''\$\(\s*["']#Assist-close_at["']\s*\)\s*\.val\(\s*["']([0-9 :\-]+)["']\s*\)''', html))
+        dates.update(n.attrs['value'].strip() for n in form.all('input')
+                     if n.attrs.get('id') == 'Assist-close_at' and n.attrs.get('value', '').strip())
         if len(dates) != 1:
-            raise pd.DownloadError('request_schema_changed')
+            raise pd.DownloadError('request_form_changed:close_date')
+        close_date = dates.pop()
+        try:
+            from datetime import datetime
+            datetime.strptime(close_date, '%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            raise pd.DownloadError('request_form_changed:close_date') from None
         fields.update({'Assist[doi]': meta['doi'], 'Assist[title]': meta['title'],
                        'Assist[url]': 'https://doi.org/' + meta['doi'], 'Assist[type]': '1',
                        'Assist[point]': str(settings['reward']), 'Assist[suppl]': '0',
-                       'Assist[close_at]': dates[0], 'Assist[remark]': '',
+                       'Assist[close_at]': close_date, 'Assist[remark]': '',
                        'Assist[note]': '; '.join(str(meta.get(k, '')) for k in ('journal', 'year'))[:1000]})
         check = self.site.call('/assist/check-before-assist-create', {
             '_csrf': fields['_csrf'], 'title': meta['title'], 'doi': meta['doi'],
