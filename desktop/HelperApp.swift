@@ -64,6 +64,7 @@ func stateLabel(_ value: String) -> String {
      "stopping":"正在安全停止", "stopped":"已停止", "completed":"本轮已完成",
      "needs_review":"需要处理", "engine_exited":"引擎已退出", "uploaded":"已上传",
      "posting_uncertain":"上传结果待核实", "submitted_unconfirmed":"提交待核实",
+     "upload_destination_blocked":"上传地址未通过校验，未发送 PDF",
      "upload_quarantined":"已跳过，待核实", "superseded_unconfirmed":"他人已应助",
      "rights_not_verified":"旧记录缺少许可原因", "file_license_not_confirmed":"PDF许可未匹配",
      "license_metadata_missing":"未找到许可信息", "license_conditional":"许可有附加条件",
@@ -211,6 +212,11 @@ func reasonLabel(_ value: String) -> String {
     case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
         return "上传结果仍待确认。请点击“核实待确认上传”查询网站，程序不会重传文件。"
     case "upload_checks_complete": return "上传状态核对完成。没有重传文件，也没有启动新的应助任务。"
+    case "upload_host_not_approved", "upload_destination_host_not_approved": return "网站返回的上传域名尚未获准，未发送 PDF。请查看日志中的域名，确认适配后再继续；不是密码错误。"
+    case "upload_destination_https_required": return "上传地址不是 HTTPS，未发送 PDF；不会降级到明文上传。"
+    case "upload_destination_port_not_approved", "upload_destination_url_credentials_or_parameters", "upload_destination_invalid_url": return "上传地址格式未通过安全校验，未发送 PDF。诊断已记录，不会盲目重传。"
+    case "upload_destination_dns_failed": return "上传服务器域名解析失败，未发送 PDF。请检查网络后核查该任务。"
+    case "upload_destination_nonpublic_address": return "上传地址解析到非公网地址，已阻止发送 PDF。请检查网络或代理的 DNS 配置。"
     case "upload_checks_pending": return "仍有上传结果待确认；已隔离这些论文，不会重传，不影响处理其他论文。"
     case "hours_must_be_between_zero_and_168", "upload_cap_must_be_1_to_10000": return "请检查时长和上传上限：时长最多 10080 分钟，上传上限为 1–10000 次。"
     case "saved_login_expired", "logged_in_account_id_not_confirmed": return "登录已失效或无法验证，请重新登录科研通。"
@@ -539,6 +545,7 @@ final class AppModel: ObservableObject {
             let labels=["site_request":"请求网站", "site_response":"网站响应", "pdf_lookup":"查找全文",
                         "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
                         "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
+                        "upload_destination_blocked":"上传地址校验失败，未发送 PDF",
                         "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
                         "upload_quarantined":"已隔离该篇，继续处理其他论文",
                         "worker_state":"运行状态", "publisher_performance":"出版社获取统计",
@@ -551,7 +558,7 @@ final class AppModel: ObservableObject {
                         "detail_fast_retry":"合格 PDF 优先复核",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
-            for key in ["request_id","doi","route","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
+            for key in ["request_id","doi","route","host","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
                 if let value=event[key] { parts.append(logValue(key,value)) }
             }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))

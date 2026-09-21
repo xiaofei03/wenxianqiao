@@ -33,6 +33,12 @@ import urllib.request as request
 import uuid
 
 BASE = 'https://www.ablesci.com'
+# Exact buckets observed in the authenticated site's upload tickets. No wildcard.
+# ableb1 confirmed by one user-authorized ticket on 2026-09-21.
+APPROVED_UPLOAD_HOSTS = frozenset({
+    'ables1.oss-cn-shanghai.aliyuncs.com',
+    'ableb1.oss-cn-shanghai.aliyuncs.com',
+})
 STOP = threading.Event()
 TRACE = {}
 TRACE_FILE = None
@@ -45,6 +51,16 @@ class Halt(RuntimeError):
 
 class StopRequested(Halt):
     """Intentional read-side interruption, not a failed or uncertain write."""
+
+
+class UploadDestinationError(Halt):
+    """Allowlisted diagnostic facts only; never retain a signed URL or ticket."""
+    def __init__(self, reason, host=''):
+        self.diagnostic = dict(phase='storage_destination', reason=reason,
+                               storage_sent=False)
+        if re.fullmatch(r'[a-z0-9.-]{1,253}', host):
+            self.diagnostic['host'] = host
+        super().__init__('upload_destination_' + reason)
 
 
 class WrongDetailPage(Halt):
@@ -414,14 +430,28 @@ def login_rejection_reason(result):
 
 
 def safe_host(url, allowed):
-    p = urlparse.urlsplit(url)
-    if (p.scheme != 'https' or not p.hostname or (allowed and p.hostname not in allowed) or p.port not in (None, 443)
-            or p.username or p.password or p.query or p.fragment):
-        raise Halt('upload_host_not_approved')
+    if not isinstance(url, str) or len(url) > 2048 or any(ord(c) <= 32 or ord(c) == 127 for c in url) or '\\' in url:
+        raise UploadDestinationError('invalid_url')
+    try:
+        p = urlparse.urlsplit(url)
+        host, port = p.hostname or '', p.port
+    except ValueError:
+        raise UploadDestinationError('invalid_url') from None
+    if p.scheme != 'https':
+        raise UploadDestinationError('https_required', host)
+    if not host or host not in allowed:
+        raise UploadDestinationError('host_not_approved', host)
+    if port not in (None, 443):
+        raise UploadDestinationError('port_not_approved', host)
+    if p.username is not None or p.password is not None or '?' in url or '#' in url:
+        raise UploadDestinationError('url_credentials_or_parameters', host)
     # Defence in depth; deploy with network egress rules too (DNS can change).
-    addresses = socket.getaddrinfo(p.hostname, 443, type=socket.SOCK_STREAM)
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise UploadDestinationError('dns_failed', host) from None
     if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-        raise Halt('nonpublic_upload_address')
+        raise UploadDestinationError('nonpublic_address', host)
     return url
 
 
@@ -1233,7 +1263,15 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
         required = ('host', 'dir', 'randFilename', 'policy', 'accessid', 'callback', 'signature', 'filename', 'assist_id', 'user_id')
         if not isinstance(d, dict) or any(not isinstance(d.get(k), (str, int)) for k in required):
             raise Halt('upload_ticket_schema_changed')
-        host = safe_host(d['host'], allowed_hosts)
+        try:
+            host = safe_host(d['host'], allowed_hosts)
+        except UploadDestinationError as exc:
+            record['upload_diagnostic'] = dict(exc.diagnostic, response_code=0)
+            # Preserve the reservation and prevent automatic reposting. Unlike
+            # a lost POST response, this code-0 ticket did not send file bytes.
+            ledger.save(ident, 'posting_uncertain', record)
+            progress('upload_destination_blocked', request_id=ident, **record['upload_diagnostic'])
+            raise
         fields = {'key': d['dir'] + d['randFilename'], 'policy': d['policy'], 'OSSAccessKeyId': d['accessid'],
                   'success_action_status': '200', 'callback': d['callback'], 'signature': d['signature'],
                   'x:filename': d['filename'], 'x:assist_id': d['assist_id'], 'x:user_id': d['user_id']}
@@ -1735,7 +1773,7 @@ def main():
                         help='Retry failed read-only PDF lookups after fixing a source; never retry uploads')
     parser.add_argument('--retry-file-license', action='store_true',
                         help='Revalidate prior file-license parse failures once; never retry writes')
-    parser.add_argument('--upload-host', action='append', default=[])
+    parser.add_argument('--upload-host', action='append', default=sorted(APPROVED_UPLOAD_HOSTS))
     parser.add_argument('--prompt-login', action='store_true')
     parser.add_argument('--browser-session', action='store_true', help='Use existing Chrome login on macOS, no clicks or cookie export')
     parser.add_argument('--browser-tab-url', help='Optional exact existing AbleSci tab URL; otherwise pin the first existing AbleSci tab')
