@@ -544,6 +544,7 @@ final class AppModel: ObservableObject {
             let stage=event["stage"] as? String ?? event["status"] as? String ?? "event"
             let labels=["site_request":"请求网站", "site_response":"网站响应", "pdf_lookup":"查找全文",
                         "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
+                        "candidate_started":"开始处理", "site_access_rejected":"网站访问被拒",
                         "storage_upload":"上传文件", "network_backoff":"等待网络恢复", "read_server_retry":"重试临时读取故障",
                         "upload_destination_blocked":"上传地址校验失败，未发送 PDF",
                         "storage_response_uncertain":"上传回执异常", "upload_readback":"上传结果核对", "upload_readback_failed":"上传核对未完成",
@@ -558,10 +559,16 @@ final class AppModel: ObservableObject {
                         "detail_fast_retry":"合格 PDF 优先复核",
                         "read_timeout_retry":"重试读取超时", "reconcile_started":"核对应助状态", "reconcile_finished":"核对结束"]
             var parts=[labels[stage] ?? stage]
+            let summary=event["summary"] as? String ?? ""
             for key in ["request_id","doi","route","host","result","status","seconds","delay_seconds","http_status","response_code","reason"] {
+                if !summary.isEmpty && ["reason","seconds"].contains(key) { continue }
                 if let value=event[key] { parts.append(logValue(key,value)) }
             }
+            if !summary.isEmpty { parts.append(summary) }
             appendLog(parts.joined(separator:" · "), detailOnly:["site_request","site_response"].contains(stage))
+            if !summary.isEmpty, let raw=event["reason"] as? String, !raw.isEmpty {
+                appendLog("技术明细 · \(event["request_id"] as? String ?? "") · \(raw)", detailOnly:true)
+            }
         case "error":
             zoteroConnecting=false
             message=reasonLabel(object["reason"] as? String ?? "unknown"); appendLog(message)
@@ -1711,6 +1718,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["packaged_engine_started"] = model.state == "signed_out"
             checks["version_label_uses_bundle_values"] = AppVersion.makeLabel(["CFBundleShortVersionString":"9.8.7","CFBundleVersion":"123"]) == "v9.8.7 · 构建 123"
             checks["version_missing_is_not_latest_claim"] = AppVersion.makeLabel([:]) == "开发版本"
+            let logModel=AppModel(launch:false)
+            logModel.receive(["type":"log","event":["stage":"pdf_result","request_id":"TEST",
+                "result":"no_verified_pdf","summary":"出版商：下载站点要求浏览器验证，未绕过；Semantic Scholar：本次记录未提供全文地址",
+                "reason":"publisher: browser_verification_required HTTP 403; semantic_scholar: api_key_configured,received,candidates"]])
+            checks["channel_summary_is_separate_from_technical_detail"] = logModel.logs.count == 2 && !logModel.logs[0].detailOnly && logModel.logs[1].detailOnly
+            checks["channel_summary_not_raw_status"] = logModel.logs[0].text.contains("浏览器验证") && !logModel.logs[0].text.contains("api_key_configured")
             checks["packaged_version_available"] = AppVersion.label != "开发版本"
             checks["sidebar_bounds_at_min_window"] = LayoutBounds.sidebar(400,total:880) == 324
             checks["sidebar_min_width"] = LayoutBounds.sidebar(100,total:1080) == 240
@@ -1925,6 +1938,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene.hasPrefix("logs-") {
+                model.receive(["type":"log","event":["stage":"pdf_result","request_id":"DEMO1","result":"no_verified_pdf",
+                    "summary":"出版商：下载站点要求浏览器验证，未绕过；Semantic Scholar：本次记录未提供全文地址",
+                    "reason":"publisher: browser_verification_required HTTP 403; semantic_scholar: api_key_configured,received,candidates"]])
+                model.receive(["type":"log","event":["stage":"item_finished","request_id":"DEMO1","result":"no_verified_pdf",
+                    "summary":"排队 12.4 秒；处理 8.2 秒（不含排队）","reason":"详情 3.0s；检索 5.2s；上传 未执行"]])
+                model.receive(["type":"log","event":["stage":"pdf_result","request_id":"DEMO2","result":"no_verified_pdf",
+                    "summary":"Semantic Scholar：触发限流，已延后该渠道请求；CORE：身份或文件核验未通过，已拒绝",
+                    "reason":"semantic_scholar: rate_limited HTTP 429; core: invalid_metadata_or_identity"]])
+            }
             if scene.hasPrefix("library") {
                 model.showingRequest=true; model.loggedIn=true; model.account="DEMO"; model.state="ready"; model.currentPoints=1200
                 personalModel.enableRequest=true; personalModel.destinationMode="zotero"

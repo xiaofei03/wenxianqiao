@@ -44,8 +44,19 @@ def http(url, body=None, headers=None, timeout=30):
             data = res.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 raise ValueError('response exceeds 60 MB limit')
+            if shared:
+                shared.observe_host(host,'received')
             return data, res.geturl(), res.status
     except Exception as error:
+        if shared:
+            code = getattr(error,'code',None)
+            outcome = {400:'bad_request',404:'not_found',429:'rate_limited'}.get(code)
+            if code and code >= 500: outcome = 'server_error'
+            if isinstance(error,TimeoutError) or isinstance(getattr(error,'reason',None),TimeoutError):
+                outcome = 'timeout'
+            if outcome:
+                shared.observe_host(host,outcome,
+                    error.headers.get('Retry-After','') if getattr(error,'headers',None) else '')
         if shared and getattr(error,'code',None) in (401,429,503):
             shared.cooldown(host,retry_delay(error.headers.get('Retry-After','') if error.headers else ''))
         raise
@@ -113,6 +124,19 @@ def fallback_metadata(doi, first_error, only=None):
                 publisher = ''
             if doi_normalize(actual) != doi or not isinstance(title, str) or not title.strip():
                 raise ValueError('metadata_identity_mismatch')
+            if source == 'OpenAlex':
+                # The exact same work response includes all full-text locations.
+                # Reuse it only under this DOI AND title; conflicting metadata
+                # cannot suppress a later query for the selected primary title.
+                from candidate_cache import cache_key, publish, openalex_candidates
+                from lookup_state import configured_state
+                try:
+                    candidates = openalex_candidates(m)
+                except (ValueError,TypeError,AttributeError):
+                    candidates = None
+                if candidates is not None:
+                    publish(configured_state(), cache_key('openalex', dict(doi=doi,title=title)),
+                            doi, candidates)
             container = m.get('container') or {} if source == 'DataCite' else {}
             biblio = m.get('biblio') or {} if source == 'OpenAlex' else {}
             first = container.get('firstPage') or biblio.get('first_page') or ''
@@ -125,7 +149,7 @@ def fallback_metadata(doi, first_error, only=None):
                         page_range=str(first)+('-'+str(last) if last and last != first else ''), metadata_schema=2,
                         metadata_source=source, resource_type=kind,
                         links=[{'URL':loc['pdf_url'],'content-type':'application/pdf','source':'openalex'}
-                               for loc in (m.get('locations') or []) if source=='OpenAlex' and loc
+                               for loc in (m.get('locations') or []) if source=='OpenAlex' and isinstance(loc,dict)
                                and loc.get('is_oa') and isinstance(loc.get('pdf_url'),str)], licenses=[],
                         metadata_failures=failures)
         except Exception as error:

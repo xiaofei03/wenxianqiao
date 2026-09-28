@@ -555,7 +555,8 @@ class Window(QMainWindow):
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
-            text = ' · '.join(str(facts[k]) for k in ('stage','request_id','status','reason','seconds') if facts.get(k) is not None)
+            keys = ('stage','request_id','result','status','summary') if facts.get('summary') else ('stage','request_id','status','reason','seconds')
+            text = ' · '.join(str(facts[k]) for k in keys if facts.get(k) is not None)
             self.logs[index].append(text)
             self.logs[index] = self.logs[index][-300:]
             self.log_dirty = True

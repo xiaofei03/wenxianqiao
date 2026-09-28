@@ -258,6 +258,12 @@ class FreeSources:
                 lease, reason = admit()
                 admission_end = min(deadline, start+(8 if core_api and pdf else 5 if s2_api else 2))
                 while reason in ('shared_host_busy','core_rate_deferred') and time.monotonic() < admission_end:
+                    # If a known quota start is outside this bounded window,
+                    # polling cannot help. Yield now; never send an extra GET.
+                    delay = coordinator.scheduled_delay(coordination_host,
+                        self.config['core_api_key'] if core_api else None)
+                    if delay > admission_end-time.monotonic():
+                        break
                     time.sleep(min(.1,max(0,admission_end-time.monotonic())))
                     lease, reason = admit()
                 if reason:
@@ -372,7 +378,7 @@ class FreeSources:
                 if len(key)>2048 or any(c in key for c in '\r\n'):
                     return [],[dict(source=source,status='invalid_configuration')]
                 headers['x-api-key'] = key
-                events.append(dict(source=source,status='authenticated_api'))
+                events.append(dict(source=source,status='api_key_configured'))
         else: url = meta['url']
         result = self.fetch(source, url, headers, deadline, events)
         if not result: return candidates, events
@@ -403,6 +409,11 @@ class FreeSources:
                     events.append(dict(source=source,status='candidates',count=int(bool(pdf))))
                     return ([dict(source=source,url=pdf,version='unknown')] if pdf else []), events
                 if identity(record.get('doi')) != doi: raise ValueError('identity_mismatch')
+                if source == 'openalex':
+                    from candidate_cache import openalex_candidates
+                    candidates = openalex_candidates(record)
+                    events.append(dict(source=source,status='candidates',count=len(candidates)))
+                    return candidates, events
                 locations = (record.get('locations', []) if source == 'openalex' else
                              [record.get('best_oa_location')] + record.get('oa_locations', []))
                 for loc in locations:
@@ -423,25 +434,39 @@ class FreeSources:
     def cached_provider(self, source, meta, deadline):
         if source == 'core':
             return self.cached_core(meta,deadline)
-        key = 'candidates-v1:'+source+':'+meta['doi']
-        if source == 'semantic_scholar' and self.config.get('semantic_scholar_api_key'):
-            # An old anonymous empty response must not hide the newly authorized
-            # channel. Public results can be shared without storing the API key.
-            key = 'candidates-v2:semantic_scholar:authenticated:'+meta['doi']
-        if self.shared:
-            cached = self.shared.get(key)
+        from candidate_cache import cache_key, publish
+        keyed = source == 'semantic_scholar' and bool(self.config.get('semantic_scholar_api_key'))
+        key = cache_key(source, meta, keyed)
+        state = self.shared or (self.semantic_state if keyed else None)
+        if state is None:
+            return self.provider(source,meta,deadline)
+        def cached_result():
+            cached = state.get(key)
             if cached and cached.get('doi') == meta['doi']:
                 return cached['candidates'], [dict(source=source,status='candidate_cache_hit'),
                     dict(source=source,status='candidates',count=len(cached['candidates']))]
-        found, events = self.provider(source,meta,deadline)
-        # Cache only parsed successful responses. Authentication, throttling and
-        # network errors are never negative evidence about this paper.
-        safe = [c for c in found if c.get('pmcid') or
-                (c.get('url') and not urlparse.urlsplit(c['url']).query and
-                 not urlparse.urlsplit(c['url']).username)]
-        if self.shared and any(e.get('status')=='candidates' for e in events) and len(safe)==len(found):
-            self.shared.put(key,dict(doi=meta['doi'],candidates=safe[:64]),86400 if safe else 900)
-        return found, events
+        hit = cached_result()
+        if hit: return hit
+        # Coalesce concurrent same-paper reads across both workbenches/children.
+        # A waiter never issues a duplicate on expiry; other channels keep going.
+        token = state.claim(key,max(15,deadline-time.monotonic()+5))
+        if not token:
+            end = min(deadline,time.monotonic()+2)
+            while time.monotonic() < end:
+                time.sleep(min(.05,max(0,end-time.monotonic())))
+                hit = cached_result()
+                if hit: return hit
+            return [],[dict(source=source,status='query_in_progress')]
+        try:
+            hit = cached_result()
+            if hit: return hit
+            found, events = self.provider(source,meta,deadline)
+            # Authentication/throttling/identity errors are NOT negative results.
+            if any(e.get('status')=='candidates' for e in events):
+                publish(state,key,meta['doi'],found)
+            return found, events
+        finally:
+            state.release(token)
 
     def cached_core(self,meta,deadline):
         if not self.config.get('core_api_key'): return self.provider('core',meta,deadline)

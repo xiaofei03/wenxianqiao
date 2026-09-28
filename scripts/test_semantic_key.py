@@ -28,7 +28,7 @@ class SemanticKeyTests(unittest.TestCase):
         self.assertEqual(call.call_args.args[1]['x-api-key'],'synthetic-s2-key')
         self.assertEqual(call.call_args.kwargs['allowed_hosts'],{'api.semanticscholar.org'})
         self.assertNotIn('synthetic-s2-key',call.call_args.args[0])
-        self.assertEqual([e['status'] for e in events],['authenticated_api','received','candidates'])
+        self.assertEqual([e['status'] for e in events],['api_key_configured','received','candidates'])
         self.assertEqual(len(found),1)
         self.assertNotIn('synthetic-s2-key',json.dumps(events))
 

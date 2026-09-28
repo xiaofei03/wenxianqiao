@@ -230,7 +230,7 @@ class DesktopWorker:
         # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
-                'delay_seconds', 'inspected', 'reason', 'status', 'phase',
+                'delay_seconds', 'inspected', 'reason', 'summary', 'status', 'phase',
                 'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached',
                 'content_type', 'page_kind', 'identity_count', 'table_count', 'badge_count',
                 'host', 'storage_sent')

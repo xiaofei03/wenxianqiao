@@ -1610,7 +1610,9 @@ def process_candidates(site, ledger, candidates, end, args):
             if scheduler:
                 scheduler.remember(item['doi'], artifact)
             ledger.save(ident, artifact['status'], dict(item=item, artifact=artifact))
+            from lookup_evidence import brief
             progress('pdf_result', request_id=ident, result=artifact['status'], reason=artifact.get('reason'),
+                     summary=brief(artifact.get('diagnostics',{})),
                      metadata_seconds=artifact.get('metadata_seconds'), metadata_cached=artifact.get('metadata_cached'))
             upload_started=None
             if (allow_writes and artifact['status'] == 'ready' and args.allow_upload and not STOP.is_set()
@@ -1644,6 +1646,8 @@ def process_candidates(site, ledger, candidates, end, args):
             record['timings']=item['timings']
             ledger.save(ident,ledger.state(ident)[0],record)
             progress('item_finished', request_id=ident, timings=item['timings'],
+                     summary='排队 %.1f 秒；处理 %.1f 秒（不含排队）' % (
+                         item['timings']['queue_seconds'],time.monotonic()-started),
                      reason='发现延迟未知；排队 %.2fs；详情 %.2fs；检索 %.2fs；结果等待 %.2fs；上传 %s' % (
                          item['timings']['queue_seconds'],item['timings']['detail_seconds'],
                          item['timings'].get('lookup_seconds',0),
