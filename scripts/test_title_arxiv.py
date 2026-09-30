@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from unittest.mock import Mock, patch
 from reportlab.pdfgen import canvas
 from arxiv_identity import from_doi, matches, page_matches
@@ -138,8 +139,8 @@ class FormTests(unittest.TestCase):
     def test_form_variants_and_fail_before_post(self):
         variants=[CREATE,CREATE.replace("$('#Assist-close_at').val('", '$ ("#Assist-close_at").val("').replace("');", '");').replace('$ (','$('),
                   CREATE.replace("<input type=\"hidden\"",'<input id="Assist-close_at" value="2026-09-15 10:00:00"><input type="hidden"')]
-        with tempfile.TemporaryDirectory() as root:
-            requests=rd.Requests(Path(root),FakeSite(),'owner1',threading.Event())
+        with tempfile.TemporaryDirectory() as root, closing(rd.Requests(
+                Path(root),FakeSite(),'owner1',threading.Event())) as requests:
             for markup in variants:
                 with patch.object(requests.site,'call',side_effect=lambda p,f=None: markup if f is None else (_ for _ in ()).throw(pd.DownloadError('passed_form'))):
                     with self.assertRaisesRegex(pd.DownloadError,'passed_form'): requests.post({'reserved':0},META,SETTINGS)
