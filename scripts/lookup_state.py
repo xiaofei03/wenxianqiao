@@ -43,6 +43,8 @@ class LookupState:
                     gap REAL,healthy INTEGER,updated REAL);
                 CREATE TABLE IF NOT EXISTS host_health(host TEXT PRIMARY KEY,failures INTEGER,
                     backoffs INTEGER,updated REAL);
+                CREATE TABLE IF NOT EXISTS api_pacing(host TEXT PRIMARY KEY,gap REAL,
+                    healthy INTEGER,updated REAL);
             ''')
         os.chmod(self.path, 0o600)
 
@@ -91,6 +93,10 @@ class LookupState:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM leases WHERE expires<=?', (now,))
             db.execute('DELETE FROM hosts WHERE next<? AND cooldown<?', (now-3600,now-3600))
+            if host.startswith('s2-key:') or host == 'api.semanticscholar.org':
+                pace = db.execute('SELECT gap FROM api_pacing WHERE host=?',(host,)).fetchone()
+                if pace:
+                    gap = max(gap, min(30,pace[0]))
             row = db.execute('SELECT next,cooldown FROM hosts WHERE host=?', (host,)).fetchone()
             if row and row[1] > now:
                 return None, 'shared_host_cooldown'
@@ -122,6 +128,26 @@ class LookupState:
         now = time.time()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if host.startswith('s2-key:') or host == 'api.semanticscholar.org':
+                minimum = 2.0 if host.startswith('s2-key:') else 3.0
+                pace = db.execute('SELECT gap,healthy FROM api_pacing WHERE host=?',(host,)).fetchone()
+                gap, successes = pace or (minimum,0)
+                if outcome == 'rate_limited':
+                    gap, successes = min(30,max(minimum,gap)*2), 0
+                elif outcome in ('received','not_found'):
+                    # Late in-flight success must not undo an active cooldown.
+                    cooling = db.execute('SELECT cooldown FROM hosts WHERE host=?',(host,)).fetchone()
+                    if not cooling or cooling[0] <= now:
+                        successes += 1
+                        if successes >= 20:
+                            gap, successes = max(minimum,gap*.9), 0
+                else:
+                    successes = 0
+                db.execute('INSERT OR REPLACE INTO api_pacing VALUES(?,?,?,?)',(host,gap,successes,now))
+                # Never shorten an already reserved start or server cooldown.
+                if outcome == 'rate_limited':
+                    db.execute('UPDATE hosts SET next=MAX(next,?) WHERE host=?',(now+gap,host))
+                db.execute('DELETE FROM api_pacing WHERE updated<?',(now-30*86400,))
             row = db.execute('SELECT failures,backoffs,updated FROM host_health WHERE host=?', (host,)).fetchone()
             healthy = outcome in ('received','not_found','bad_request')
             if healthy and row is None:
@@ -154,6 +180,20 @@ class LookupState:
     def release(self, token):
         with self.connect() as db:
             db.execute('DELETE FROM leases WHERE token=?', (token,))
+
+    def scheduled_delay(self, host, core_key=None):
+        """Known not-before time only, not a guess about in-flight completion.
+
+        Read-only hint: callers still use atomic admit() before every request.
+        Never reserve/bypass a slot or shorten a server's cooldown here.
+        """
+        with self.connect() as db:
+            if core_key is not None:
+                row = db.execute('SELECT next,cooldown FROM core_policy WHERE scope=?',
+                                 ('core:'+self.key(core_key),)).fetchone()
+            else:
+                row = db.execute('SELECT next,cooldown FROM hosts WHERE host=?',(host,)).fetchone()
+        return max(0,max(row)-time.time()) if row else 0
 
     def claim(self, name, seconds=15):
         """Single-flight owner for a public candidate lookup, with crash expiry."""

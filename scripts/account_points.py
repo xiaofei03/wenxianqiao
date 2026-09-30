@@ -74,13 +74,13 @@ class AccountPoints:
 
     def tick(self, site, emit, busy=False):
         now = time.monotonic()
-        interval = 30 if busy else 5
+        interval = 120 if busy else 60
         if now >= self.next_balance and now-self.last_balance >= interval:
-            self.next_balance = now + 5
+            self.next_balance = now + interval
             try:
                 emit('points', field='current', value=balance(site.call('/assist/create')), ok=True)
                 self.last_balance = time.monotonic()
-                self.next_balance = time.monotonic() + 5
+                self.next_balance = time.monotonic() + interval
             except Exception as exc:
                 if isinstance(exc, Halt) and 'login' in str(exc):
                     raise

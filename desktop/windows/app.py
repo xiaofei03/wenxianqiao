@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
+import uuid
 
 SOURCE = Path(__file__).resolve().parents[2]
 if not getattr(sys, 'frozen', False):
@@ -18,7 +20,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
     QScrollArea)
 
-VERSION = '0.3.0-preview2'
+VERSION = '0.3.1'
+ENGINE_VERSION = '0.2.26'
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
 STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
@@ -114,6 +117,8 @@ class Window(QMainWindow):
         self.configured = False
         self.closing = False
         self.finished = not launch
+        self.saw_idle = False
+        self.engine_exit_code = None
         self.buffer = b''
         self.restoring_session = False
         self.password_retry_used = False
@@ -122,6 +127,9 @@ class Window(QMainWindow):
         self.logs = [[], []]
         self.log_dirty = False
         self.rendered_logs = [None, None]
+        self.title_request_id = ''
+        self.title_searching = False
+        self.pending_view = None
         self.prefs_path = self.root/'windows-preferences.json'
         self.vault_path = self.root/'windows-credentials.dpapi'
         try:
@@ -219,6 +227,10 @@ class Window(QMainWindow):
         left.addWidget(button('求助工作台',lambda:self.navigate(1)))
         left.addWidget(button('配置渠道与连接',lambda:self.navigate(2)))
         left.addStretch()
+        self.version_label = QLabel(f'v{VERSION} · 引擎 {ENGINE_VERSION}')
+        self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.version_label.setToolTip('当前运行版本，不代表已联网检查更新。')
+        left.addWidget(self.version_label)
         side_scroll = QScrollArea()
         side_scroll.setMinimumWidth(270)
         side_scroll.setWidgetResizable(True)
@@ -312,6 +324,29 @@ class Window(QMainWindow):
         layout.addWidget(button('核实待确认上传',lambda:self.send({'action':'reconcile'},normal=True)))
 
     def build_request(self, layout):
+        self.title_query = QLineEdit()
+        self.title_query.setMaxLength(300)
+        self.title_query.setPlaceholderText('输入论文题名，选择结果后添加 DOI')
+        self.title_query.setAccessibleName('论文题名检索')
+        self.title_search_button = button('检索题名', self.search_titles)
+        self.title_query.returnPressed.connect(self.search_titles)
+        layout.addWidget(row(self.title_query, self.title_search_button))
+        self.title_panel = QWidget()
+        titles = QVBoxLayout(self.title_panel)
+        titles.setContentsMargins(0, 0, 0, 0)
+        self.title_status = QLabel()
+        self.title_status.setWordWrap(True)
+        titles.addWidget(self.title_status)
+        self.title_table, self.title_model = self.table([('title','论文'),('authors','作者'),('year','年份')])
+        self.title_table.setMinimumHeight(100)
+        self.title_table.setMaximumHeight(165)
+        self.title_table.setColumnWidth(1,160)
+        self.title_table.setColumnWidth(2,60)
+        self.title_table.doubleClicked.connect(lambda _:self.add_selected_title())
+        titles.addWidget(self.title_table)
+        titles.addWidget(row(button('添加选中文献 DOI',self.add_selected_title),button('收起结果',self.title_panel.hide)))
+        self.title_panel.hide()
+        layout.addWidget(self.title_panel)
         upper = QWidget()
         grid = QHBoxLayout(upper)
         grid.setContentsMargins(0,0,0,0)
@@ -322,7 +357,7 @@ class Window(QMainWindow):
         self.dois.setPlaceholderText('每行一个 DOI 或 doi.org 链接\n先查免费全文，只对缺失全文求助。')
         self.dois.setMaximumHeight(130)
         self.dois.setMinimumHeight(100)
-        self.dois.textChanged.connect(lambda:self.doi_count.setText(f'论文 DOI · {len(self.dois.toPlainText().splitlines())} / 30 篇'))
+        self.dois.textChanged.connect(lambda:self.doi_count.setText(f'论文 DOI · {len(self.doi_tokens())} / 30 篇'))
         input_box.addWidget(self.dois)
         grid.addLayout(input_box,1)
         target_box = QVBoxLayout()
@@ -496,7 +531,29 @@ class Window(QMainWindow):
 
     def handle_event(self, event):
         kind = event['type']
-        if kind == 'idle':
+        if kind == 'title_results':
+            if event.get('request_id') != self.title_request_id:
+                return
+            self.title_searching = False
+            self.title_search_button.setEnabled(True)
+            self.title_search_button.setText('检索题名')
+            error = event.get('error')
+            if error:
+                message = {'invalid_title_query':'请输入 3–300 字的论文题名。',
+                           'title_search_busy':'题名检索正在处理或冷却中，请稍后再试。'}.get(error,
+                           '题名检索未完成，可稍后重试；下载队列不受影响。')
+            else:
+                results = event.get('results',[])[:15]
+                self.title_model.replace(results)
+                message = (f'找到 {len(results)} 篇；请核对作者、年份与版本后添加。' if results else
+                           '未找到含 DOI 的结果，可缩短题名或直接输入 DOI。')
+                unavailable = sum(p.get('status') != 'ok' for p in event.get('providers',[]))
+                if unavailable:
+                    message += f' {unavailable} 个来源暂未完成。'
+            self.title_status.setText(message)
+            self.title_panel.show()
+        elif kind == 'idle':
+            self.saw_idle = True
             self.idle = True
             if self.queued_restore:
                 self.queued_restore = False
@@ -531,6 +588,10 @@ class Window(QMainWindow):
         elif kind == 'snapshot':
             self.help_model.replace(event.get('jobs',[]))
         elif kind == 'library_tasks':
+            if self.pending_view is not None:
+                if (event.get('filter'),event.get('page',0)) != self.pending_view:
+                    return
+                self.pending_view = None
             self.task_model.replace(event.get('tasks',[]))
             self.page_number = event.get('page',0)
             self.count.setText(f"{event.get('filtered_total',0)} 条 · 第 {self.page_number+1} 页")
@@ -555,7 +616,8 @@ class Window(QMainWindow):
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
-            text = ' · '.join(str(facts[k]) for k in ('stage','request_id','status','reason','seconds') if facts.get(k) is not None)
+            keys = ('stage','request_id','result','status','summary') if facts.get('summary') else ('stage','request_id','status','reason','seconds')
+            text = ' · '.join(str(facts[k]) for k in keys if facts.get(k) is not None)
             self.logs[index].append(text)
             self.logs[index] = self.logs[index][-300:]
             self.log_dirty = True
@@ -646,6 +708,58 @@ class Window(QMainWindow):
         if path:
             self.destination.setText(path)
 
+    @staticmethod
+    def normalize_doi(value):
+        return re.sub(r'^https?://(?:dx\.)?doi\.org/', '', value.strip().lower())
+
+    def doi_tokens(self):
+        return {self.normalize_doi(x) for x in re.split(r'[\s,;，；]+',self.dois.toPlainText()) if x}
+
+    def search_titles(self):
+        query = self.title_query.text().strip()
+        if self.title_searching:
+            return
+        self.title_panel.show()
+        if not 3 <= len(query) <= 300:
+            self.title_status.setText('请输入 3–300 字的论文题名。')
+            return
+        ident = uuid.uuid4().hex
+        self.title_request_id = ident
+        self.title_model.replace([])
+        if not self.send(dict(action='title_search', request_id=ident, query=query)):
+            self.title_request_id = ''
+            self.title_status.setText('后台未连接，请等待启动完成。')
+            return
+        self.title_searching = True
+        self.title_search_button.setEnabled(False)
+        self.title_search_button.setText('正在检索…')
+        self.title_status.setText('正在检索题名，不影响已排队的下载。')
+        QTimer.singleShot(14000,lambda:self.title_timeout(ident))
+
+    def title_timeout(self, ident):
+        if self.title_searching and self.title_request_id == ident:
+            self.title_searching = False
+            self.title_request_id = ''
+            self.title_search_button.setEnabled(True)
+            self.title_search_button.setText('检索题名')
+            self.title_status.setText('题名检索超时，可重试；下载队列不受影响。')
+
+    def add_selected_title(self):
+        indexes = self.title_table.selectionModel().selectedRows()
+        if not indexes:
+            self.title_status.setText('请先选中一篇检索结果。')
+            return
+        doi = self.normalize_doi(self.title_model.rows[indexes[0].row()].get('doi',''))
+        if not re.fullmatch(r'10\.\d{4,9}/\S+',doi):
+            self.title_status.setText('该结果没有有效 DOI，未添加。')
+        elif doi in self.doi_tokens():
+            self.title_status.setText('该 DOI 已在输入框中。')
+        elif len(self.doi_tokens()) >= 30:
+            self.title_status.setText('本批最多 30 篇，请先提交当前 DOI。')
+        else:
+            self.dois.appendPlainText(doi)
+            self.title_status.setText('已添加到 DOI 框；可继续搜索，最后点击“加入检索队列”。')
+
     def target_changed(self):
         if not hasattr(self,'local_target'):
             return
@@ -671,10 +785,13 @@ class Window(QMainWindow):
 
     def filter_changed(self):
         self.page_number = 0
+        self.pending_view = (self.filters.currentData(),0)
         self.send(dict(action='library_view',filter=self.filters.currentData(),page=0))
 
     def turn_page(self, delta):
-        self.send(dict(action='library_view',filter=self.filters.currentData(),page=max(0,self.page_number+delta)))
+        page = max(0,self.page_number+delta)
+        self.pending_view = (self.filters.currentData(),page)
+        self.send(dict(action='library_view',filter=self.filters.currentData(),page=page))
 
     def selected_task(self):
         indexes = self.task_table.selectionModel().selectedRows()
@@ -711,6 +828,7 @@ class Window(QMainWindow):
 
     def engine_finished(self, code, _status):
         self.finished = True
+        self.engine_exit_code = code
         if self.closing:
             self.close()
         else:
@@ -790,8 +908,23 @@ def main():
             window.close()
         QTimer.singleShot(200,capture)
     if args.smoke:
-        QTimer.singleShot(1600,window.close)
-    return app.exec()
+        started = time.monotonic()
+        smoke_timer = QTimer(window)
+        def smoke_check():
+            if window.saw_idle or window.finished or time.monotonic()-started > 20:
+                smoke_timer.stop()
+                window.close()
+        smoke_timer.timeout.connect(smoke_check)
+        smoke_timer.start(100)
+    result = app.exec()
+    if args.smoke:
+        checks = dict(engine_ready=window.saw_idle,engine_clean_exit=window.engine_exit_code == 0,
+                      no_auto_help=not window.logged_in,version_visible=VERSION in window.version_label.text())
+        save_private_json(args.data_dir/'gui-smoke-report.json',dict(version=VERSION,engine_version=ENGINE_VERSION,
+            checks=checks,seconds=round(time.monotonic()-started,3)))
+        if not all(checks.values()):
+            return 3
+    return result
 
 
 if __name__ == '__main__':

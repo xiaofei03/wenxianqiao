@@ -4,28 +4,28 @@
 Windows 使用独立 Qt 界面，沿用共享检索引擎。首次使用须自行配置和登录；
 仓库和安装包不包含真实账号、API key、登录会话、论文或任务库。
 
-## macOS 0.2.23（构建 48）
+## macOS 0.2.26（构建 51）
 
-本次同步共享引擎及原生 SwiftUI 客户端。优化同一论文重复候选 PDF 的解析开销，
-修正 Unicode 引用分隔符的 DOI 精确识别；保留文件身份、可读性、许可核验及请求限额。
+本次同步共享引擎及原生 SwiftUI 客户端。复用 OpenAlex 书目中的全文候选，
+合并重复查询，按 Semantic Scholar 限流结果动态退避；保留文件身份、可读性、许可核验及请求限额。
 不把局部 CPU 改善等同于整体下载翻倍，也不保证每篇论文可获取全文。
 
 Apple Silicon、macOS 14 及以上；当前为 ad-hoc 签名，尚未公证。
-本次已完成 547 项 Python 回归、10 项打包引擎检查及 30 个离屏界面场景。
+已完成 591 项 Python 回归、10 项 macOS 打包引擎检查及 33 个 macOS 离屏界面场景。
 构建说明见 [macOS 文档](desktop/README.md)。源码推送不代表 GitHub Release 已上传安装包。
 安装后用户自行配置账号及渠道，打开程序不自动启动新的应助上传轮次。
 
 ## Windows 安装包
 
-本仓库的 Windows 云构建生成 `Wenxianqiao-0.3.0-preview2-windows-x64-Setup.exe`。
+本仓库的 Windows 云构建生成 `Wenxianqiao-0.3.1-windows-x64-Setup.exe`。
 普通用户双击 Setup，选择可写安装路径并完成向导，不需要 Python 或 CMD。
 有 D 盘时建议 D:\Apps\Wenxianqiao；没有 D 盘也能选择其他位置。
 程序安装目录和本机账号/任务数据分离，卸载保留用户数据。
 
-已完成原生 Windows 构建及离线安装验收。
-请从 [Releases](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.3.0-preview2)
-下载真正的安装 EXE；也可从 Actions 对应运行的 `Windows-Setup` 工件下载。
-详见 [测试记录与SHA256](docs/windows-preview2-validation.md)。
+只有成功完成原生构建及安装验收后才交付 EXE；可从 Actions 对应成功运行的
+`Windows-Setup` 工件下载，不要使用失败作业的中间文件。
+包含共享引擎 0.2.26、题名检索和侧栏版本标识；Mac 安装和任务数据不变。
+历史版本记录见 [preview2 验收](docs/windows-preview2-validation.md)，不代表新版本验收结果。
 源码 ZIP、BUILD.cmd 和 installer.iss 均不是可直接安装的软件。
 目标 Windows 11 x64；云端自动检查不能代替真实科研通账号及 Zotero 安装的端到端验收。
 当前未进行商业代码签名，不要为了安装而关闭 Windows 安全功能。

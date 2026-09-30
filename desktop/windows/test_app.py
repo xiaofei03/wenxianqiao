@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QProcess
-from app import Window, Records
+from app import Window, Records, VERSION, ENGINE_VERSION
 
 QT = QApplication.instance() or QApplication([])
 
@@ -86,6 +86,64 @@ class UITests(unittest.TestCase):
         self.assertTrue(self.window.toolbar.isVisible())
         self.window.toggle_sidebar()
         self.assertTrue(self.window.sidebar.isVisible())
+
+    def test_version_is_visible_and_matches_installer(self):
+        import build
+        self.assertEqual(VERSION,build.VERSION)
+        self.assertIn(VERSION,self.window.version_label.text())
+        self.assertIn(ENGINE_VERSION,self.window.version_label.text())
+
+    def test_title_search_deduplicates_clicks_and_ignores_stale_reply(self):
+        self.window.title_query.setText('A synthetic title')
+        self.window.search_titles()
+        ident = self.window.title_request_id
+        self.assertTrue(self.window.title_searching)
+        self.assertEqual(self.window.send.call_args.args[0]['action'],'title_search')
+        self.window.send.reset_mock()
+        self.window.search_titles()
+        self.window.send.assert_not_called()
+        self.window.handle_event(dict(type='title_results',request_id='stale',results=[]))
+        self.assertTrue(self.window.title_searching)
+        self.window.handle_event(dict(type='title_results',request_id=ident,
+            results=[dict(doi='10.1234/TEST',title='A synthetic title',authors='A',year='2026')],providers=[]))
+        self.assertFalse(self.window.title_searching)
+        self.window.title_table.selectRow(0)
+        self.window.add_selected_title()
+        self.assertEqual(self.window.dois.toPlainText(),'10.1234/test')
+        self.window.send.assert_not_called()
+
+    def test_title_doi_duplicate_and_batch_cap(self):
+        self.window.title_model.replace([dict(doi='10.1234/TEST')])
+        self.window.title_table.selectRow(0)
+        self.window.dois.setPlainText('https://doi.org/10.1234/test')
+        self.window.add_selected_title()
+        self.assertEqual(len(self.window.doi_tokens()),1)
+        self.window.dois.setPlainText('\n'.join(f'10.1234/{i}' for i in range(30)))
+        self.window.add_selected_title()
+        self.assertEqual(len(self.window.doi_tokens()),30)
+        self.assertNotIn('10.1234/test',self.window.doi_tokens())
+
+    def test_title_timeout_restores_search_and_rejects_late_results(self):
+        self.window.title_query.setText('A title')
+        self.window.search_titles()
+        ident = self.window.title_request_id
+        self.window.title_timeout(ident)
+        self.assertFalse(self.window.title_searching)
+        self.assertTrue(self.window.title_search_button.isEnabled())
+        self.window.handle_event(dict(type='title_results',request_id=ident,results=[dict(doi='10.1234/test')]))
+        self.assertEqual(self.window.title_model.rowCount(),0)
+
+    def test_log_prefers_chinese_summary(self):
+        self.window.handle_event(dict(type='log',event=dict(stage='pdf_result',summary='渠道暂时冷却',reason='raw_evidence')))
+        self.assertIn('渠道暂时冷却',self.window.logs[0][-1])
+        self.assertNotIn('raw_evidence',self.window.logs[0][-1])
+
+    def test_filter_ignores_stale_snapshot(self):
+        self.window.filters.setCurrentIndex(1)
+        self.window.handle_event(dict(type='library_tasks',filter='all',page=0,tasks=[dict(title='stale')]))
+        self.assertEqual(self.window.task_model.rowCount(),0)
+        self.window.handle_event(dict(type='library_tasks',filter='missing_pdf',page=0,tasks=[dict(title='current')]))
+        self.assertEqual(self.window.task_model.rows[0]['title'],'current')
 
 
 if __name__ == '__main__':

@@ -81,7 +81,7 @@ def run(output, engine=None):
     command = [str(engine)] if engine else [sys.executable,str(ROOT/'scripts/desktop_worker.py')]
     root = output/'engine-data'
     env = dict(os.environ,PYTHONUTF8='1')
-    for key in ('SCANSCI_EMAIL','OPENALEX_API_KEY','ELSEVIER_API_KEY','CORE_API_KEY','BOOKBRIDGE_LOOKUP_STATE'):
+    for key in ('SCANSCI_EMAIL','OPENALEX_API_KEY','ELSEVIER_API_KEY','CORE_API_KEY','SEMANTIC_SCHOLAR_API_KEY','BOOKBRIDGE_LOOKUP_STATE'):
         env.pop(key,None)
     started = time.perf_counter()
     child = subprocess.Popen(command+['--data-dir',str(root)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,

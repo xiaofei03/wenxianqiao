@@ -72,6 +72,18 @@ class TasksTests(unittest.TestCase):
         task.update(metadata=META,state=state,title=META['title'])
         self.q.store.save(task)
         return task
+    def test_retry_routes_preserve_authority_and_receipts(self):
+        task=self.seed('review')
+        for pdf,request,state in [('', '', 'queued'),('', 'REQ123','waiting'),('fixture.pdf','REQ123','importing')]:
+            task.update(state='review',pdf=pdf,request_id=request,reserved=32,reason='request_post_uncertain')
+            self.q.store.save(task)
+            self.q.retry(task['id'],'owner1')
+            result=self.job()
+            self.assertEqual(result['state'],state); self.assertEqual(result['reserved'],32)
+            self.assertEqual(result['settings'],task['settings']); self.assertEqual(result['paid'],task['paid'])
+        task.update(state='review',pdf='',request_id='',paid=False)
+        self.q.store.save(task); self.q.retry(task['id'],'owner1')
+        self.assertFalse(self.job()['paid']); self.assertEqual(self.job()['state'],'queued')
     def tick(self, seconds=1):
         self.clock += seconds
         self.q.tick(self.site,'owner1')

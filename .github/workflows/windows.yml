@@ -32,6 +32,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s desktop/windows -p "test_*.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_api_efficiency.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_title_arxiv.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_upload_destination.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build frozen app and Setup EXE
         run: python desktop/windows/build.py --output-root _work/windows-build
       - name: Verify install upgrade launch and uninstall

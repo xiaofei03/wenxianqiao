@@ -37,6 +37,8 @@ def run(build_root, output):
     assert app.is_file() and (target/'engine/helper-engine.exe').is_file()
     checks['install_to_unicode_selected_path'] = True
     execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45)
+    gui = json.loads((data/'installed-smoke/gui-smoke-report.json').read_text(encoding='utf-8'))
+    assert all(gui['checks'].values()) and gui['version'] == '0.3.1' and gui['engine_version'] == '0.2.26'
     checks['installed_gui_and_engine_start_exit'] = True
     execute([sys.executable, Path(__file__).with_name('smoke.py'), '--engine',
              target/'engine/helper-engine.exe', '--output', data/'installed-protocol'], timeout=90)
@@ -44,9 +46,27 @@ def run(build_root, output):
     execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45)
     assert len(list((output/'screens').glob('*.png'))) == 4
     checks['native_gui_rendered'] = True
+    # Exercise installer guards with the same named mutex as a running app.
+    import win32event, win32api
+    held = win32event.CreateMutex(None, False, 'Local\\Wenxianqiao.Desktop')
+    try:
+        blocked = subprocess.run(install+[f'/LOG={output / "running-upgrade.log"}'],timeout=30)
+        assert blocked.returncode != 0, 'upgrade_during_active_application_not_blocked'
+        checks['running_upgrade_blocked_without_kill'] = True
+    finally:
+        win32api.CloseHandle(held)
+    user_note = target/'synthetic-user-note.txt'
+    user_note.write_text('not-owned-by-installer',encoding='utf-8')
     execute(install+[f'/LOG={output / "upgrade.log"}'])
     assert marker.read_text(encoding='utf-8') == 'offline-retention-probe'
+    assert user_note.read_text(encoding='utf-8') == 'not-owned-by-installer'
     checks['upgrade_keeps_external_data'] = True
+    # Inventory only this disposable test installation before its uninstall.
+    paths = [p for p in target.rglob('*') if p.is_file() and p != user_note]
+    inventory = dict(reason='Uninstall freshly created synthetic CI installation only',
+                     paths=[str(p) for p in paths],count=len(paths),bytes=sum(p.stat().st_size for p in paths))
+    (output/'uninstall-inventory.json').write_text(json.dumps(inventory,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(json.dumps(inventory,ensure_ascii=True),flush=True)
     execute([target/'unins000.exe', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
              f'/LOG={output / "uninstall.log"}'])
     for _ in range(50):
@@ -55,7 +75,9 @@ def run(build_root, output):
         time.sleep(.1)
     assert not app.exists()
     assert marker.read_text(encoding='utf-8') == 'offline-retention-probe'
+    assert user_note.read_text(encoding='utf-8') == 'not-owned-by-installer'
     checks['uninstall_keeps_external_data'] = True
+    checks['uninstall_keeps_unmanaged_file'] = True
     with setup.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     report = dict(platform=sys.platform, windows_native=True, checks=checks,

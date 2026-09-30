@@ -71,6 +71,10 @@ class DesktopWorker:
         self.mcp_enabled = False
         self.mcp_request_settings = None
         self.library_retry_at = 0
+        self.title_lock = threading.Lock()
+        self.title_next = 0
+        self.title_thread = None
+        self.title_cache = {}
 
     def library_engine(self):
         if self.library is None:
@@ -226,9 +230,10 @@ class DesktopWorker:
         # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
                 'queue_inclusive_seconds', 'attempt', 'route', 'method',
-                'delay_seconds', 'inspected', 'reason', 'status', 'phase',
+                'delay_seconds', 'inspected', 'reason', 'summary', 'status', 'phase',
                 'http_status', 'response_code', 'response_bytes', 'metadata_seconds', 'metadata_cached',
-                'content_type', 'page_kind', 'identity_count', 'table_count', 'badge_count')
+                'content_type', 'page_kind', 'identity_count', 'table_count', 'badge_count',
+                'host', 'storage_sent')
         clean = {k: v for k, v in event.items() if k in keys and isinstance(v, (str, int, float, bool))}
         self.emit('log', event=clean)
         try:
@@ -239,7 +244,7 @@ class DesktopWorker:
                 stream.write(json.dumps(clean, ensure_ascii=False) + '\n')
         except OSError:
             pass
-        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_quarantined', 'detail_isolated', 'detail_deferred', 'detail_readback_deferred'):
+        if event.get('stage') in ('pdf_result', 'upload_acknowledged', 'item_finished', 'upload_readback', 'storage_response_uncertain', 'upload_destination_blocked', 'upload_quarantined', 'detail_isolated', 'detail_deferred', 'detail_readback_deferred'):
             self.snapshot()
 
     def snapshot(self):
@@ -252,9 +257,14 @@ class DesktopWorker:
             item = record.get('item', record)
             observation = record.get('remote_observation', {})
             artifact = record.get('artifact', {})
-            jobs.append(dict(id=ident, state=state, title=str(item.get('title', ''))[:180],
+            diagnostic = record.get('upload_diagnostic', {})
+            blocked = (state in ('posting_uncertain', 'upload_quarantined') and
+                       diagnostic.get('phase') == 'storage_destination' and
+                       diagnostic.get('storage_sent') is False and diagnostic.get('response_code') == 0)
+            reason = ('upload_destination_' + diagnostic.get('reason', 'invalid_url')) if blocked else str(artifact.get('reason', ''))
+            jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else state, title=str(item.get('title', ''))[:180],
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
-                             reason=str(artifact.get('reason', ''))[:1200]))
+                             reason=reason[:1200]))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
@@ -402,7 +412,7 @@ class DesktopWorker:
             return
         if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
             try:
-                self.points.tick(self.site, self.emit, busy=self.busy.is_set())
+                self.points.tick(self.site, self.emit, busy=self.busy.is_set() or bool(self.library and self.library.futures))
             except bot.Halt:
                 self.session_expired = True
                 self.emit('session_expired')
@@ -462,7 +472,7 @@ class DesktopWorker:
             lookup_workers=3, lookup_seconds=25, continue_uncertain=True, isolate_detail_errors=True,
             isolate_missing_detail_ids=True,
             unverified_sharing=command.get('unverified_sharing') is True,
-            upload_host=['ables1.oss-cn-shanghai.aliyuncs.com'])
+            upload_host=sorted(bot.APPROVED_UPLOAD_HOSTS))
         scheduler = Scheduler(self.site, self.ledger, live)
         self.run_scheduler = scheduler
         args.scheduler = scheduler
@@ -666,6 +676,9 @@ class DesktopWorker:
         if not isinstance(command, dict):
             self.emit('error', reason='invalid_command')
             return
+        if command.get('action') == 'title_search':
+            self.search_titles(command)
+            return
         if command.get('action') == 'library_view' and self.library is not None:
             try:
                 if self.library.cached_view(self.owner or 'local',command.get('filter','all'),command.get('page',0)):
@@ -724,6 +737,40 @@ class DesktopWorker:
         self.busy.set()
         self.commands.put_nowait(command)
 
+    def search_titles(self, command):
+        from title_search import query_text
+        ident = command.get('request_id', '')
+        if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z0-9-]{1,64}', ident):
+            return
+        def reply(**data):
+            self.emit('title_results', scope='request', request_id=ident, **data)
+        try:
+            query = query_text(command.get('query'))
+        except ValueError:
+            reply(error='invalid_title_query'); return
+        cached = self.title_cache.get(query.casefold())
+        if cached and time.monotonic()-cached[0] < 300:
+            reply(**cached[1], cached=True); return
+        if self.closing.is_set() or time.monotonic() < self.title_next or not self.title_lock.acquire(blocking=False):
+            reply(error='title_search_busy'); return
+        self.title_next = time.monotonic()+3
+        def run():
+            try:
+                root = self.root/'title-search'
+                root.mkdir(exist_ok=True,mode=0o700)
+                result = personal_download.lookup(root, query, self.closing, seconds=12, mode='title-search')
+                if result.get('results') and all(p.get('status')=='ok' for p in result.get('providers',[])):
+                    if len(self.title_cache)>=32:
+                        self.title_cache.pop(next(iter(self.title_cache)))
+                    self.title_cache[query.casefold()] = (time.monotonic(), result)
+                reply(**result)
+            except Exception:
+                if not self.closing.is_set(): reply(error='title_search_failed')
+            finally:
+                self.title_lock.release()
+        self.title_thread = threading.Thread(target=run,daemon=True)
+        self.title_thread.start()
+
     def serve(self):
         bot.log_event = self.log
         bot.TRACE_FILE = None
@@ -762,6 +809,9 @@ class DesktopWorker:
                         self.close_account()
                         self.status('signed_out', 'login_required')
         finally:
+            self.closing.set()
+            if self.title_thread:
+                self.title_thread.join(timeout=2.5)
             self.mcp_enabled = False
             if self.library:
                 self.library.close()
@@ -785,6 +835,9 @@ def main():
         return personal_download.cli(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'metadata-resolve':
         return personal_download.cli(sys.argv[2:], metadata_only=True)
+    if len(sys.argv) > 1 and sys.argv[1] == 'title-search':
+        import title_search
+        return title_search.cli(sys.argv[2:])
     if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
         print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
         return 2
