@@ -1,0 +1,69 @@
+name: Verify Windows native font rendering
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: windows
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: desktop/windows/requirements.txt
+      - run: python -m pip install -r desktop/windows/requirements.txt
+      - name: Compare native and offscreen font databases
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+          code = '''
+          import json
+          from PySide6.QtWidgets import QApplication
+          from PySide6.QtGui import QFontDatabase, QFont, QRawFont
+          app = QApplication([])
+          names = QFontDatabase.families()
+          output = {'font_count':len(names),'samples':[]}
+          for name in ['Microsoft YaHei UI','Microsoft YaHei','SimSun','Segoe UI']:
+              font = QRawFont.fromFont(QFont(name,13))
+              output['samples'].append({'requested':name,'resolved':font.familyName(),
+                  'latin':font.supportsCharacter(ord('A')),'han':font.supportsCharacter(0x6587)})
+          print(json.dumps(output))
+          '''
+          for platform in ('offscreen','windows'):
+              result = subprocess.run([sys.executable,'-c',code],env=dict(os.environ,QT_QPA_PLATFORM=platform),
+                  capture_output=True,text=True,timeout=30,check=True)
+              print(platform,result.stdout)
+      - name: Download original verified installer
+        run: gh run download 36718083031 --name Windows-Setup --dir _work/render-check-artifact
+      - name: Validate installer identity
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+          files = list(Path('_work/render-check-artifact').rglob('*-Setup.exe'))
+          assert len(files) == 1
+          with files[0].open('rb') as stream:
+              assert hashlib.file_digest(stream,'sha256').hexdigest() == '035ca26bbd7c3ad50ec210e90c0cdffa31081929ad65f033e9bfb0e41469f6d2'
+      - name: Exercise original installed binary with native Windows rendering
+        run: python desktop/windows/installer_smoke.py --build-root _work/render-check-artifact/windows-build --output _work/native-render-acceptance
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Windows-native-rendering
+          path: |
+            _work/native-render-acceptance/report.json
+            _work/native-render-acceptance/screens/*.png
+          retention-days: 14
+          if-no-files-found: ignore
