@@ -35,16 +35,21 @@ jobs:
           app = QApplication([])
           names = QFontDatabase.families()
           output = {'font_count':len(names),'samples':[]}
-          for name in ['Microsoft YaHei UI','Microsoft YaHei','SimSun','Segoe UI']:
+          for name in (['Microsoft YaHei UI','Microsoft YaHei','SimSun','Segoe UI'] if names else []):
               font = QRawFont.fromFont(QFont(name,13))
               output['samples'].append({'requested':name,'resolved':font.familyName(),
-                  'latin':font.supportsCharacter(ord('A')),'han':font.supportsCharacter(0x6587)})
+                  'latin':font.isValid() and font.supportsCharacter(ord('A')),
+                  'han':font.isValid() and font.supportsCharacter(0x6587)})
           print(json.dumps(output))
           '''
           for platform in ('offscreen','windows'):
               result = subprocess.run([sys.executable,'-c',code],env=dict(os.environ,QT_QPA_PLATFORM=platform),
-                  capture_output=True,text=True,timeout=30,check=True)
-              print(platform,result.stdout)
+                  capture_output=True,text=True,timeout=30)
+              print(platform,result.returncode,result.stdout,result.stderr)
+              if platform == 'windows':
+                  assert result.returncode == 0
+                  probe = json.loads(result.stdout)
+                  assert probe['font_count'] > 0 and any(row['latin'] and row['han'] for row in probe['samples'])
       - name: Download original verified installer
         run: gh run download 36718083031 --name Windows-Setup --dir _work/render-check-artifact
       - name: Validate installer identity
