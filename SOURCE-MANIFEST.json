@@ -24,7 +24,7 @@
   "desktop/windows/app.py": "7d470ec1f1520f02992e3c64134685d481c0d01a64cb3c68ba03adb595918e53",
   "desktop/windows/build.py": "0a2974a639679f16aa19f6b30ee8836dfa975cfa58f796e5827eed7175b728a6",
   "desktop/windows/installer.iss": "6a9e4c055113b18346a1e6bdd2c5019b15f7fa0e512d3ae13fa750b8848b1d04",
-  "desktop/windows/installer_smoke.py": "244273b21df26db8b0afa9422f4da67e4d6447cec1cc977981eae08eec9f9015",
+  "desktop/windows/installer_smoke.py": "679272e811970c1d05ad072585b49646de24971c85e9805ba71ed12699ef60cb",
   "desktop/windows/publish_verified.py": "51da5bd3df1973059d90f65197bb9227406967b8dad98d2c6abbecbb66d6f7ec",
   "desktop/windows/requirements.txt": "9c2f188d19a6a7c24b7a9d7c0bc4334ebde8fad72cb69ff8ad77174685916f7f",
   "desktop/windows/smoke.py": "72c71247a9cc2004ee3fcf59d92ed57ebc94f884a488f52c74f8e0cb068965d5",

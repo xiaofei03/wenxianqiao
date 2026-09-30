@@ -9,8 +9,8 @@ import sys
 import time
 
 
-def execute(command, timeout=120):
-    result = subprocess.run([str(x) for x in command], timeout=timeout)
+def execute(command, timeout=120, env=None):
+    result = subprocess.run([str(x) for x in command], timeout=timeout, env=env)
     if result.returncode != 0:
         raise RuntimeError(f'acceptance_command_failed:{Path(command[0]).name}:{result.returncode}')
 
@@ -36,14 +36,17 @@ def run(build_root, output):
     app = target/'Wenxianqiao.exe'
     assert app.is_file() and (target/'engine/helper-engine.exe').is_file()
     checks['install_to_unicode_selected_path'] = True
-    execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45)
+    # Qt offscreen has no system font database on this Windows runner. Validate
+    # the installed app using its real Windows backend, also for screenshots.
+    gui_env = dict(os.environ, QT_QPA_PLATFORM='windows')
+    execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45, env=gui_env)
     gui = json.loads((data/'installed-smoke/gui-smoke-report.json').read_text(encoding='utf-8'))
     assert all(gui['checks'].values()) and gui['version'] == '0.3.1' and gui['engine_version'] == '0.2.26'
     checks['installed_gui_and_engine_start_exit'] = True
     execute([sys.executable, Path(__file__).with_name('smoke.py'), '--engine',
              target/'engine/helper-engine.exe', '--output', data/'installed-protocol'], timeout=90)
     checks['installed_engine_native_protocol'] = True
-    execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45)
+    execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45, env=gui_env)
     assert len(list((output/'screens').glob('*.png'))) == 4
     checks['native_gui_rendered'] = True
     # Exercise installer guards with the same named mutex as a running app.
