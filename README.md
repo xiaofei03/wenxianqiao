@@ -25,7 +25,9 @@ Apple Silicon、macOS 14 及以上；当前为 ad-hoc 签名，尚未公证。
 只有成功完成原生构建及安装验收后才交付 EXE；可从 Actions 对应成功运行的
 `Windows-Setup` 工件下载，不要使用失败作业的中间文件。
 包含共享引擎 0.2.26、题名检索和侧栏版本标识；Mac 安装和任务数据不变。
-历史版本记录见 [preview2 验收](docs/windows-preview2-validation.md)，不代表新版本验收结果。
+0.3.1 已通过原生 Windows 安装、启动、覆盖安装、卸载及数据保留检查，
+文件哈希与验收边界见 [0.3.1 验收](docs/windows-031-validation.md)。
+历史版本记录见 [preview2 验收](docs/windows-preview2-validation.md)。
 源码 ZIP、BUILD.cmd 和 installer.iss 均不是可直接安装的软件。
 目标 Windows 11 x64；云端自动检查不能代替真实科研通账号及 Zotero 安装的端到端验收。
 当前未进行商业代码签名，不要为了安装而关闭 Windows 安全功能。
