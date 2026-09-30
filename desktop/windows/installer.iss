@@ -8,7 +8,7 @@
 AppId={{3C36BB95-BAD7-430B-B476-151D437454B4}
 AppName=文献桥
 AppVersion={#AppVersion}
-VersionInfoVersion=0.3.0.0
+VersionInfoVersion=0.3.1.0
 AppPublisher=Wenxianqiao
 DefaultDirName={code:DefaultInstallDir}
 DefaultGroupName=文献桥
