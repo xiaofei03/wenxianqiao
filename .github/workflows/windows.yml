@@ -56,6 +56,8 @@ jobs:
             _work/windows-build/**/*-Setup.exe
             _work/installer-acceptance/report.json
             _work/installer-acceptance/screens/*.png
+            _work/installer-acceptance/layout-*/request-small.png
+            _work/installer-acceptance/layout-*/layout-report.json
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
@@ -70,5 +72,7 @@ jobs:
             _work/installer-acceptance/任务数据/installed-lifecycle/report.json
             _work/installer-acceptance/report.json
             _work/installer-acceptance/*.log
+            _work/installer-acceptance/layout-*/layout-report.json
+            _work/installer-acceptance/screens/layout-report.json
           if-no-files-found: ignore
           retention-days: 7

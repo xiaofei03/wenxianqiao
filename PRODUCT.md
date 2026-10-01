@@ -61,6 +61,17 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 
 ## Design Principles
 
+- Windows 0.3.4 shows confirmed local account upload totals separately from this
+  run's submission attempts. Neither is acceptance or earned points. Use engine
+  ledger counts, never the limited visible rows or incrementing UI events; unknown
+  counts stay unknown. Sign-out/account transitions clear presentation statistics.
+- Windows sidebar has no scrolling container. Compact two-column duration/cap and
+  start/stop rows keep authorization, navigation and diagnostics fully visible at
+  860×620 logical pixels; verify all control rectangles at native Windows scaling.
+- Operational states and normal logs use concise Chinese, preserving original
+  paper titles/DOIs. Unknown codes say a review is needed, never imply success.
+  Bounded optional technical details retain diagnostic codes without new writes,
+  network calls, authorization changes or lowered PDF/license checks.
 - The sidebar footer displays the running bundle version and build number. It is
   selectable native caption text, not a network update check or a "latest" badge.
 - The observed unrelated journal page can be reread twice within the same GET

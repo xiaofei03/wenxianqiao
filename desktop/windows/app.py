@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QScrollArea, QGraphicsOpacityEffect)
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
+from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
 
-VERSION = '0.3.3'
+VERSION = '0.3.4'
 ENGINE_VERSION = '0.2.27'
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
@@ -49,10 +50,12 @@ REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_r
     'signal_SIGTERM':'系统终止了后台；请查看本机诊断日志。',
     'signal_SIGINT':'后台收到系统中断；请查看本机诊断日志。',
     'run_interrupted':'本轮被中断，未确认的上传不会自动重发。'}
+STATES = STATE_LABELS | STATES
+REASONS = REASON_LABELS | REASONS
 
 
 def label(value):
-    return STATES.get(value, value or '')
+    return STATES.get(value, state_label(value))
 
 
 def button(text, slot):
@@ -102,7 +105,12 @@ class Records(QAbstractTableModel):
         if role == Qt.UserRole:
             return record.get(self.fields[index.column()][0], '')
         if role == Qt.ToolTipRole:
-            return '\n'.join(str(record.get(k, '')) for k in ('title','doi','reason','metadata_reason','acceptance_reason'))
+            lines = [str(record.get(k,'')) for k in ('title','doi') if record.get(k)]
+            lines += [reason_label(record[k]) for k in ('reason','metadata_reason','acceptance_reason') if record.get(k)]
+            state = record.get(self.fields[index.column()][0],'')
+            if self.fields[index.column()][0] in ('state','category','acceptance'):
+                lines += [label(state),'诊断代码：'+str(state)]
+            return '\n'.join(lines)
         if role == Qt.DisplayRole:
             key = self.fields[index.column()][0]
             value = record.get(key, '')
@@ -141,6 +149,8 @@ class Window(QMainWindow):
         self.credentials = {}
         self.page_number = 0
         self.logs = [[], []]
+        self.technical_logs = [[], []]
+        self.log_details = []
         self.log_dirty = False
         self.rendered_logs = [None, None]
         self.title_request_id = ''
@@ -201,23 +211,29 @@ class Window(QMainWindow):
     def build_ui(self):
         self.split = QSplitter()
         self.setCentralWidget(self.split)
-        sidebar = QWidget()
-        sidebar.setObjectName('sidePanel')
-        sidebar.setMinimumWidth(250)
-        left = QVBoxLayout(sidebar)
-        left.setContentsMargins(20,22,20,22)
-        left.setSpacing(14)
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName('sidePanel')
+        self.sidebar.setMinimumWidth(270)
+        left = QVBoxLayout(self.sidebar)
+        left.setContentsMargins(16,12,16,12)
+        left.setSpacing(6)
         brand = QLabel('文献桥')
         brand.setObjectName('brand')
         logo = QLabel()
-        logo.setPixmap(self.windowIcon().pixmap(40,40))
-        logo.setFixedWidth(42)
-        collapse = button('收起',self.toggle_sidebar)
-        collapse.setObjectName('sideButton')
-        left.addWidget(row(logo,brand,collapse))
+        logo.setPixmap(self.windowIcon().pixmap(32,32))
+        logo.setFixedWidth(34)
+        self.collapse_button = button('收起',self.toggle_sidebar)
+        self.collapse_button.setObjectName('sideButton')
+        left.addWidget(row(logo,brand,self.collapse_button))
+        left.addSpacing(6)
         account_heading = QLabel('科研通账号')
         account_heading.setObjectName('section')
-        left.addWidget(account_heading)
+        self.remember_login = QCheckBox('记住登录')
+        self.remember_login.setToolTip('使用 Windows 当前用户加密保存在本机，不上传至其他服务。')
+        self.remember_login.setObjectName('sideCheck')
+        self.remember_login.setEnabled(os.name == 'nt')
+        self.remember_login.toggled.connect(self.update_remember)
+        left.addWidget(row(account_heading,self.remember_login))
         self.username = QLineEdit()
         self.username.setMaxLength(320)
         self.username.setPlaceholderText('邮箱或账号')
@@ -232,72 +248,56 @@ class Window(QMainWindow):
         self.login_button.setObjectName('sideButton')
         self.logout_button.setObjectName('sideButton')
         left.addWidget(row(self.login_button,self.logout_button))
-        self.remember_login = QCheckBox('记住登录（本机加密）')
-        self.remember_login.setObjectName('sideCheck')
-        self.remember_login.setEnabled(os.name == 'nt')
-        self.remember_login.toggled.connect(self.update_remember)
-        left.addWidget(self.remember_login)
         self.account = QLabel('尚未登录 · 积分未获取')
         self.account.setObjectName('sideLabel')
         self.account.setWordWrap(True)
         left.addWidget(self.account)
-        left.addSpacing(12)
+        left.addSpacing(6)
         run_heading = QLabel('本轮应助')
         run_heading.setObjectName('section')
         left.addWidget(run_heading)
         self.minutes = spin(15,1,10080)
         self.upload_cap = spin(30,1,10000)
-        form = QFormLayout()
-        form.addRow('运行分钟', self.minutes)
-        form.addRow('上传上限', self.upload_cap)
-        for field in (self.minutes,self.upload_cap):
-            form.labelForField(field).setObjectName('sideLabel')
-        left.addLayout(form)
+        fields = []
+        for title,field in (('运行分钟',self.minutes),('上传上限',self.upload_cap)):
+            group = QWidget()
+            column = QVBoxLayout(group)
+            column.setContentsMargins(0,0,0,0)
+            column.setSpacing(4)
+            caption = QLabel(title)
+            caption.setObjectName('sideLabel')
+            caption.setBuddy(field)
+            field.setAccessibleName(title)
+            column.addWidget(caption)
+            column.addWidget(field)
+            fields.append(group)
+        left.addWidget(row(*fields))
         self.unverified = QCheckBox('允许上传未核查许可文件')
         self.unverified.setObjectName('sideCheck')
         self.unverified.clicked.connect(self.confirm_unverified)
         left.addWidget(self.unverified)
         self.start_button = button('启动应助',self.start_help)
         self.start_button.setObjectName('primary')
-        self.stop_button = button('安全停止应助',lambda:self.send({'action':'stop','source':'ui_stop'}))
+        self.stop_button = button('安全停止',lambda:self.send({'action':'stop','source':'ui_stop'}))
         self.stop_button.setObjectName('stop')
-        left.addSpacing(10)
+        self.stop_button.setToolTip('结束本轮应助，等待当前写入收尾，不强制关闭后台。')
+        left.addWidget(row(self.start_button,self.stop_button))
+        left.addStretch(1)
         self.nav_buttons = []
         for index, name in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
             nav = button(name,lambda checked=False, i=index:self.navigate(i))
             nav.setObjectName('nav')
             nav.setCheckable(True)
             self.nav_buttons.append(nav)
-        left.addStretch()
+            left.addWidget(nav)
         self.version_label = QLabel(f'v{VERSION} · 引擎 {ENGINE_VERSION}')
         self.version_label.setObjectName('sideMuted')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.version_label.setToolTip('当前运行版本，不代表已联网检查更新。')
-        side_scroll = QScrollArea()
-        side_scroll.setObjectName('sideScroll')
-        side_scroll.setMinimumWidth(270)
-        side_scroll.setWidgetResizable(True)
-        side_scroll.setFrameShape(QScrollArea.NoFrame)
-        side_scroll.setWidget(sidebar)
-        self.sidebar = QWidget()
-        self.sidebar.setObjectName('sidePanel')
-        shell = QVBoxLayout(self.sidebar)
-        shell.setContentsMargins(0,0,0,0)
-        shell.setSpacing(0)
-        shell.addWidget(side_scroll,1)
-        footer = QWidget()
-        footer.setObjectName('sidePanel')
-        footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(20,8,20,12)
-        footer_layout.addWidget(self.start_button)
-        footer_layout.addWidget(self.stop_button)
-        for nav in self.nav_buttons:
-            footer_layout.addWidget(nav)
-        footer_layout.addWidget(self.version_label)
-        diagnostics = button('打开诊断日志目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root))))
-        diagnostics.setObjectName('sideButton')
-        footer_layout.addWidget(diagnostics)
-        shell.addWidget(footer)
+        left.addWidget(self.version_label)
+        self.diagnostics_button = button('打开诊断日志目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root))))
+        self.diagnostics_button.setObjectName('sideButton')
+        left.addWidget(self.diagnostics_button)
         self.split.addWidget(self.sidebar)
         self.stack = QStackedWidget()
         self.split.addWidget(self.stack)
@@ -376,11 +376,21 @@ class Window(QMainWindow):
         text.hide()
         toggle = QCheckBox('展开实时日志' if index == 0 else '展开下载结果与任务日志')
         toggle.toggled.connect(text.setVisible)
+        detail = QCheckBox('技术明细')
+        detail.setToolTip('默认显示简洁中文；勾选后显示原始状态码和网络阶段，便于排查。')
+        self.log_details.append(detail)
+        detail.toggled.connect(lambda _:self.render_logs())
         layout.addWidget(split,1)
-        layout.addWidget(toggle)
+        layout.addWidget(row(toggle,detail))
         return text
 
     def build_help(self, layout):
+        self.help_stats = QLabel('累计已上传 — 篇 · 本轮尝试 — 次')
+        self.help_stats.setObjectName('muted')
+        self.help_stats.setWordWrap(True)
+        self.help_stats.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+        self.help_stats.setToolTip('累计仅统计当前账号在本机确认已上传的记录，不是网站全部历史。\n上传待核实、已有应助不计入；上传成功不等于被采纳或获得积分。\n本轮尝试次数包括回执待确认的上传。')
+        layout.addWidget(self.help_stats)
         search = QLineEdit()
         search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
         layout.addWidget(search)
@@ -687,6 +697,9 @@ class Window(QMainWindow):
                 self.pending.pop(0)()
         elif kind == 'state' and event.get('scope') != 'request':
             self.logged_in = event.get('logged_in',False)
+            if event.get('state') in ('signed_out','signing_in') or not self.logged_in:
+                self.help_stats.setText('累计已上传 — 篇 · 本轮尝试 — 次')
+                self.account.setText('尚未登录 · 积分未获取')
             self.help_status.setText(label(event.get('state')))
             ink, surface = PALETTE[tone(event.get('state'))]
             self.help_status.setStyleSheet(f'color: {ink}; background: {surface};')
@@ -711,6 +724,11 @@ class Window(QMainWindow):
         elif kind == 'snapshot':
             self.help_model.replace(event.get('jobs',[]))
             self.help_empty.setVisible(not event.get('jobs'))
+            counts = event.get('counts')
+            def number(value):
+                return f'{value:,}' if type(value) is int and value >= 0 else '—'
+            uploaded = counts.get('uploaded',0) if isinstance(counts,dict) else None
+            self.help_stats.setText(f"累计已上传 {number(uploaded)} 篇 · 本轮尝试 {number(event.get('run_attempts'))} 次")
         elif kind == 'library_tasks':
             if self.pending_view is not None:
                 if (event.get('filter'),event.get('page',0)) != self.pending_view:
@@ -740,26 +758,25 @@ class Window(QMainWindow):
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
-            keys = ('stage','request_id','result','status','summary','reason','source','error_type','errno','winerror')
-            if facts.get('summary'):
-                keys = tuple(key for key in keys if key != 'reason')
-            text = ' · '.join(str(facts[k]) for k in keys if facts.get(k) is not None)
-            if facts.get('at'):
-                text = time.strftime('%H:%M:%S',time.localtime(facts['at']))+' · '+text
-            self.logs[index].append(text)
-            self.logs[index] = self.logs[index][-300:]
+            text = format_log(facts)
+            if text:
+                self.logs[index].append(text)
+                self.logs[index] = self.logs[index][-300:]
+            self.technical_logs[index].append(format_log(facts,detail=True))
+            self.technical_logs[index] = self.technical_logs[index][-300:]
             self.log_dirty = True
         self.refresh_controls()
 
     def notice(self, value):
-        self.statusBar().showMessage(REASONS.get(value,value))
+        self.statusBar().showMessage(REASONS.get(value,reason_label(value)))
 
     def render_logs(self):
         for index,field in enumerate((self.help_log,self.request_log)):
-            if field.isVisible() and self.rendered_logs[index] != self.logs[index]:
+            lines = self.technical_logs[index] if self.log_details[index].isChecked() else self.logs[index]
+            if field.isVisible() and self.rendered_logs[index] != lines:
                 at_bottom = field.verticalScrollBar().value() >= field.verticalScrollBar().maximum()-2
-                field.setPlainText('\n'.join(self.logs[index]))
-                self.rendered_logs[index] = list(self.logs[index])
+                field.setPlainText('\n'.join(lines))
+                self.rendered_logs[index] = list(lines)
                 if at_bottom:
                     field.verticalScrollBar().setValue(field.verticalScrollBar().maximum())
 
@@ -936,7 +953,7 @@ class Window(QMainWindow):
 
     def show_task_detail(self):
         task = self.selected_task()
-        self.task_detail.setText('\n'.join(REASONS.get(task[k],task[k]) for k in ('reason','metadata_reason','acceptance_reason') if task.get(k)) or '当前没有额外错误提示。')
+        self.task_detail.setText('\n'.join(REASONS.get(task[k],reason_label(task[k])) for k in ('reason','metadata_reason','acceptance_reason') if task.get(k)) or '当前没有额外错误提示。')
 
     def task_command(self, action):
         task = self.selected_task()
@@ -1021,10 +1038,10 @@ def main():
         def capture():
             # Deterministic previews only: do not capture a half-faded title.
             window.reduce_motion.setChecked(True)
-            window.handle_event(dict(type='snapshot',jobs=[
+            window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,jobs=[
                 dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
-                dict(id='DEMO2',title='示例：正在查找合格全文',doi='10.0000/demo-two',state='lookup',acceptance='not_verified'),
-                dict(id='DEMO3',title='示例：暂未找到可核验 PDF',doi='10.0000/demo-three',state='no_verified_pdf',acceptance='not_verified')]))
+                dict(id='DEMO2',title='示例：许可信息尚不完整',doi='10.0000/demo-two',state='license_metadata_missing',acceptance='not_verified'),
+                dict(id='DEMO3',title='示例：已有其他用户应助',doi='10.0000/demo-three',state='skip_answered',acceptance='not_verified')]))
             window.task_model.replace([dict(id=str(i),title=title,doi='10.0000/demo-'+str(i),category=category)
                 for i,(title,category) in enumerate([
                     ('示例：论文已导入指定分类','complete'),('示例：等待科研通全文','waiting'),
@@ -1038,7 +1055,12 @@ def main():
             window.toggle_policy()
             app.processEvents()
             window.grab().save(str(args.preview_dir/'request-small.png'))
+            from layout_audit import sidebar_report
+            report = sidebar_report(window)
+            save_private_json(args.preview_dir/'layout-report.json',report)
             window.close()
+            if not all(report['checks'].values()) or report['window_size'] != [860,620]:
+                app.exit(4)
         QTimer.singleShot(200,capture)
     if args.smoke:
         started = time.monotonic()

@@ -50,7 +50,8 @@ def tone(value):
         return 'active'
     if value in ('needs_review','review','lookup_failed','download_failed','后台已断开'):
         return 'error'
-    if value in ('waiting','no_verified_pdf','posting_uncertain','submitted_unconfirmed','run_deadline','stopping'):
+    if value in ('waiting','no_verified_pdf','posting_uncertain','submitted_unconfirmed','run_deadline','stopping',
+                 'detail_page_deferred','detail_schema_review','slow_lookup_pending','upload_quarantined') or str(value).startswith('license_'):
         return 'warning'
     return 'neutral'
 
@@ -90,9 +91,14 @@ STYLE = '''
 QWidget { font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; font-size: 13px; color: $ink; }
 QMainWindow, QStackedWidget, QScrollArea, QWidget#page { background: $canvas; }
 QWidget#sidePanel, QScrollArea#sideScroll { background: $side; }
+QWidget#sidePanel QPushButton { padding: 5px 10px; min-height: 20px; }
+QWidget#sidePanel QPushButton:focus { padding: 4px 9px; }
+QWidget#sidePanel QPushButton#nav { padding: 7px 12px; }
+QWidget#sidePanel QPushButton#nav:focus { padding: 6px 11px; }
+QWidget#sidePanel QLineEdit, QWidget#sidePanel QSpinBox { padding: 5px 7px; min-height: 18px; }
 QLabel#heading { font-size: 26px; font-weight: 700; color: $ink; }
 QLabel#brand { font-size: 22px; font-weight: 700; color: $side_ink; }
-QLabel#section { color: $accent; font-weight: 600; padding-top: 8px; }
+QLabel#section { color: $accent; font-weight: 600; padding-top: 2px; }
 QLabel#sideLabel, QCheckBox#sideCheck { color: $side_ink; }
 QLabel#sideMuted, QCheckBox#sideCheck:disabled { color: $side_muted; }
 QLabel#muted { color: $muted; }

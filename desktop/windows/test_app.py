@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit
 from PySide6.QtGui import QPalette, QImage
-from PySide6.QtCore import QProcess
+from PySide6.QtCore import QProcess, Qt
 from app import Window, Records, VERSION, ENGINE_VERSION, label
 from theme import COLORS, PALETTE, apply_theme
 
@@ -26,6 +26,62 @@ def contrast(first, second):
 
 
 class UITests(unittest.TestCase):
+    def test_all_sidebar_controls_fully_visible_without_scrolling(self):
+        from layout_audit import sidebar_report
+        for width,height in ((860,620),(1024,728),(1240,880)):
+            self.window.resize(width,height)
+            QT.processEvents()
+            report=sidebar_report(self.window)
+            self.assertEqual(report['window_size'],[width,height])
+            self.assertTrue(all(report['checks'].values()),str(report))
+
+    def test_stats_use_full_account_ledger_not_visible_rows(self):
+        event=dict(type='snapshot',jobs=[dict(id='X',state='uploaded')],
+                   counts={'uploaded':1032,'posting_uncertain':8,'skip_answered':90},run_attempts=5)
+        for _ in range(3):
+            self.window.handle_event(event)
+            self.assertEqual(self.window.help_stats.text(),'累计已上传 1,032 篇 · 本轮尝试 5 次')
+        self.assertIn('不是网站全部历史',self.window.help_stats.toolTip())
+
+    def test_stats_missing_invalid_zero_and_account_switch(self):
+        for uploaded in (-1,'123',None,True):
+            self.window.handle_event(dict(type='snapshot',counts={'uploaded':uploaded}))
+            self.assertEqual(self.window.help_stats.text(),'累计已上传 — 篇 · 本轮尝试 — 次')
+        self.window.handle_event(dict(type='snapshot',counts={},run_attempts=0))
+        self.assertEqual(self.window.help_stats.text(),'累计已上传 0 篇 · 本轮尝试 0 次')
+        for state in ('signed_out','signing_in'):
+            self.window.handle_event(dict(type='snapshot',counts={'uploaded':5},run_attempts=2))
+            self.window.handle_event(dict(type='state',state=state,logged_in=False))
+            self.assertEqual(self.window.help_stats.text(),'累计已上传 — 篇 · 本轮尝试 — 次')
+        self.window.handle_event(dict(type='state',state='ready',logged_in=True,account='synthetic'))
+        self.window.handle_event(dict(type='snapshot',counts={'uploaded':1},run_attempts=0))
+        self.assertIn('累计已上传 1 篇',self.window.help_stats.text())
+
+    def test_chinese_status_keeps_paper_title_doi_and_diagnostic_tooltip(self):
+        model=Records([('title','论文'),('doi','DOI'),('state','状态')])
+        model.replace([dict(title='Original English title',doi='10.1234/Test',state='skip_answered')])
+        self.assertEqual(model.data(model.index(0,0)),'Original English title')
+        self.assertEqual(model.data(model.index(0,1)),'10.1234/Test')
+        self.assertEqual(model.data(model.index(0,2)),'已有应助')
+        self.assertIn('skip_answered',model.data(model.index(0,2),Qt.ToolTipRole))
+
+    def test_log_detail_switch_bounded_and_presentation_only(self):
+        self.window.help_log.show()
+        for _ in range(350):
+            self.window.handle_event(dict(type='log',event=dict(stage='pdf_result',result='skip_answered')))
+        self.window.handle_event(dict(type='log',event=dict(stage='site_response',seconds=2.1)))
+        self.assertEqual(len(self.window.logs[0]),300)
+        self.assertEqual(len(self.window.technical_logs[0]),300)
+        self.window.render_logs()
+        self.assertNotIn('skip_answered',self.window.help_log.toPlainText())
+        self.assertIn('已有应助',self.window.help_log.toPlainText())
+        self.window.send.reset_mock()
+        self.window.log_details[0].setChecked(True)
+        self.assertIn('site_response',self.window.help_log.toPlainText())
+        self.window.log_details[0].setChecked(False)
+        self.assertNotIn('site_response',self.window.help_log.toPlainText())
+        self.window.send.assert_not_called()
+
     def test_run_controls_and_navigation_stay_visible_at_minimum_size(self):
         self.window.resize(860,620)
         QT.processEvents()
