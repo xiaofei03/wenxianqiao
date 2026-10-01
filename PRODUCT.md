@@ -113,6 +113,12 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 
 ## Accessibility & Inclusion
 
+For Windows 0.3.2 the user explicitly requested more color and light motion (2026-10-01).
+Retain the violet brand; use labeled semantic status chips and selected navigation.
+Allow 180ms heading transitions only, honor Windows animation settings and a saved
+reduce-motion checkbox. Do not animate task/log rows or delay operational controls.
+This refines the older no-animation preference for Windows only; Mac is unchanged.
+
 User confirmed keyboard operation, clear contrast and reduced motion. Use native
 semantic controls, text labels alongside status color, scalable layouts and no
 decorative animation. Accessibility verification is scoped to tested states.

@@ -988,7 +988,7 @@ def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=Fal
     from lookup_protocol import child_environment, read_result, release_child_slots
     child_env, result_path = child_environment(root)
     from platform_runtime import hidden_process
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              encoding='utf-8', env=child_env, **hidden_process())
     try:
         while True:

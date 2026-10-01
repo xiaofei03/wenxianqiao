@@ -175,10 +175,11 @@ class DesktopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             run = subprocess.run([sys.executable, str(Path(__file__).with_name('desktop_worker.py')),
                                   '--data-dir', folder], input='', text=True, capture_output=True, timeout=8)
-            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.returncode, 74, run.stderr)
             events = [json.loads(line) for line in run.stdout.splitlines()]
-            self.assertFalse(events[0]['ai_required'])
-            self.assertFalse(events[0]['browser_required'])
+            hello = next(e for e in events if e['type'] == 'hello')
+            self.assertFalse(hello['ai_required'])
+            self.assertFalse(hello['browser_required'])
             self.assertEqual(events[-1]['type'], 'bye')
 
     def test_transient_read_retry_and_post_never_retry(self):
@@ -245,6 +246,7 @@ class DesktopTests(unittest.TestCase):
         with patch.object(sys,'frozen',True,create=True), patch('assist_bot.subprocess.Popen',return_value=child) as launch:
             bot.lookup_child(Path('/private/test'), '10.1234/example', time.monotonic()+10, 5)
         self.assertEqual(launch.call_args.args[0][1],'resolve')
+        self.assertEqual(launch.call_args.kwargs['stdin'],subprocess.DEVNULL)
 
     def test_snapshot_titles_bounded_and_secrets_absent(self):
         with tempfile.TemporaryDirectory() as folder:

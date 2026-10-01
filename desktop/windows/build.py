@@ -13,7 +13,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 
 
 def source_files():
@@ -97,7 +97,8 @@ def build(output, compiler=None):
     common = [sys.executable,'-m','PyInstaller','--onedir','--noconfirm',
               '--distpath',output/'dist','--workpath',output/'work','--specpath',output,
               '--paths',ROOT/'scripts','--hidden-import','win32crypt','--hidden-import','win32security',
-              '--hidden-import','win32api','--hidden-import','win32event']
+              '--hidden-import','win32api','--hidden-import','win32event',
+              '--hidden-import','win32file','--hidden-import','win32pipe']
     run(common+['--name','helper-engine','--exclude-module','PySide6','--exclude-module','PIL',
         '--collect-all','pypdf','--hidden-import','core_api',ROOT/'scripts/desktop_worker.py'])
     run(common+['--windowed','--name','Wenxianqiao','--icon',icon,
@@ -125,6 +126,8 @@ def build(output, compiler=None):
     bundle(app/'Source-build-kit.zip')
     run([sys.executable,ROOT/'desktop/windows/smoke.py','--engine',app/'engine/helper-engine.exe',
          '--output',output/'smoke'])
+    run([sys.executable,ROOT/'desktop/windows/lifecycle_smoke.py','--engine',app/'engine/helper-engine.exe',
+         '--output',output/'lifecycle-smoke','--hold','60'],timeout=180)
     run([app/'Wenxianqiao.exe','--smoke','--data-dir',output/'gui-smoke'],timeout=30,
         env=dict(os.environ,QT_QPA_PLATFORM='offscreen'))
     archive = output/f'Wenxianqiao-{VERSION}-windows-x64.zip'

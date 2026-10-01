@@ -27,6 +27,7 @@ import request_download
 import zotero_bridge
 import library_tasks
 import library_mcp
+from worker_protocol import read_commands, diagnostic_event
 from platform_runtime import lock_file, protect_path, installer_guard
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
@@ -50,6 +51,8 @@ class DesktopWorker:
         self.lock_file = None
         self.busy = threading.Event()
         self.closing = threading.Event()
+        self.stop_reason = None
+        self.exit_code = 0
         self.requested_stop = threading.Event()
         self.commands = queue.Queue(maxsize=1)
         self.state = 'signed_out'
@@ -226,6 +229,32 @@ class DesktopWorker:
         self.emit('state', state=state, reason=reason, account=self.owner,
                   logged_in=self.site is not None, data_dir=str(self.root))
 
+    def lifecycle(self, stage, **fields):
+        event = diagnostic_event(self.root/'engine-lifecycle.jsonl', stage, **fields)
+        try:
+            self.emit('log', event=event)
+        except (OSError, ValueError):
+            pass  # Disk evidence still exists if the GUI's output pipe is gone.
+
+    def control_failed(self, reason, error=None):
+        self.exit_code = 74
+        self.stop_reason = reason
+        # Stop authority is revoked BEFORE any fallible output/diagnostics.
+        self.closing.set()
+        self.requested_stop.set()
+        self.request_stop.set()
+        bot.STOP.set()
+        if self.library is not None:
+            self.library.request_close()
+        self.lifecycle('control_failure', reason=reason, error_type=type(error).__name__ if error else None,
+                       errno=getattr(error, 'errno', None), winerror=getattr(error, 'winerror', None))
+        try:
+            self.emit('error', reason=reason)
+            if self.busy.is_set():
+                self.status('stopping', reason)
+        except (OSError, ValueError):
+            pass
+
     def log(self, event):
         # Strict allowlist: never forward arbitrary HTTP, signed URLs or fields.
         keys = ('at', 'stage', 'request_id', 'doi', 'result', 'seconds',
@@ -262,7 +291,8 @@ class DesktopWorker:
                        diagnostic.get('phase') == 'storage_destination' and
                        diagnostic.get('storage_sent') is False and diagnostic.get('response_code') == 0)
             reason = ('upload_destination_' + diagnostic.get('reason', 'invalid_url')) if blocked else str(artifact.get('reason', ''))
-            jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else state, title=str(item.get('title', ''))[:180],
+            display_state = 'stopped' if state == 'run_deadline' and artifact.get('reason') == 'stopped' else state
+            jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else display_state, title=str(item.get('title', ''))[:180],
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
                              reason=reason[:1200]))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
@@ -290,13 +320,9 @@ class DesktopWorker:
             self.lock_file = None
 
     def cleanup_logs_if_safe(self):
-        if not self.ledger or self.has_uncertain():
-            return
-        for path in (self.log_path, self.root / 'desktop.previous.log', self.root / 'runtime.jsonl'):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        # desktop.log already rotates at 2 MiB. Do not erase the only evidence
+        # immediately after an interrupted run; lifecycle logs are separately bounded.
+        return
 
     def login(self, command):
         self.close_account()
@@ -542,7 +568,8 @@ class DesktopWorker:
                     self.status('running')
         self.snapshot()
         scheduler.close()
-        self.status('stopped' if bot.STOP.is_set() else 'completed', 'requested' if bot.STOP.is_set() else reason)
+        self.status('stopped' if bot.STOP.is_set() else 'completed',
+                    (self.stop_reason or 'run_interrupted') if bot.STOP.is_set() else reason)
 
     def has_uncertain(self):
         return bool(self.ledger.db.execute("SELECT 1 FROM jobs WHERE state IN ('posting_uncertain','submitted_unconfirmed','upload_quarantined') LIMIT 1").fetchone())
@@ -713,6 +740,13 @@ class DesktopWorker:
             self.emit('checkin', status='enabled' if self.auto_checkin else 'disabled')
             return
         if command.get('action') in ('stop', 'shutdown'):
+            source = command.get('source')
+            allowed = ('ui_stop', 'ui_close', 'control_eof', 'control_truncated', 'control_read_failed',
+                       'command_too_large', 'signal_SIGTERM', 'signal_SIGINT')
+            source = source if source in allowed else 'external_command'
+            if not self.closing.is_set():
+                self.stop_reason = source
+                self.lifecycle('stop_requested', source=source, reason=command['action'])
             if command['action'] == 'shutdown':
                 self.closing.set()
                 if self.library is not None:
@@ -726,7 +760,7 @@ class DesktopWorker:
                           logged_in=self.site is not None)
                 return
             if self.busy.is_set():
-                self.status('stopping')
+                self.status('stopping', self.stop_reason)
             bot.STOP.set()
             return
         if self.busy.is_set() or self.closing.is_set() or self.request_pending.is_set():
@@ -734,6 +768,7 @@ class DesktopWorker:
             return
         bot.STOP.clear()
         self.requested_stop.clear()
+        self.stop_reason = None
         self.busy.set()
         self.commands.put_nowait(command)
 
@@ -789,7 +824,7 @@ class DesktopWorker:
                     self.dispatch(command)
                 except bot.StopRequested:
                     self.snapshot()
-                    self.status('stopped', 'requested')
+                    self.status('stopped', self.stop_reason or 'run_interrupted')
                 except Exception as exc:
                     reason = str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__
                     if any(s in reason for s in ('login', 'credentials', 'verification', 'challenge', 'account_id')):
@@ -830,6 +865,9 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'mcp':
         return library_mcp.main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == 'resolve':
+        if os.environ.get('BOOKBRIDGE_OFFLINE_PROBE') == '1':
+            from worker_probe import block_network
+            block_network()
         return bot.cli()
     if len(sys.argv) > 1 and sys.argv[1] == 'personal-resolve':
         return personal_download.cli(sys.argv[2:])
@@ -838,44 +876,28 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'title-search':
         import title_search
         return title_search.cli(sys.argv[2:])
-    if len(sys.argv) != 3 or sys.argv[1] != '--data-dir':
+    offline = len(sys.argv) == 4 and sys.argv[1:3] == ['--offline-probe','--data-dir']
+    if not offline and (len(sys.argv) != 3 or sys.argv[1] != '--data-dir'):
         print(json.dumps({'type': 'error', 'reason': 'data_directory_required'}), flush=True)
         return 2
-    os.environ['BOOKBRIDGE_LOOKUP_STATE'] = str(Path(sys.argv[2])/'lookup-shared-v1')
-    worker = DesktopWorker(sys.argv[2])
+    root = Path(sys.argv[-1])
+    os.environ['BOOKBRIDGE_LOOKUP_STATE'] = str(root/'lookup-shared-v1')
+    if offline:
+        from worker_probe import make_worker
+        worker = make_worker(DesktopWorker,root)
+    else:
+        worker = DesktopWorker(root)
+    worker.lifecycle('engine_started', pid=os.getpid())
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: worker.accept({'action': 'shutdown'}))
-    def read_input():
-        pending = b''
-        try:
-            while not worker.closing.is_set():
-                # Windows select() accepts sockets, not redirected stdin pipes.
-                # Raw os.read avoids buffered-stdio locks in this daemon on exit.
-                if os.name != 'nt' and not select.select([sys.stdin.fileno()], [], [], .2)[0]:
-                    continue
-                chunk = os.read(sys.stdin.fileno(), 16385)
-                if not chunk:
-                    break
-                pending += chunk
-                while b'\n' in pending:
-                    line, pending = pending.split(b'\n', 1)
-                    if len(line) > 16384:
-                        worker.emit('error', reason='command_too_large')
-                        return
-                    try:
-                        worker.accept(json.loads(line))
-                    except (ValueError, UnicodeError):
-                        worker.emit('error', reason='invalid_command')
-                if len(pending) > 16384:
-                    worker.emit('error', reason='command_too_large')
-                    break
-        finally:
-            worker.accept({'action': 'shutdown'})
-    reader = threading.Thread(target=read_input, daemon=True)
+        signal.signal(sig, lambda number, *_: worker.accept(
+            {'action':'shutdown', 'source':'signal_'+signal.Signals(number).name}))
+    reader = threading.Thread(target=read_commands, args=(worker,), daemon=True)
     reader.start()
     worker.serve()
     reader.join(timeout=1)
-    return 0
+    diagnostic_event(worker.root/'engine-lifecycle.jsonl', 'engine_exited',
+                     reason=worker.stop_reason or 'serve_finished', exit_code=worker.exit_code)
+    return worker.exit_code
 
 
 if __name__ == '__main__':
