@@ -258,6 +258,11 @@ class Window(QMainWindow):
         left.addWidget(run_heading)
         self.minutes = spin(15,1,10080)
         self.upload_cap = spin(30,1,10000)
+        # Qt's Windows spin-box hint includes both arrows and the widest allowed
+        # number. Propagate it through the two nested layout columns.
+        for field in (self.minutes,self.upload_cap):
+            field.ensurePolished()
+            field.setMinimumWidth(field.minimumSizeHint().width())
         fields = []
         for title,field in (('运行分钟',self.minutes),('上传上限',self.upload_cap)):
             group = QWidget()

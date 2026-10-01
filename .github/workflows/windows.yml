@@ -12,7 +12,8 @@ jobs:
     timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
-      QT_QPA_PLATFORM: offscreen
+      # Native Windows supplies the installed font database and actual metrics.
+      QT_QPA_PLATFORM: windows
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
