@@ -13,22 +13,26 @@ SOURCE = Path(__file__).resolve().parents[2]
 if not getattr(sys, 'frozen', False):
     sys.path.insert(0, str(SOURCE / 'scripts'))
 from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json, installer_guard
-from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl
+from worker_protocol import diagnostic_event
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QIcon, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
-    QScrollArea)
+    QScrollArea, QGraphicsOpacityEffect)
+from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 
-VERSION = '0.3.1'
-ENGINE_VERSION = '0.2.26'
+VERSION = '0.3.2'
+ENGINE_VERSION = '0.2.27'
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
 STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
     'running':'正在应助','stopping':'正在安全停止','completed':'本轮结束','needs_review':'需要核对',
     'queued':'排队中','lookup':'检索中','waiting_metadata':'等待资料','metadata_only':'已入库元数据，等待全文',
     'waiting':'等待全文','importing':'导入中','cancelled':'已停止','free_miss':'准备求助',
-    'submitted_unconfirmed':'上传待核实','download_failed':'下载未完成','no_verified_pdf':'暂无合格 PDF'}
+    'submitted_unconfirmed':'上传待核实','download_failed':'下载未完成','no_verified_pdf':'暂无合格 PDF',
+    'run_deadline':'本轮时间已到，待下轮','not_verified':'采纳尚未核实','uploaded':'已上传',
+    'lookup_timeout':'本篇检索超时','lookup_failed':'本篇检索失败','posting_uncertain':'上传结果待核实'}
 REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_required':'请先配置联系邮箱。',
     'saved_login_expired':'保存的会话已过期。', 'login_or_verification_required':'登录未通过；如需验证码，请在网站手动完成。',
     'zotero_extension_required':'请打开 Zotero、启用本地 API，并安装本包连接器。',
@@ -36,7 +40,14 @@ REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_r
     'worker_busy':'任务正在处理，请到安全节点后再试。', 'request_budget_exceeded':'本篇预算不足，未追加付费。',
     'batch_balance_required':'批量付费求助要求当前积分大于 1000。',
     'task_destination_conflict':'该 DOI 已有任务，不能自动改变其保存位置或分类。',
-    'engine_unavailable':'后台未运行，请查看测试报告后重新启动。'}
+    'engine_unavailable':'后台未运行，请重新打开软件；不会自动重复上传。',
+    'control_eof':'界面与后台的通信意外断开，已安全停止；请重新打开软件。',
+    'control_read_failed':'后台通信读取失败，已记录错误码并安全停止；请重新打开软件。',
+    'control_truncated':'后台收到不完整指令，已安全停止；请重新打开软件。',
+    'ui_stop':'已按停止按钮结束本轮，可再次启动。', 'ui_close':'正在按关闭请求退出。',
+    'signal_SIGTERM':'系统终止了后台；请查看本机诊断日志。',
+    'signal_SIGINT':'后台收到系统中断；请查看本机诊断日志。',
+    'run_interrupted':'本轮被中断，未确认的上传不会自动重发。'}
 
 
 def label(value):
@@ -87,6 +98,8 @@ class Records(QAbstractTableModel):
         if not index.isValid():
             return None
         record = self.rows[index.row()]
+        if role == Qt.UserRole:
+            return record.get(self.fields[index.column()][0], '')
         if role == Qt.ToolTipRole:
             return '\n'.join(str(record.get(k, '')) for k in ('title','doi','reason','metadata_reason','acceptance_reason'))
         if role == Qt.DisplayRole:
@@ -119,6 +132,8 @@ class Window(QMainWindow):
         self.finished = not launch
         self.saw_idle = False
         self.engine_exit_code = None
+        self.engine_error = None
+        self.stderr_tail = ''
         self.buffer = b''
         self.restoring_session = False
         self.password_retry_used = False
@@ -141,11 +156,22 @@ class Window(QMainWindow):
             self.credentials = {}
             QTimer.singleShot(0, lambda:self.notice('本地配置未能读取，请重新填写；未清除任务记录。'))
         self.setWindowTitle('文献桥 · Windows ' + VERSION)
-        self.resize(1180, 820)
+        self.resize(1240, 880)
         self.setMinimumSize(860, 620)
         assets = Path(sys._MEIPASS) if getattr(sys,'frozen',False) else SOURCE/'desktop'/'assets'
         self.setWindowIcon(QIcon(str(assets/'BookBridge.png')))
         self.build_ui()
+        self.header_effects = []
+        for header in self.headers:
+            effect = QGraphicsOpacityEffect(header)
+            effect.setOpacity(1)
+            header.setGraphicsEffect(effect)
+            self.header_effects.append(effect)
+        self.header_effect = self.header_effects[0]
+        self.header_animation = QPropertyAnimation(self.header_effect,b'opacity',self)
+        self.header_animation.setDuration(180)
+        self.header_animation.setEasingCurve(QEasingCurve.OutQuart)
+        self.nav_buttons[0].setChecked(True)
         self.login_button.setEnabled(False)
         self.logout_button.setEnabled(False)
         self.start_button.setEnabled(False)
@@ -155,9 +181,9 @@ class Window(QMainWindow):
         env.insert('PYTHONUTF8', '1')
         self.process.setProcessEnvironment(env)
         self.process.readyReadStandardOutput.connect(self.read_output)
-        self.process.readyReadStandardError.connect(lambda:self.process.readAllStandardError())
+        self.process.readyReadStandardError.connect(self.read_error)
         self.process.finished.connect(self.engine_finished)
-        self.process.errorOccurred.connect(lambda _:self.notice('engine_unavailable'))
+        self.process.errorOccurred.connect(self.process_error)
         self.log_timer = QTimer(self)
         self.log_timer.timeout.connect(self.render_logs)
         self.log_timer.start(200)
@@ -176,7 +202,8 @@ class Window(QMainWindow):
         self.split = QSplitter()
         self.setCentralWidget(self.split)
         sidebar = QWidget()
-        sidebar.setMinimumSize(250,760)
+        sidebar.setObjectName('sidePanel')
+        sidebar.setMinimumWidth(250)
         left = QVBoxLayout(sidebar)
         left.setContentsMargins(20,22,20,22)
         left.setSpacing(14)
@@ -186,7 +213,9 @@ class Window(QMainWindow):
         logo.setPixmap(self.windowIcon().pixmap(32,32))
         logo.setFixedWidth(34)
         left.addWidget(row(logo,brand,button('收起',self.toggle_sidebar)))
-        left.addWidget(QLabel('科研通账号'))
+        account_heading = QLabel('科研通账号')
+        account_heading.setObjectName('section')
+        left.addWidget(account_heading)
         self.username = QLineEdit()
         self.username.setMaxLength(320)
         self.username.setPlaceholderText('邮箱或账号')
@@ -207,7 +236,9 @@ class Window(QMainWindow):
         self.account.setWordWrap(True)
         left.addWidget(self.account)
         left.addSpacing(12)
-        left.addWidget(QLabel('本轮应助'))
+        run_heading = QLabel('本轮应助')
+        run_heading.setObjectName('section')
+        left.addWidget(run_heading)
         self.minutes = spin(15,1,10080)
         self.upload_cap = spin(30,1,10000)
         form = QFormLayout()
@@ -219,25 +250,42 @@ class Window(QMainWindow):
         left.addWidget(self.unverified)
         self.start_button = button('启动应助',self.start_help)
         self.start_button.setObjectName('primary')
-        self.stop_button = button('安全停止应助',lambda:self.send({'action':'stop'}))
+        self.stop_button = button('安全停止应助',lambda:self.send({'action':'stop','source':'ui_stop'}))
+        self.stop_button.setObjectName('stop')
         left.addWidget(self.start_button)
         left.addWidget(self.stop_button)
         left.addSpacing(10)
-        left.addWidget(button('应助工作台',lambda:self.navigate(0)))
-        left.addWidget(button('求助工作台',lambda:self.navigate(1)))
-        left.addWidget(button('配置渠道与连接',lambda:self.navigate(2)))
+        self.nav_buttons = []
+        for index, name in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
+            nav = button(name,lambda checked=False, i=index:self.navigate(i))
+            nav.setObjectName('nav')
+            nav.setCheckable(True)
+            self.nav_buttons.append(nav)
         left.addStretch()
         self.version_label = QLabel(f'v{VERSION} · 引擎 {ENGINE_VERSION}')
+        self.version_label.setObjectName('muted')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.version_label.setToolTip('当前运行版本，不代表已联网检查更新。')
-        left.addWidget(self.version_label)
         side_scroll = QScrollArea()
         side_scroll.setMinimumWidth(270)
         side_scroll.setWidgetResizable(True)
         side_scroll.setFrameShape(QScrollArea.NoFrame)
         side_scroll.setWidget(sidebar)
-        self.sidebar = side_scroll
-        self.split.addWidget(side_scroll)
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName('sidePanel')
+        shell = QVBoxLayout(self.sidebar)
+        shell.setContentsMargins(0,0,0,0)
+        shell.setSpacing(0)
+        shell.addWidget(side_scroll,1)
+        footer = QWidget()
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(20,8,20,12)
+        for nav in self.nav_buttons:
+            footer_layout.addWidget(nav)
+        footer_layout.addWidget(self.version_label)
+        footer_layout.addWidget(button('打开诊断日志目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root)))))
+        shell.addWidget(footer)
+        self.split.addWidget(self.sidebar)
         self.stack = QStackedWidget()
         self.split.addWidget(self.stack)
         self.split.setSizes([285,895])
@@ -250,6 +298,7 @@ class Window(QMainWindow):
         self.toolbar.addAction('求助',lambda:self.navigate(1))
         self.toolbar.addAction('配置',lambda:self.navigate(2))
         self.toolbar.hide()
+        self.headers = []
         for index, title in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
             page = QWidget()
             page.setObjectName('page')
@@ -262,7 +311,12 @@ class Window(QMainWindow):
             status = QLabel('已就绪')
             status.setWordWrap(True)
             status.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
-            layout.addWidget(row(heading,status))
+            if index == 0:
+                status.setObjectName('statusBadge')
+                status.setMaximumWidth(220)
+            header = row(heading,status)
+            self.headers.append(header)
+            layout.addWidget(header)
             if index == 0:
                 self.help_status = status
                 self.build_help(layout)
@@ -287,17 +341,21 @@ class Window(QMainWindow):
         table.setAlternatingRowColors(True)
         table.setWordWrap(False)
         table.verticalHeader().hide()
-        table.verticalHeader().setDefaultSectionSize(38)
+        table.verticalHeader().setDefaultSectionSize(48)
+        table.setShowGrid(False)
         table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft|Qt.AlignVCenter)
         for column,(key,_) in enumerate(fields[1:],1):
             table.setColumnWidth(column,210 if key == 'doi' else 140)
+            if key in ('state','category','acceptance'):
+                table.setItemDelegateForColumn(column,StatusDelegate(table))
         return table, model
 
     def log_panel(self, layout, content, index):
         split = QSplitter(Qt.Vertical)
         split.addWidget(content)
         text = QPlainTextEdit()
+        text.setObjectName('log')
         text.setReadOnly(True)
         text.setMaximumBlockCount(300)
         split.addWidget(text)
@@ -320,6 +378,11 @@ class Window(QMainWindow):
         self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
         search.textChanged.connect(self.proxy.setFilterFixedString)
         self.help_table.setModel(self.proxy)
+        self.help_empty = QLabel('等待开始本轮检索\n\n完成账号登录和渠道配置后，点击左侧“启动应助”。\n上传结果与采纳状态将分别显示。')
+        self.help_empty.setObjectName('empty')
+        self.help_empty.setAlignment(Qt.AlignCenter)
+        self.help_empty.setWordWrap(True)
+        layout.addWidget(self.help_empty)
         self.help_log = self.log_panel(layout,self.help_table,0)
         layout.addWidget(button('核实待确认上传',lambda:self.send({'action':'reconcile'},normal=True)))
 
@@ -402,6 +465,7 @@ class Window(QMainWindow):
         policy.addRow(self.auto_reward)
         self.policy_panel.hide()
         self.policy_summary = QLabel()
+        self.policy_summary.setObjectName('summary')
         controls = row(self.policy_summary,button('求助设置',self.toggle_policy))
         layout.addWidget(controls)
         layout.addWidget(self.policy_panel)
@@ -430,6 +494,9 @@ class Window(QMainWindow):
             field.toggled.connect(self.policy_changed)
 
     def build_settings(self, layout):
+        self.reduce_motion = QCheckBox('减少界面动效')
+        self.reduce_motion.setChecked(bool(self.prefs.get('reduce_motion',False)))
+        layout.addWidget(self.reduce_motion)
         note = QLabel('联系邮箱必填，四个 API key 选填，两个工作台共用。\n记住配置仅存本机，API 请求仍需向对应服务商发送密钥。\n数据来源：Semantic Scholar https://www.semanticscholar.org/product/api')
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -510,8 +577,49 @@ class Window(QMainWindow):
         if len(raw) > 16384:
             self.notice('输入内容过长，请减少本批内容。')
             return False
-        self.process.write(raw)
+        if self.process.write(raw) != len(raw):
+            self.lifecycle('command_write_failed', reason='control_write_failed')
+            self.notice('指令未能完整发送，请重新打开软件；不会自动重发。')
+            return False
         return True
+
+    def lifecycle(self, stage, **fields):
+        return diagnostic_event(self.root/'windows-lifecycle.jsonl', stage, **fields)
+
+    def read_error(self):
+        raw = bytes(self.process.readAllStandardError())
+        if not raw:
+            return
+        # Never persist raw stderr: tracebacks may contain secret-bearing URLs.
+        self.stderr_tail = (self.stderr_tail + raw.decode('utf-8', errors='replace'))[-16384:]
+        complete, _, self.stderr_tail = self.stderr_tail.rpartition('\n') if '\n' in self.stderr_tail else ('','',self.stderr_tail)
+        for line in complete.splitlines():
+            match = re.match(r'^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):', line)
+            if match:
+                self.engine_error = match.group(1)
+                number = re.search(r'\[(?:WinError|Errno) (\d+)\]', line)
+                self.lifecycle('engine_stderr', error_type=self.engine_error,
+                               errno=int(number.group(1)) if number else None)
+        self.lifecycle('engine_stderr_received', bytes=len(raw))
+
+    def process_error(self, error):
+        self.lifecycle('process_error', reason=error.name)
+        self.notice('engine_unavailable')
+        if error == QProcess.FailedToStart:
+            self.finished = True
+            self.idle = self.logged_in = False
+            self.refresh_controls()
+
+    def refresh_controls(self):
+        alive = not self.finished and not self.closing and self.process.state() == QProcess.Running
+        self.apply_button.setEnabled(alive and self.idle)
+        self.login_button.setEnabled(alive and self.idle and not self.logged_in)
+        self.logout_button.setEnabled(alive and self.idle and self.logged_in)
+        self.start_button.setEnabled(alive and self.idle and self.logged_in and self.configured)
+        self.stop_button.setEnabled(alive and not self.idle)
+        self.unverified.setEnabled(alive and self.idle)
+        if not alive:
+            self.submit_button.setEnabled(False)
 
     def read_output(self):
         self.buffer += bytes(self.process.readAllStandardOutput())
@@ -567,6 +675,8 @@ class Window(QMainWindow):
         elif kind == 'state' and event.get('scope') != 'request':
             self.logged_in = event.get('logged_in',False)
             self.help_status.setText(label(event.get('state')))
+            ink, surface = PALETTE[tone(event.get('state'))]
+            self.help_status.setStyleSheet(f'color: {ink}; background: {surface};')
             if self.logged_in:
                 self.account.setText('账号 ' + str(event.get('account','')))
             if event.get('state') == 'ready':
@@ -587,6 +697,7 @@ class Window(QMainWindow):
                 self.save_vault()
         elif kind == 'snapshot':
             self.help_model.replace(event.get('jobs',[]))
+            self.help_empty.setVisible(not event.get('jobs'))
         elif kind == 'library_tasks':
             if self.pending_view is not None:
                 if (event.get('filter'),event.get('page',0)) != self.pending_view:
@@ -616,16 +727,16 @@ class Window(QMainWindow):
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
-            keys = ('stage','request_id','result','status','summary') if facts.get('summary') else ('stage','request_id','status','reason','seconds')
+            keys = ('stage','request_id','result','status','summary','reason','source','error_type','errno','winerror')
+            if facts.get('summary'):
+                keys = tuple(key for key in keys if key != 'reason')
             text = ' · '.join(str(facts[k]) for k in keys if facts.get(k) is not None)
+            if facts.get('at'):
+                text = time.strftime('%H:%M:%S',time.localtime(facts['at']))+' · '+text
             self.logs[index].append(text)
             self.logs[index] = self.logs[index][-300:]
             self.log_dirty = True
-        self.apply_button.setEnabled(self.idle and not self.closing)
-        self.login_button.setEnabled(self.idle and not self.logged_in and not self.closing)
-        self.logout_button.setEnabled(self.idle and self.logged_in and not self.closing)
-        self.start_button.setEnabled(self.idle and self.logged_in and self.configured and not self.closing)
-        self.unverified.setEnabled(self.idle)
+        self.refresh_controls()
 
     def notice(self, value):
         self.statusBar().showMessage(REASONS.get(value,value))
@@ -640,7 +751,20 @@ class Window(QMainWindow):
                     field.verticalScrollBar().setValue(field.verticalScrollBar().maximum())
 
     def navigate(self, index):
+        changed = self.stack.currentIndex() != index
         self.stack.setCurrentIndex(index)
+        for i, nav in enumerate(self.nav_buttons):
+            nav.setChecked(i == index)
+        if changed and hasattr(self,'header_animation'):
+            self.header_animation.stop()
+            # Effects are owned by widgets; reuse on one small heading only.
+            self.header_effect.setOpacity(1)
+            self.header_effect = self.header_effects[index]
+            self.header_animation.setTargetObject(self.header_effect)
+            if not self.reduce_motion.isChecked() and system_motion():
+                self.header_animation.setStartValue(.65)
+                self.header_animation.setEndValue(1)
+                self.header_animation.start()
         if index == 1:
             self.filter_changed()
 
@@ -827,25 +951,32 @@ class Window(QMainWindow):
         self.notice('已复制本机 MCP 配置，不含密码或密钥。')
 
     def engine_finished(self, code, _status):
+        self.read_output()
+        self.read_error()
         self.finished = True
         self.engine_exit_code = code
+        self.idle = self.logged_in = False
+        self.pending.clear()
+        self.lifecycle('engine_exited', exit_code=code, crashed=_status == QProcess.CrashExit,
+                       error_type=self.engine_error, source='ui_close' if self.closing else 'unexpected_exit')
+        self.refresh_controls()
         if self.closing:
             self.close()
         else:
-            self.notice(f'后台已退出（{code}）；不会自动重启或重复提交。')
-            self.start_button.setEnabled(False)
-            self.submit_button.setEnabled(False)
+            self.help_status.setText('后台已断开')
+            self.notice(f'后台异常退出（{code}）；请重新打开软件。诊断已保存，不会自动重发上传。')
 
     def closeEvent(self, event):
         if not self.closing:
             try:
                 save_private_json(self.prefs_path,dict(**self.policy(),ai=self.ai.isChecked(),
-                    destination=self.destination.text(),collection=self.collections.currentData()))
+                    destination=self.destination.text(),collection=self.collections.currentData(),
+                    reduce_motion=self.reduce_motion.isChecked()))
             except Exception:
                 self.notice('界面配置保存失败。')
         if not self.finished:
             if not self.closing:
-                self.send({'action':'shutdown'})
+                self.send({'action':'shutdown','source':'ui_close'})
                 self.process.closeWriteChannel()
                 self.closing = True
                 self.notice('正在安全退出，等待当前网络写入收尾；不会强杀进程。')
@@ -865,24 +996,7 @@ def main():
     if (args.smoke or args.preview_dir) and not args.data_dir:
         parser.error('Isolated --data-dir is required for smoke/preview.')
     app = QApplication(sys.argv[:1])
-    app.setStyle('Fusion')
-    app.setStyleSheet('''
-        QWidget { font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; font-size: 13px; color: #24232a; }
-        QMainWindow, QStackedWidget, QWidget#page { background: #ffffff; }
-        QLabel#heading { font-size: 26px; font-weight: 600; }
-        QLabel#brand { font-size: 21px; font-weight: 600; }
-        QPushButton { min-height: 18px; padding: 7px 12px; border: 1px solid #d6d3dc; border-radius: 6px; background: #f6f5f9; }
-        QPushButton:hover { background: #ebe5f5; border-color: #6447b3; }
-        QPushButton:focus { border: 2px solid #6447b3; }
-        QPushButton#primary { background: #6447b3; color: white; border-color: #6447b3; }
-        QPushButton:disabled { color: #77727f; background: #f0eef3; }
-        QLineEdit, QSpinBox, QComboBox { min-height: 18px; padding: 6px; border: 1px solid #d6d3dc; border-radius: 5px; background: white; }
-        QPlainTextEdit { padding: 6px; border: 1px solid #d6d3dc; border-radius: 5px; background: white; }
-        QTableView { border: 0; background: white; alternate-background-color: #f5f4f7; selection-background-color: #e9e2f5; selection-color: #24232a; }
-        QHeaderView::section { padding: 8px; background: #f5f4f7; border: 0; text-align: left; }
-        QSplitter::handle { background: #e9e7ed; }
-        QStatusBar { color: #4e4858; }
-    ''')
+    apply_theme(app)
     try:
         window = Window(args.data_dir or data_root(),launch=not bool(args.preview_dir))
     except Exception as exc:
@@ -892,6 +1006,10 @@ def main():
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True,exist_ok=True)
         def capture():
+            window.handle_event(dict(type='snapshot',jobs=[
+                dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
+                dict(id='DEMO2',title='示例：正在查找合格全文',doi='10.0000/demo-two',state='lookup',acceptance='not_verified'),
+                dict(id='DEMO3',title='示例：暂未找到可核验 PDF',doi='10.0000/demo-three',state='no_verified_pdf',acceptance='not_verified')]))
             window.task_model.replace([dict(id=str(i),title=title,doi='10.0000/demo-'+str(i),category=category)
                 for i,(title,category) in enumerate([
                     ('示例：论文已导入指定分类','complete'),('示例：等待科研通全文','waiting'),

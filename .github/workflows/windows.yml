@@ -32,6 +32,10 @@ jobs:
         run: |
           python -m unittest discover -s scripts -p test_windows_port.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_worker_protocol.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_desktop_worker.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s desktop/windows -p "test_*.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s scripts -p test_api_efficiency.py
@@ -62,6 +66,8 @@ jobs:
           name: Windows-diagnostics
           path: |
             _work/windows-build/**/smoke/report.json
+            _work/windows-build/**/lifecycle-smoke/report.json
+            _work/installer-acceptance/任务数据/installed-lifecycle/report.json
             _work/installer-acceptance/report.json
             _work/installer-acceptance/*.log
           if-no-files-found: ignore

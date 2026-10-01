@@ -5,15 +5,56 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QProcess
-from app import Window, Records, VERSION, ENGINE_VERSION
+from app import Window, Records, VERSION, ENGINE_VERSION, label
 
 QT = QApplication.instance() or QApplication([])
 
 
 class UITests(unittest.TestCase):
+    def test_exit_and_late_idle_never_reenable_dead_engine(self):
+        self.window.idle=self.window.logged_in=self.window.configured=True
+        self.window.engine_finished(74,QProcess.NormalExit)
+        self.window.handle_event(dict(type='idle'))
+        self.assertFalse(self.window.start_button.isEnabled())
+        self.assertFalse(self.window.submit_button.isEnabled())
+        self.assertFalse(self.window.stop_button.isEnabled())
+
+    def test_stderr_keeps_only_error_type_not_secrets(self):
+        with patch.object(self.window.process,'readAllStandardError',return_value=b'OSError: [WinError 109] https://x/?key=secret-token\n'):
+            self.window.read_error()
+        raw=(Path(self.tmp.name)/'windows-lifecycle.jsonl').read_text()
+        self.assertIn('OSError',raw)
+        self.assertNotIn('secret-token',raw)
+        self.assertNotIn('https',raw)
+
+    def test_state_names_minutes_and_stop_source(self):
+        self.assertEqual(label('not_verified'),'采纳尚未核实')
+        self.window.minutes.setValue(15)
+        self.window.start_help()
+        self.assertEqual(self.window.send.call_args.args[0]['hours'],.25)
+        self.window.stop_button.setEnabled(True)
+        self.window.stop_button.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='stop',source='ui_stop'))
+
+    def test_motion_can_be_disabled_and_navigation_selected(self):
+        self.window.reduce_motion.setChecked(True)
+        self.window.navigate(1)
+        self.assertTrue(self.window.nav_buttons[1].isChecked())
+        self.assertFalse(self.window.nav_buttons[0].isChecked())
+        self.assertEqual(self.window.header_effect.opacity(),1)
+
+    def test_status_palette_contrast(self):
+        from theme import PALETTE
+        def light(hex_color):
+            values=[int(hex_color[i:i+2],16)/255 for i in (1,3,5)]
+            values=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in values]
+            return sum(a*b for a,b in zip(values,(.2126,.7152,.0722)))
+        for ink,surface in PALETTE.values():
+            self.assertGreaterEqual((light(surface)+.05)/(light(ink)+.05),4.5)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.window = Window(Path(self.tmp.name),launch=False)

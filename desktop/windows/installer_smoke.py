@@ -41,11 +41,16 @@ def run(build_root, output):
     gui_env = dict(os.environ, QT_QPA_PLATFORM='windows')
     execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45, env=gui_env)
     gui = json.loads((data/'installed-smoke/gui-smoke-report.json').read_text(encoding='utf-8'))
-    assert all(gui['checks'].values()) and gui['version'] == '0.3.1' and gui['engine_version'] == '0.2.26'
+    assert all(gui['checks'].values()) and gui['version'] == '0.3.2' and gui['engine_version'] == '0.2.27'
     checks['installed_gui_and_engine_start_exit'] = True
     execute([sys.executable, Path(__file__).with_name('smoke.py'), '--engine',
              target/'engine/helper-engine.exe', '--output', data/'installed-protocol'], timeout=90)
     checks['installed_engine_native_protocol'] = True
+    execute([sys.executable, Path(__file__).with_name('lifecycle_smoke.py'), '--engine',
+             target/'engine/helper-engine.exe', '--output', data/'installed-lifecycle', '--hold', '10'], timeout=120)
+    lifecycle = json.loads((data/'installed-lifecycle/report.json').read_text(encoding='utf-8'))
+    assert lifecycle['windows_native'] and lifecycle['frozen_engine'] and all(lifecycle['checks'].values())
+    checks['installed_active_engine_lifecycle'] = True
     execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45, env=gui_env)
     assert len(list((output/'screens').glob('*.png'))) == 4
     checks['native_gui_rendered'] = True
