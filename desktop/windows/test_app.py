@@ -32,7 +32,16 @@ class UITests(unittest.TestCase):
             self.window.resize(width,height)
             QT.processEvents()
             report=sidebar_report(self.window)
-            self.assertEqual(report['window_size'],[width,height])
+            # A native Windows desktop may clamp larger requested windows to its
+            # available screen (the CI desktop is smaller than 1240x880). Audit
+            # every control in the actual viewport, and enforce the exact minimum.
+            if (width,height)==(860,620):
+                self.assertEqual(report['window_size'],[width,height])
+            else:
+                self.assertGreaterEqual(report['window_size'][0],860)
+                self.assertGreaterEqual(report['window_size'][1],620)
+                self.assertLessEqual(report['window_size'][0],width)
+                self.assertLessEqual(report['window_size'][1],height)
             self.assertTrue(all(report['checks'].values()),str(report))
 
     def test_stats_use_full_account_ledger_not_visible_rows(self):
