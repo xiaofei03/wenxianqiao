@@ -19,6 +19,7 @@ def sidebar_report(window):
             contained=window.sidebar.rect().contains(box) and window.rect().contains(window_box),
             sufficient_height=widget.height() >= widget.minimumSizeHint().height(),
             sufficient_width=widget.width() >= widget.minimumSizeHint().width(),
+            minimum_hint=[widget.minimumSizeHint().width(),widget.minimumSizeHint().height()],
             rect=[box.x(),box.y(),box.width(),box.height()])
     overlaps = [(first,second) for i,first in enumerate(rectangles)
                 for second in list(rectangles)[i+1:] if rectangles[first].intersects(rectangles[second])]
