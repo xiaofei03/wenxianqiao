@@ -252,8 +252,6 @@ class Window(QMainWindow):
         self.start_button.setObjectName('primary')
         self.stop_button = button('安全停止应助',lambda:self.send({'action':'stop','source':'ui_stop'}))
         self.stop_button.setObjectName('stop')
-        left.addWidget(self.start_button)
-        left.addWidget(self.stop_button)
         left.addSpacing(10)
         self.nav_buttons = []
         for index, name in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
@@ -280,6 +278,8 @@ class Window(QMainWindow):
         footer = QWidget()
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(20,8,20,12)
+        footer_layout.addWidget(self.start_button)
+        footer_layout.addWidget(self.stop_button)
         for nav in self.nav_buttons:
             footer_layout.addWidget(nav)
         footer_layout.addWidget(self.version_label)
