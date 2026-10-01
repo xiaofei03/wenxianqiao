@@ -14,6 +14,14 @@ QT = QApplication.instance() or QApplication([])
 
 
 class UITests(unittest.TestCase):
+    def test_run_controls_and_navigation_stay_visible_at_minimum_size(self):
+        self.window.resize(860,620)
+        QT.processEvents()
+        for widget in [self.window.start_button,self.window.stop_button,self.window.version_label,*self.window.nav_buttons]:
+            point=widget.mapTo(self.window,widget.rect().center())
+            self.assertTrue(self.window.rect().contains(point))
+            self.assertTrue(widget.isVisible())
+
     def test_exit_and_late_idle_never_reenable_dead_engine(self):
         self.window.idle=self.window.logged_in=self.window.configured=True
         self.window.engine_finished(74,QProcess.NormalExit)
