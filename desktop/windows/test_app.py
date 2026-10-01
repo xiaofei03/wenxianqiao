@@ -6,11 +6,23 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit
+from PySide6.QtGui import QPalette, QImage
 from PySide6.QtCore import QProcess
 from app import Window, Records, VERSION, ENGINE_VERSION, label
+from theme import COLORS, PALETTE, apply_theme
 
 QT = QApplication.instance() or QApplication([])
+apply_theme(QT)
+
+
+def contrast(first, second):
+    def luminance(value):
+        channels = [int(value[i:i+2],16)/255 for i in (1,3,5)]
+        linear = [v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in channels]
+        return sum(a*b for a,b in zip(linear,(.2126,.7152,.0722)))
+    values = sorted((luminance(first),luminance(second)))
+    return (values[1]+.05)/(values[0]+.05)
 
 
 class UITests(unittest.TestCase):
@@ -55,13 +67,52 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.window.header_effect.opacity(),1)
 
     def test_status_palette_contrast(self):
-        from theme import PALETTE
-        def light(hex_color):
-            values=[int(hex_color[i:i+2],16)/255 for i in (1,3,5)]
-            values=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in values]
-            return sum(a*b for a,b in zip(values,(.2126,.7152,.0722)))
         for ink,surface in PALETTE.values():
-            self.assertGreaterEqual((light(surface)+.05)/(light(ink)+.05),4.5)
+            self.assertGreaterEqual(contrast(ink,surface),4.5)
+
+    def test_warm_theme_text_and_focus_contrast(self):
+        for ink,surface in [('ink','canvas'),('muted','surface'),('muted','subtle'),
+                            ('side_ink','side'),('side_ink','side_hover'),('side_muted','side'),
+                            ('ink','accent'),('ink','accent_hover'),('ink','accent_pressed'),
+                            ('disabled_ink','disabled_surface')]:
+            with self.subTest(ink=ink,surface=surface):
+                self.assertGreaterEqual(contrast(COLORS[ink],COLORS[surface]),4.5)
+        for border,surface in [('focus','surface'),('focus','canvas'),('accent','side'),('border','surface')]:
+            with self.subTest(border=border,surface=surface):
+                self.assertGreaterEqual(contrast(COLORS[border],COLORS[surface]),3)
+
+    def test_placeholder_color_is_opaque_and_readable_after_qss(self):
+        # Qt's default placeholder is translucent; application palette alone is insufficient.
+        for widget in self.window.findChildren(QLineEdit)+self.window.findChildren(QPlainTextEdit):
+            widget.ensurePolished()
+            color=widget.palette().color(QPalette.Active,QPalette.PlaceholderText)
+            self.assertEqual(color.alpha(),255)
+            self.assertGreaterEqual(contrast(color.name(),COLORS['surface']),4.5)
+
+    def test_windows_book_icon_and_installer_ico_use_same_warm_asset(self):
+        from brand_icon import render_brand_image
+        for size in (32,256):
+            image=render_brand_image(size)
+            self.assertFalse(image.isNull())
+            self.assertEqual(image.pixelColor(size//4,size*3//5).name(),COLORS['accent'])
+        target=Path(self.tmp.name)/'warm.ico'
+        self.assertTrue(render_brand_image().save(str(target),'ICO'))
+        image=QImage(str(target))
+        self.assertFalse(image.isNull())
+        self.assertEqual(image.width(),256)
+
+    def test_theme_switches_preserve_operational_fields(self):
+        self.window.minutes.setValue(37)
+        self.window.paper_cap.setValue(110)
+        self.window.dois.setPlainText('10.0000/fixture')
+        self.window.send.reset_mock()
+        for index in (1,2,0):
+            self.window.navigate(index)
+        self.assertEqual(self.window.minutes.value(),37)
+        self.assertEqual(self.window.paper_cap.value(),110)
+        self.assertEqual(self.window.dois.toPlainText(),'10.0000/fixture')
+        actions=[call.args[0]['action'] for call in self.window.send.call_args_list]
+        self.assertFalse(set(actions)&{'start','library_submit','stop','shutdown'})
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
