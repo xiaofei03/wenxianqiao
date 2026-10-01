@@ -114,7 +114,10 @@ setup or unexplained counters. Never conflate uploaded, accepted and earned poin
 ## Accessibility & Inclusion
 
 For Windows 0.3.2 the user explicitly requested more color and light motion (2026-10-01).
-Retain the violet brand; use labeled semantic status chips and selected navigation.
+On 2026-10-01 the user replaced violet with a warm, technical direction for Windows:
+graphite navigation, warm-white workspace and amber primary actions. Use one OKLCH
+token palette (converted to sRGB for Qt), labeled semantic status chips and selected
+navigation. Keep the Windows geometric book icon consistent without changing Mac assets.
 Allow 180ms heading transitions only, honor Windows animation settings and a saved
 reduce-motion checkbox. Do not animate task/log rows or delay operational controls.
 This refines the older no-animation preference for Windows only; Mac is unchanged.

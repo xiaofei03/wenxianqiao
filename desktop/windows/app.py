@@ -15,14 +15,15 @@ if not getattr(sys, 'frozen', False):
 from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json, installer_guard
 from worker_protocol import diagnostic_event
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QIcon, QDesktopServices
+from PySide6.QtGui import QIcon, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
     QScrollArea, QGraphicsOpacityEffect)
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
+from brand_icon import render_brand_image
 
-VERSION = '0.3.2'
+VERSION = '0.3.3'
 ENGINE_VERSION = '0.2.27'
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
@@ -158,8 +159,7 @@ class Window(QMainWindow):
         self.setWindowTitle('文献桥 · Windows ' + VERSION)
         self.resize(1240, 880)
         self.setMinimumSize(860, 620)
-        assets = Path(sys._MEIPASS) if getattr(sys,'frozen',False) else SOURCE/'desktop'/'assets'
-        self.setWindowIcon(QIcon(str(assets/'BookBridge.png')))
+        self.setWindowIcon(QIcon(QPixmap.fromImage(render_brand_image())))
         self.build_ui()
         self.header_effects = []
         for header in self.headers:
@@ -210,9 +210,11 @@ class Window(QMainWindow):
         brand = QLabel('文献桥')
         brand.setObjectName('brand')
         logo = QLabel()
-        logo.setPixmap(self.windowIcon().pixmap(32,32))
-        logo.setFixedWidth(34)
-        left.addWidget(row(logo,brand,button('收起',self.toggle_sidebar)))
+        logo.setPixmap(self.windowIcon().pixmap(40,40))
+        logo.setFixedWidth(42)
+        collapse = button('收起',self.toggle_sidebar)
+        collapse.setObjectName('sideButton')
+        left.addWidget(row(logo,brand,collapse))
         account_heading = QLabel('科研通账号')
         account_heading.setObjectName('section')
         left.addWidget(account_heading)
@@ -227,12 +229,16 @@ class Window(QMainWindow):
         left.addWidget(self.password)
         self.login_button = button('登录科研通',self.login)
         self.logout_button = button('退出登录',self.logout)
+        self.login_button.setObjectName('sideButton')
+        self.logout_button.setObjectName('sideButton')
         left.addWidget(row(self.login_button,self.logout_button))
         self.remember_login = QCheckBox('记住登录（本机加密）')
+        self.remember_login.setObjectName('sideCheck')
         self.remember_login.setEnabled(os.name == 'nt')
         self.remember_login.toggled.connect(self.update_remember)
         left.addWidget(self.remember_login)
         self.account = QLabel('尚未登录 · 积分未获取')
+        self.account.setObjectName('sideLabel')
         self.account.setWordWrap(True)
         left.addWidget(self.account)
         left.addSpacing(12)
@@ -244,8 +250,11 @@ class Window(QMainWindow):
         form = QFormLayout()
         form.addRow('运行分钟', self.minutes)
         form.addRow('上传上限', self.upload_cap)
+        for field in (self.minutes,self.upload_cap):
+            form.labelForField(field).setObjectName('sideLabel')
         left.addLayout(form)
         self.unverified = QCheckBox('允许上传未核查许可文件')
+        self.unverified.setObjectName('sideCheck')
         self.unverified.clicked.connect(self.confirm_unverified)
         left.addWidget(self.unverified)
         self.start_button = button('启动应助',self.start_help)
@@ -261,10 +270,11 @@ class Window(QMainWindow):
             self.nav_buttons.append(nav)
         left.addStretch()
         self.version_label = QLabel(f'v{VERSION} · 引擎 {ENGINE_VERSION}')
-        self.version_label.setObjectName('muted')
+        self.version_label.setObjectName('sideMuted')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.version_label.setToolTip('当前运行版本，不代表已联网检查更新。')
         side_scroll = QScrollArea()
+        side_scroll.setObjectName('sideScroll')
         side_scroll.setMinimumWidth(270)
         side_scroll.setWidgetResizable(True)
         side_scroll.setFrameShape(QScrollArea.NoFrame)
@@ -276,6 +286,7 @@ class Window(QMainWindow):
         shell.setSpacing(0)
         shell.addWidget(side_scroll,1)
         footer = QWidget()
+        footer.setObjectName('sidePanel')
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(20,8,20,12)
         footer_layout.addWidget(self.start_button)
@@ -283,7 +294,9 @@ class Window(QMainWindow):
         for nav in self.nav_buttons:
             footer_layout.addWidget(nav)
         footer_layout.addWidget(self.version_label)
-        footer_layout.addWidget(button('打开诊断日志目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root)))))
+        diagnostics = button('打开诊断日志目录', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root))))
+        diagnostics.setObjectName('sideButton')
+        footer_layout.addWidget(diagnostics)
         shell.addWidget(footer)
         self.split.addWidget(self.sidebar)
         self.stack = QStackedWidget()
@@ -1006,6 +1019,8 @@ def main():
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True,exist_ok=True)
         def capture():
+            # Deterministic previews only: do not capture a half-faded title.
+            window.reduce_motion.setChecked(True)
             window.handle_event(dict(type='snapshot',jobs=[
                 dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
                 dict(id='DEMO2',title='示例：正在查找合格全文',doi='10.0000/demo-two',state='lookup',acceptance='not_verified'),

@@ -41,7 +41,7 @@ def run(build_root, output):
     gui_env = dict(os.environ, QT_QPA_PLATFORM='windows')
     execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45, env=gui_env)
     gui = json.loads((data/'installed-smoke/gui-smoke-report.json').read_text(encoding='utf-8'))
-    assert all(gui['checks'].values()) and gui['version'] == '0.3.2' and gui['engine_version'] == '0.2.27'
+    assert all(gui['checks'].values()) and gui['version'] == '0.3.3' and gui['engine_version'] == '0.2.27'
     checks['installed_gui_and_engine_start_exit'] = True
     execute([sys.executable, Path(__file__).with_name('smoke.py'), '--engine',
              target/'engine/helper-engine.exe', '--output', data/'installed-protocol'], timeout=90)

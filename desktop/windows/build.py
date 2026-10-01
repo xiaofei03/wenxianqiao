@@ -13,14 +13,14 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = '0.3.2'
+VERSION = '0.3.3'
 
 
 def source_files():
     result = list((ROOT/'scripts').glob('*.py'))
     result += list((ROOT/'desktop'/'windows').glob('*.py'))
     result += [ROOT/name for name in ('desktop/windows/BUILD.cmd','desktop/windows/requirements.txt',
-        'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py','desktop/assets/BookBridge.png',
+        'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py',
         'zotero-extension/manifest.json','zotero-extension/bootstrap.js','requirements.txt')]
     result += list((ROOT/'zotero-extension'/'icons').glob('*.png'))
     return sorted(set(result))
@@ -89,9 +89,9 @@ def build(output, compiler=None):
     # Absolute outputs prevent a relative --output-root being prepended twice.
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    from PySide6.QtGui import QImage
+    from brand_icon import render_brand_image
     icon = output/'BookBridge.ico'
-    image = QImage(str(ROOT/'desktop/assets/BookBridge.png')).scaled(256,256)
+    image = render_brand_image(256)
     if not image.save(str(icon),'ICO'):
         raise RuntimeError('icon_conversion_failed')
     common = [sys.executable,'-m','PyInstaller','--onedir','--noconfirm',
@@ -101,8 +101,7 @@ def build(output, compiler=None):
               '--hidden-import','win32file','--hidden-import','win32pipe']
     run(common+['--name','helper-engine','--exclude-module','PySide6','--exclude-module','PIL',
         '--collect-all','pypdf','--hidden-import','core_api',ROOT/'scripts/desktop_worker.py'])
-    run(common+['--windowed','--name','Wenxianqiao','--icon',icon,
-        '--add-data',str(ROOT/'desktop/assets/BookBridge.png')+os.pathsep+'.',ROOT/'desktop/windows/app.py'])
+    run(common+['--windowed','--name','Wenxianqiao','--icon',icon,ROOT/'desktop/windows/app.py'])
     app = output/'dist'/'Wenxianqiao'
     shutil.copytree(output/'dist'/'helper-engine', app/'engine')
     sys.path.insert(0,str(ROOT/'desktop'))
