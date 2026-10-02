@@ -37,6 +37,7 @@ jobs:
           name: parity-candidate-${{ matrix.os }}
           path: |
             _work/parity-candidate/**
+            !_work/parity-candidate/installed/安装 空间/**
             _work/windows-build/**/*-Setup.exe
             _work/windows-build/**/build_identity.json
           retention-days: 7
