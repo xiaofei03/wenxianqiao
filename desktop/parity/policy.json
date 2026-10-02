@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "policy_version": "1.0.0",
+  "product": "wenxianqiao",
+  "platforms": {
+    "macos": {
+      "system": "Darwin",
+      "architecture": "arm64",
+      "target": "macOS 14+ / Apple Silicon"
+    },
+    "windows": {
+      "system": "Windows",
+      "architecture": "x86_64",
+      "target": "Windows 11 x64"
+    }
+  },
+  "features": {
+    "login": "登录、恢复会话、退出、切换账号与错误提示",
+    "provider_config": "联系邮箱、可选密钥、缺配置/限流/授权失败的分开说明",
+    "auto_checkin": "自动签到开关、默认值、调度与结果",
+    "help_control": "启动、运行期限、上传上限、安全停止和再次启动",
+    "upload_authority": "未核查许可开关与确认；不降低身份/文件核验",
+    "request_title": "标题检索、作者年份核对、DOI追加与去重",
+    "request_batch": "最多30篇队列及明确目的地",
+    "request_budget": "悬赏、单篇/整批上限、高速费用与预留积分",
+    "pdf_identity": "DOI/arXiv、题名、作者、版本、可读性与完整性",
+    "source_scheduler": "并发、合并、配额、退避与冷却后的恢复",
+    "wrong_page": "错页隔离、已有PDF有限重查、无不明POST重发",
+    "local_delivery": "中文路径、同名文件、不覆盖用户文件",
+    "zotero_delivery": "查重、指定分类、托管PDF和哈希回读",
+    "metadata_repair": "卷期/页码/文章号准确映射且不覆盖用户字段",
+    "acceptance": "对应文件、已验证导入后采纳、未知回执不重发",
+    "task_filters": "相同状态集合、全量计数、分页及切换不改任务",
+    "upload_statistics": "累计已确认上传与本轮尝试分开、账号切换清空",
+    "logs_and_errors": "同一状态字典、简洁中文、技术明细、脱敏与有界日志",
+    "balance_refresh": "空闲/忙碌刷新与付费前复核",
+    "ai_connection": "同默认/保存偏好、相同白名单和预算、非公网",
+    "restart_recovery": "保留任务、授权与不确定写入账本，不重置预算",
+    "cache_protection": "缓存清理不触及Zotero托管PDF和用户下载",
+    "settings_persistence": "新安装与升级分别核对，保留用户选择",
+    "keyboard_accessibility": "焦点顺序、键盘可达、文字对比、减少动效"
+  },
+  "suites": [
+    "engine_regression",
+    "ipc_contract",
+    "packaged_engine",
+    "installed_lifecycle",
+    "install_upgrade_uninstall",
+    "offline_end_to_end",
+    "native_zotero",
+    "security_and_data",
+    "performance_and_soak"
+  ],
+  "scenes": [
+    "signed_out",
+    "help_running",
+    "help_review",
+    "help_stopping",
+    "title_search",
+    "request_waiting",
+    "zotero_complete",
+    "provider_settings",
+    "sidebar_collapsed",
+    "long_text",
+    "reduced_motion"
+  ],
+  "layouts": {
+    "macos": [
+      "standard-1x",
+      "compact-1x",
+      "compact-2x"
+    ],
+    "windows": [
+      "standard-100",
+      "compact-100",
+      "compact-125",
+      "compact-150",
+      "compact-200"
+    ]
+  },
+  "defaults": {
+    "help_minutes": "integer",
+    "upload_cap": "integer",
+    "allow_unverified": "boolean",
+    "auto_checkin": "boolean",
+    "request_enabled": "boolean",
+    "reward": "integer",
+    "per_paper_cap": "integer",
+    "batch_cap": "integer",
+    "fast_download": "boolean",
+    "auto_reward": "boolean",
+    "ai_enabled": "boolean",
+    "destination": "string",
+    "retry_minutes": "integer",
+    "balance_idle_seconds": "integer",
+    "balance_busy_seconds": "integer",
+    "max_dois": "integer"
+  },
+  "labels": [
+    "help_workbench",
+    "request_workbench",
+    "provider_settings",
+    "start",
+    "stop",
+    "uploaded_total",
+    "run_attempts",
+    "needs_review",
+    "waiting_pdf",
+    "imported",
+    "accepted",
+    "missing_pdf"
+  ],
+  "tokens": [
+    "accent",
+    "canvas",
+    "sidebar",
+    "text",
+    "success",
+    "warning",
+    "error",
+    "spacing_unit",
+    "control_height",
+    "corner_radius",
+    "heading_size",
+    "body_size",
+    "motion_ms"
+  ],
+  "allowed_differences": [
+    "os_window_chrome",
+    "font_rasterization",
+    "native_file_dialog",
+    "shortcut_modifier",
+    "os_storage_crypto_ipc"
+  ],
+  "ui_assertions": [
+    "no_overlap",
+    "no_clipping",
+    "sidebar_without_scroll",
+    "all_actions_reachable",
+    "labels_match_spec",
+    "state_matches_fixture",
+    "design_matches_spec"
+  ],
+  "review_assertions": [
+    "features_identical",
+    "defaults_identical",
+    "chinese_labels_identical",
+    "app_layout_identical",
+    "design_tokens_identical",
+    "native_exceptions_only",
+    "installed_artifacts_reviewed",
+    "no_unresolved_gaps"
+  ]
+}
