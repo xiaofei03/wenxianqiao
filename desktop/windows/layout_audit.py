@@ -3,10 +3,21 @@ from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QScrollArea
 
 
+def request_report(window):
+    names=('request_form','enable_request','policy_summary','submit_button','filters',
+           'task_table','task_detail')
+    boxes={name:QRect(getattr(window,name).mapTo(window,getattr(window,name).rect().topLeft()),
+                     getattr(window,name).size()) for name in names}
+    overlaps=[(a,b) for i,a in enumerate(names) for b in names[i+1:] if boxes[a].intersects(boxes[b])]
+    return dict(no_overlap=not overlaps,all_inside=all(window.rect().contains(b) for b in boxes.values()),
+                task_list_visible=window.task_table.height()>=100,
+                no_whole_page_scroll=not isinstance(window.stack.widget(1),QScrollArea))
+
+
 def sidebar_report(window):
     names = ('collapse_button','remember_login','username','password','login_button',
              'logout_button','account','minutes','upload_cap','unverified','start_button',
-             'stop_button','version_label','diagnostics_button')
+             'stop_button','version_label','diagnostics_button','auto_checkin')
     widgets = [(name,getattr(window,name)) for name in names]
     widgets += [(f'navigation_{i}',widget) for i,widget in enumerate(window.nav_buttons)]
     rectangles = {}

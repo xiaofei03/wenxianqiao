@@ -13,14 +13,17 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = '0.3.4'
+sys.path.insert(0,str(ROOT/'scripts'))
+from product_contract import RELEASE, CONTRACT_PATH
+VERSION = RELEASE['product_version']
 
 
 def source_files():
     result = list((ROOT/'scripts').glob('*.py'))
+    result.append(CONTRACT_PATH)
     result += list((ROOT/'desktop'/'windows').glob('*.py'))
     result += [ROOT/name for name in ('desktop/windows/BUILD.cmd','desktop/windows/requirements.txt',
-        'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py',
+        'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py','desktop/build_identity.py',
         'zotero-extension/manifest.json','zotero-extension/bootstrap.js','requirements.txt')]
     result += list((ROOT/'zotero-extension'/'icons').glob('*.png'))
     return sorted(set(result))
@@ -97,6 +100,7 @@ def build(output, compiler=None):
     common = [sys.executable,'-m','PyInstaller','--onedir','--noconfirm',
               '--distpath',output/'dist','--workpath',output/'work','--specpath',output,
               '--paths',ROOT/'scripts','--hidden-import','win32crypt','--hidden-import','win32security',
+              '--add-data',str(CONTRACT_PATH)+os.pathsep+'.',
               '--hidden-import','win32api','--hidden-import','win32event',
               '--hidden-import','win32file','--hidden-import','win32pipe']
     run(common+['--name','helper-engine','--exclude-module','PySide6','--exclude-module','PIL',
@@ -106,6 +110,8 @@ def build(output, compiler=None):
     shutil.copytree(output/'dist'/'helper-engine', app/'engine')
     sys.path.insert(0,str(ROOT/'desktop'))
     from build_extension import build_extension
+    from build_identity import write_identity
+    write_identity(ROOT,app/'build_identity.json')
     build_extension(ROOT/'zotero-extension',app/'wenxianqiao-zotero.xpi')
     shutil.copy2(ROOT/'desktop/windows/README.md',app/'README.md')
     licenses = app/'Licenses'

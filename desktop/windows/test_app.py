@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit
 from PySide6.QtGui import QPalette, QImage
 from PySide6.QtCore import QProcess, Qt
 from app import Window, Records, VERSION, ENGINE_VERSION, label
+from product_contract import CONTRACT, DEFAULTS, STATE_LABELS
 from theme import COLORS, PALETTE, apply_theme
 
 QT = QApplication.instance() or QApplication([])
@@ -26,20 +27,30 @@ def contrast(first, second):
 
 
 class UITests(unittest.TestCase):
+    def test_request_form_never_overlaps_or_pushes_task_actions_below_viewport(self):
+        from layout_audit import request_report
+        self.window.navigate(1)
+        self.window.resize(*CONTRACT['minimum_client_size'])
+        for _ in range(2):
+            QT.processEvents()
+            self.assertTrue(all(request_report(self.window).values()),str(request_report(self.window)))
+            self.window.toggle_policy()
+
     def test_all_sidebar_controls_fully_visible_without_scrolling(self):
         from layout_audit import sidebar_report
-        for width,height in ((860,620),(1024,728),(1240,880)):
+        minimum=tuple(CONTRACT['minimum_client_size'])
+        for width,height in (minimum,(1100,780),(1280,800)):
             self.window.resize(width,height)
             QT.processEvents()
             report=sidebar_report(self.window)
             # A native Windows desktop may clamp larger requested windows to its
             # available screen (the CI desktop is smaller than 1240x880). Audit
             # every control in the actual viewport, and enforce the exact minimum.
-            if (width,height)==(860,620):
+            if (width,height)==minimum:
                 self.assertEqual(report['window_size'],[width,height])
             else:
-                self.assertGreaterEqual(report['window_size'][0],860)
-                self.assertGreaterEqual(report['window_size'][1],620)
+                self.assertGreaterEqual(report['window_size'][0],minimum[0])
+                self.assertGreaterEqual(report['window_size'][1],minimum[1])
                 self.assertLessEqual(report['window_size'][0],width)
                 self.assertLessEqual(report['window_size'][1],height)
             self.assertTrue(all(report['checks'].values()),str(report))
@@ -92,7 +103,7 @@ class UITests(unittest.TestCase):
         self.window.send.assert_not_called()
 
     def test_run_controls_and_navigation_stay_visible_at_minimum_size(self):
-        self.window.resize(860,620)
+        self.window.resize(*CONTRACT['minimum_client_size'])
         QT.processEvents()
         for widget in [self.window.start_button,self.window.stop_button,self.window.version_label,*self.window.nav_buttons]:
             point=widget.mapTo(self.window,widget.rect().center())
@@ -192,12 +203,41 @@ class UITests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_defaults_and_budget_boundary(self):
-        self.assertEqual(self.window.policy(),dict(reward=10,point_cap=120,batch_cap=500,
+        self.assertEqual(self.window.policy(),dict(reward=10,point_cap=120,batch_cap=200,
             wait_minutes=5,fast=True,auto_reward=True,enable_request=True))
         self.window.paper_cap.setValue(1000)
         self.assertEqual(self.window.paper_cap.value(),120)
         self.assertFalse(self.window.unverified.isChecked())
         self.assertTrue(self.window.ai.isChecked())
+
+    def test_checkin_uses_visible_preference_on_login_and_restore(self):
+        self.assertTrue(self.window.auto_checkin.isChecked())
+        self.window.username.setText('synthetic@example.org')
+        self.window.password.setText('synthetic-only')
+        self.window.login()
+        self.assertTrue(self.window.send.call_args.args[0]['auto_checkin'])
+        self.window.auto_checkin.setChecked(False)
+        self.window.credentials={'login':{'session':[]}}
+        self.window.login()
+        self.assertFalse(self.window.send.call_args.args[0]['auto_checkin'])
+        self.window.credentials={'login':{'session':[{'synthetic':True}]}}
+        self.window.restore_login()
+        self.assertFalse(self.window.send.call_args.args[0]['auto_checkin'])
+
+    def test_upgrade_preserves_explicit_preferences_and_never_restores_upload_permission(self):
+        self.window.prefs={'batch_cap':500,'auto_checkin':False,'ai':False,'minutes':37,
+                           'upload_cap':19,'unverified_sharing':True}
+        self.window.restore_fields()
+        self.assertEqual(self.window.batch_cap.value(),500)
+        self.assertFalse(self.window.auto_checkin.isChecked())
+        self.assertFalse(self.window.ai.isChecked())
+        self.assertEqual(self.window.minutes.value(),37)
+        self.assertEqual(self.window.upload_cap.value(),19)
+        self.assertFalse(self.window.unverified.isChecked())
+
+    def test_display_state_is_common_contract(self):
+        for key,value in STATE_LABELS.items():
+            self.assertEqual(label(key),value)
 
     def test_filter_is_read_only(self):
         self.window.filters.setCurrentIndex(1)

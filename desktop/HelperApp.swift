@@ -7,7 +7,7 @@ enum AppVersion {
         if let build=info["CFBundleVersion"] as? String, !build.isEmpty { return "v\(version) · 构建 \(build)" }
         return "v\(version)"
     }
-    static let label=makeLabel(Bundle.main.infoDictionary ?? [:])
+    static let label="v\(ProductContract.release["product_version"]!) · 引擎 \(ProductContract.release["engine_version"]!)"
 }
 
 enum VaultIO {
@@ -33,12 +33,10 @@ enum Theme {
                      green: gamma(-1.2684380046*x+2.6097574011*y-0.3413193965*z),
                      blue: gamma(-0.0041960863*x-0.7034186147*y+1.707614701*z))
     }
-    static let accent = Color(nsColor:NSColor(name:"HelperAccent") { appearance in
-        if appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua {
-            return NSColor(srgbRed:0.73,green:0.64,blue:1,alpha:1)
-        }
-        return NSColor(srgbRed:0.39,green:0.28,blue:0.70,alpha:1)
-    })
+    static let accent = ProductContract.color("accent")
+    static let canvas = ProductContract.color("canvas")
+    static let sidebar = ProductContract.color("side")
+    static let sideInk = ProductContract.color("side_ink")
     static let muted = Color.primary.opacity(0.72)
 }
 
@@ -56,9 +54,15 @@ struct LogLine: Identifiable {
     let time: Date
     let text: String
     var detailOnly = false
+    var technicalText: String? = nil
 }
 
 func stateLabel(_ value: String) -> String {
+    if let label=ProductContract.state(value) { return label }
+    return legacyStateLabel(value)
+}
+
+private func legacyStateLabel(_ value: String) -> String {
     ["booting":"正在启动引擎", "signed_out":"尚未登录", "signing_in":"正在登录",
      "ready":"已就绪", "running":"正在应助", "recovering":"网络恢复中", "checking_uploads":"正在核实上传",
      "stopping":"正在安全停止", "stopped":"已停止", "completed":"本轮已完成",
@@ -84,7 +88,7 @@ func stateLabel(_ value: String) -> String {
      "unsupported_resource":"非论文资源",
      "slow_lookup_pending":"等待慢速补查",
      "request_no_longer_eligible":"求助已变化", "title_mismatch":"题名不一致",
-     "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? value
+     "identity_or_size_needs_review":"文件需核验", "version_needs_review":"版本需核验"] [value] ?? "待核对"
 }
 
 func licenseReasonLabel(_ value: String) -> String {
@@ -120,6 +124,7 @@ func logValue(_ key: String, _ value: Any) -> String {
 }
 
 func reasonLabel(_ value: String) -> String {
+    if let label=ProductContract.reason(value) { return label }
     if value.hasPrefix("request_form_changed:") {
         let field=String(value.dropFirst("request_form_changed:".count))
         let label=["form":"求助表单","action":"提交地址","csrf":"会话校验字段","balance":"余额字段","close_date":"截止日期"][field] ?? "表单字段"
@@ -264,11 +269,11 @@ final class AppModel: ObservableObject {
     @Published var counts: [String:Int] = [:]
     @Published var username = ""
     @Published var password = ""
-    @Published var minutesText = "15"
-    @Published var uploadLimitText = "30"
+    @Published var minutesText = String(ProductContract.integer("help_minutes"))
+    @Published var uploadLimitText = String(ProductContract.integer("upload_cap"))
     @Published var runAttempts = 0
     @Published var showingRequest = false
-    @Published var autoCheckin = true
+    @Published var autoCheckin = ProductContract.flag("auto_checkin")
     @Published var checkinStatus = ""
     @Published var checkinMessage = "登录后检查；每天北京时间 08:00 自动检查"
     @Published var contactEmail = ""
@@ -309,15 +314,15 @@ final class AppModel: ObservableObject {
     @Published var libraryPage = 0
     @Published var libraryFilteredTotal = 0
     @Published var librarySubmitting = false
-    @Published var batchCap = "200"
-    @Published var aiEnabled = true
+    @Published var batchCap = String(ProductContract.integer("batch_cap"))
+    @Published var aiEnabled = ProductContract.flag("ai_enabled")
     var aiPreferred = CommandLine.arguments.contains("--self-test") ? true :
         (UserDefaults.standard.object(forKey:"aiConnectionPreferred") as? Bool ?? true)
-    @Published var requestReward = "10"
-    @Published var requestCap = "120"
-    @Published var requestWait = "5"
-    @Published var requestFast = true
-    @Published var requestAutoReward = true
+    @Published var requestReward = String(ProductContract.integer("reward"))
+    @Published var requestCap = String(ProductContract.integer("per_paper_cap"))
+    @Published var requestWait = String(ProductContract.integer("retry_minutes"))
+    @Published var requestFast = ProductContract.flag("fast_download")
+    @Published var requestAutoReward = ProductContract.flag("auto_reward")
     @Published var requestID = ""
     @Published var requestReserved = 0
     @Published var requestHandoff = false
@@ -342,7 +347,32 @@ final class AppModel: ObservableObject {
             dataRoot = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(personal ? "personal" : "engine")
         } else { dataRoot = personal ? standard.appendingPathComponent("Personal Downloads",isDirectory:true) : standard }
         aiEnabled=aiPreferred
+        if !CommandLine.arguments.contains("--self-test") { restorePreferences() }
         if launch { startEngine() }
+    }
+    var preferencesKey:String { isPersonal ? "desktopRequestPreferences" : "desktopHelpPreferences" }
+    func restorePreferences() {
+        let saved=UserDefaults.standard.dictionary(forKey:preferencesKey) ?? [:]
+        for (key,path) in [("minutes",\AppModel.minutesText),("upload_cap",\AppModel.uploadLimitText),
+                           ("reward",\AppModel.requestReward),("point_cap",\AppModel.requestCap),
+                           ("batch_cap",\AppModel.batchCap),("wait_minutes",\AppModel.requestWait)] {
+            if let value=saved[key] as? String { self[keyPath:path]=value }
+        }
+        if let value=saved["auto_checkin"] as? Bool { autoCheckin=value }
+        if let value=saved["fast"] as? Bool { requestFast=value }
+        if let value=saved["auto_reward"] as? Bool { requestAutoReward=value }
+        if let value=saved["enable_request"] as? Bool { enableRequest=value }
+        if let value=saved["destination"] as? String { downloadDirectory=value }
+        // Never restore the session-only upload permission or silently select a Zotero target.
+    }
+    func savePreferences() {
+        guard !CommandLine.arguments.contains("--self-test") else { return }
+        var saved=UserDefaults.standard.dictionary(forKey:preferencesKey) ?? [:]
+        saved.merge(["minutes":minutesText,"upload_cap":uploadLimitText,"auto_checkin":autoCheckin,
+                     "reward":requestReward,"point_cap":requestCap,"batch_cap":batchCap,
+                     "wait_minutes":requestWait,"fast":requestFast,"auto_reward":requestAutoReward,
+                     "enable_request":enableRequest,"destination":downloadDirectory]) { _,new in new }
+        UserDefaults.standard.set(saved,forKey:preferencesKey)
     }
     var busy: Bool { requestHandoff || ["booting","signing_in","running","recovering","checking_uploads","stopping","downloading"].contains(state) }
     var canConfigure: Bool { !busy && providerPeer?.busy != true && state != "engine_exited" }
@@ -541,6 +571,12 @@ final class AppModel: ObservableObject {
             }
         case "log":
             guard let event=object["event"] as? [String:Any] else { return }
+            if let technical=object["technical_text"] as? String {
+                let display=object["display_text"] as? String
+                logs.append(LogLine(time:Date(),text:display ?? technical,detailOnly:display == nil,technicalText:technical))
+                if logs.count > 300 { logs.removeFirst(logs.count-300) }
+                return
+            }
             let stage=event["stage"] as? String ?? event["status"] as? String ?? "event"
             let labels=["site_request":"请求网站", "site_response":"网站响应", "pdf_lookup":"查找全文",
                         "pdf_result":"文件核验", "item_finished":"条目处理结束", "upload_acknowledged":"上传已确认",
@@ -950,17 +986,20 @@ struct ContentView: View {
                             VStack(alignment:.leading,spacing:4) {
                                 Text(job.title.isEmpty ? job.id : job.title).font(.system(size:14,weight:.medium)).lineLimit(2)
                                     .help(job.title)
-                                Text(job.doi.isEmpty ? job.id : job.doi).font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).lineLimit(1)
                             }.padding(.vertical,6)
                         }.width(min:200,ideal:360)
+                        TableColumn("DOI") { job in
+                            Text(job.doi.isEmpty ? job.id : job.doi).font(.system(size:12,design:.monospaced))
+                                .foregroundStyle(Theme.muted).lineLimit(1).help(job.doi)
+                        }.width(210)
                         TableColumn("处理状态") { job in
                             Text(job.state == "ready" ? "待上传（PDF已核验）" : stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
                                 .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" :
                                       job.reason.isEmpty ? stateLabel(job.state) : licenseReasonLabel(job.reason))
                         }.width(130)
                         TableColumn("采纳") { job in
-                            Text(job.acceptance == "pending" ? "待审核" : "未核实").foregroundStyle(Theme.muted)
-                        }.width(60)
+                            Text(stateLabel(job.acceptance)).foregroundStyle(Theme.muted)
+                        }.width(100)
                     }.accessibilityIdentifier("jobs-table")
                 }
                 Divider()
@@ -991,7 +1030,7 @@ struct ContentView: View {
                                 ForEach(visibleLogs) { line in
                                     HStack(alignment:.top,spacing:10) {
                                         Text(line.time,style:.time).font(.system(size:12,design:.monospaced)).foregroundStyle(Theme.muted).frame(width:78,alignment:.leading)
-                                        Text(line.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                                        Text(showDetails ? line.technicalText ?? line.text : line.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
                                     }.font(.system(size:13)).id(line.id)
                                 }
                             }.padding(.vertical,8)
@@ -1007,8 +1046,9 @@ struct ContentView: View {
             }
         }
         }
-        .frame(minWidth:880,minHeight:660)
-        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .frame(minWidth:ProductContract.minimum[0],minHeight:ProductContract.minimum[1])
+        .background(appearance == .dark ? Color(nsColor:.windowBackgroundColor) : Theme.canvas).tint(Theme.accent)
+        .onChange(of:[model.minutesText,model.uploadLimitText,String(model.autoCheckin)]) { _,_ in model.savePreferences() }
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
         .alert("允许上传未核查许可文件？",isPresented:$model.showSharingWarning) {
@@ -1030,8 +1070,8 @@ struct ContentView: View {
             let sectionGap: CGFloat = min(32,max(12,(geometry.size.height-550)/5))
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
-                    Image(nsImage:NSImage(contentsOfFile:Bundle.main.path(forResource:"AppIcon",ofType:"icns") ?? "") ?? NSImage())
-                        .resizable().scaledToFit().frame(width:40,height:40).accessibilityHidden(true)
+                    Image(systemName:"book.closed.fill").font(.system(size:28)).foregroundStyle(Theme.accent)
+                        .frame(width:40,height:40).accessibilityHidden(true)
                     Text("文献桥").font(.title3.bold())
                     Spacer(minLength:8)
                     sidebarToggle
@@ -1123,7 +1163,7 @@ struct ContentView: View {
                 Divider().padding(.vertical,sectionGap / 2)
                 VStack(alignment:.leading,spacing:12) {
                 Button { model.showSettings=true } label: {
-                    Label("配置免费渠道…",systemImage:"slider.horizontal.3")
+                    Label(ProductContract.label("provider_settings"),systemImage:"slider.horizontal.3")
                         .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
                 }.tint(.primary).disabled(!model.canConfigure)
                     .accessibilityIdentifier("configure-button")
@@ -1140,7 +1180,9 @@ struct ContentView: View {
                     .accessibilityIdentifier("app-version")
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
-        .background(Color(nsColor:.controlBackgroundColor))
+        .foregroundStyle(Theme.sideInk)
+        .environment(\.colorScheme,.dark)
+        .background(Theme.sidebar)
         }
     }
     func navigationButton(_ title:String, icon:String, request:Bool) -> some View {
@@ -1153,7 +1195,7 @@ struct ContentView: View {
                 .background(model.showingRequest == request ? Theme.accent.opacity(0.12) : Color.clear)
                 .cornerRadius(6)
         }.buttonStyle(.plain)
-            .foregroundStyle(Color.primary)
+            .foregroundStyle(Theme.sideInk)
             .fontWeight(model.showingRequest == request ? .semibold : .regular)
             .accessibilityValue(model.showingRequest == request ? "当前工作台" : "")
             .keyboardShortcut(request ? "2" : "1",modifiers:.command)
@@ -1365,6 +1407,7 @@ struct PersonalDownloadView: View {
         .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
         .onChange(of:[model.requestReward,model.requestCap,model.batchCap,model.requestWait,
                       String(model.enableRequest),String(model.requestFast),String(model.requestAutoReward)]) { _,_ in
+            model.savePreferences()
             if accountModel.aiEnabled { accountModel.configureAI(from:model) }
         }
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
@@ -1647,10 +1690,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         let root=ContentView(model:model,personalModel:personalModel)
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:1080,height:750),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:ProductContract.standard[0],height:ProductContract.standard[1]),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title="文献桥"
         window.contentView=NSHostingView(rootView:root)
-        window.minSize=NSSize(width:880,height:680)
+        window.contentMinSize=NSSize(width:ProductContract.minimum[0],height:ProductContract.minimum[1])
         window.delegate=self
         window.center()
         if CommandLine.arguments.contains("--self-test"), ProcessInfo.processInfo.environment["HELPER_TEST_PRESENT"] == "offscreen" {
@@ -1664,6 +1707,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if CommandLine.arguments.contains("--self-test") { selfTest() }
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        model.savePreferences(); personalModel.savePreferences()
         if !model.engineRunning && !personalModel.engineRunning { return .terminateNow }
         if model.engineRunning && !model.terminating { model.shutdown() }
         if personalModel.engineRunning && !personalModel.terminating { personalModel.shutdown() }

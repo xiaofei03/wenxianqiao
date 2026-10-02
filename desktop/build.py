@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import plistlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,9 @@ import time
 import zipfile
 from build_icon import build_icon
 from build_extension import build_extension
+from build_identity import write_identity
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+from product_contract import RELEASE, CONTRACT_PATH
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -25,6 +29,7 @@ python = str(args.python.absolute())
 subprocess.run([python, '-m', 'PyInstaller', '--onedir', '--name', 'helper-engine',
     '--distpath', str(build / 'dist'), '--workpath', str(build / 'work'),
     '--specpath', str(build), '--paths', str(root / 'scripts'),
+    '--add-data', str(CONTRACT_PATH)+':.',
     '--exclude-module', 'PIL',
     '--collect-all', 'pypdf', '--hidden-import', 'free_sources', '--hidden-import', 'core_api', '--hidden-import', 'rights',
     '--hidden-import', 'paper_core', str(root / 'scripts' / 'desktop_worker.py')], check=True)
@@ -33,16 +38,18 @@ contents = app / 'Contents'
 resources = contents / 'Resources'
 (contents / 'MacOS').mkdir(parents=True)
 resources.mkdir()
+shutil.copy2(CONTRACT_PATH,resources/'product_contract.json')
+write_identity(root,resources/'build_identity.json')
 build_icon(root / 'desktop' / 'assets' / 'BookBridge.png', build,
            resources / 'AppIcon.icns')
 shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
-subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macosx14.0',
+subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', platform.machine()+'-apple-macosx14.0',
     *(['-sdk', str(args.sdk.absolute())] if args.sdk else []),
-    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'),
+    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'), str(root/'desktop/ProductContract.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
-    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion='51',
-    CFBundleShortVersionString='0.2.26', CFBundleExecutable='AbleSciHelper',
+    CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion=str(RELEASE['build']),
+    CFBundleShortVersionString=RELEASE['product_version'], CFBundleExecutable='AbleSciHelper',
     CFBundlePackageType='APPL', CFBundleIconFile='AppIcon.icns',
     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
     NSHumanReadableCopyright='Independent research helper. Not affiliated with AbleSci.')
