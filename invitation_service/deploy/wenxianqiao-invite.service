@@ -9,6 +9,8 @@ User=wenxianqiao
 Group=wenxianqiao
 WorkingDirectory=/opt/wenxianqiao-invite
 StateDirectory=wenxianqiao-invite
+StateDirectoryMode=0700
+UMask=0077
 Environment=WENXIANQIAO_INVITE_DATABASE=/var/lib/wenxianqiao-invite/invitations.sqlite
 Environment=WENXIANQIAO_ADMIN_TOKEN_FILE=/etc/wenxianqiao-invite/admin-token
 Environment=WENXIANQIAO_SIGNING_SECRET_FILE=/etc/wenxianqiao-invite/signing-secret

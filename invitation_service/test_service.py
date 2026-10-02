@@ -9,6 +9,11 @@ from service import Application, InvitationAuthority
 
 
 class ServiceTests(unittest.TestCase):
+    def test_deployed_service_keeps_invitation_state_private(self):
+        unit = (Path(__file__).parent / 'deploy/wenxianqiao-invite.service').read_text(encoding='utf-8')
+        self.assertIn('StateDirectoryMode=0700', unit)
+        self.assertIn('UMask=0077', unit)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

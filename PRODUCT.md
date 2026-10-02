@@ -26,9 +26,11 @@ an installation identifier, not hardware attestation. A determined adversary
 can patch a local executable or clone its private credential; online invitation
 control is not absolute anti-tamper protection.
 
-This candidate does not count as Windows native acceptance until the installer
-and GUI have been tested on Windows. The invitation service is independent of
-the existing `aidoc-magic.cn` application and must not alter its root proxy.
+The build57 candidate passed GitHub's Windows 2022 native installer, engine,
+GUI-layout, upgrade and uninstall checks using synthetic data. This is not a
+stable dual-platform release: a user-device UI review, isolated Zotero test,
+and long-running soak remain deferred. The invitation service is independent
+of the existing `aidoc-magic.cn` application and must not alter its root proxy.
 
 ## Sidebar and brand refinement (2026-10-02, build56 local candidate)
 
