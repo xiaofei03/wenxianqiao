@@ -3,6 +3,7 @@ import re
 import time
 from urllib.parse import urlsplit, urljoin, parse_qs
 from assist_bot import Page, BASE, Halt
+from product_contract import DEFAULTS
 
 
 def balance(html):
@@ -74,7 +75,7 @@ class AccountPoints:
 
     def tick(self, site, emit, busy=False):
         now = time.monotonic()
-        interval = 120 if busy else 60
+        interval = DEFAULTS['balance_busy_seconds'] if busy else DEFAULTS['balance_idle_seconds']
         if now >= self.next_balance and now-self.last_balance >= interval:
             self.next_balance = now + interval
             try:

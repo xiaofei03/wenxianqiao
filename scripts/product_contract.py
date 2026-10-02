@@ -14,9 +14,3 @@ TOKENS = CONTRACT['design_tokens']
 STATE_LABELS = CONTRACT['state_labels']
 REASON_LABELS = CONTRACT['reason_labels']
 STAGE_LABELS = CONTRACT['stage_labels']
-
-
-def common_spec():
-    """Specification only; NOT an observation of an installed application."""
-    return {key: CONTRACT[key] for key in
-            ('defaults', 'labels', 'design_tokens', 'minimum_client_size')}

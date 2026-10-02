@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import library_mcp as mcp
+from platform_runtime import private_file
 from desktop_worker import DesktopWorker
 from personal_download import DownloadError
 
@@ -28,7 +29,7 @@ class MCPTests(unittest.TestCase):
         mcp.validate_tool('submit_dois',args)
         with self.assertRaises(ValueError):
             mcp.validate_tool('submit_dois',dict(args,dois=args['dois']+['10.1234/extra']))
-        with tempfile.TemporaryDirectory(dir='/tmp',prefix='wxq-') as tmp:
+        with tempfile.TemporaryDirectory(dir=None if os.name == 'nt' else '/tmp',prefix='wxq-') as tmp:
             path=Path(tmp)/'c.sock'
             server=mcp.LocalServer(path,lambda c:dict(count=len(c['arguments']['dois'])))
             try:
@@ -52,13 +53,17 @@ class MCPTests(unittest.TestCase):
         callback.assert_not_called()
     def test_socket_roundtrip_and_permissions(self):
         # Unix socket paths must fit macOS sockaddr_un. Isolated temp only.
-        with tempfile.TemporaryDirectory(dir='/tmp',prefix='wxq-') as tmp:
+        with tempfile.TemporaryDirectory(dir=None if os.name == 'nt' else '/tmp',prefix='wxq-') as tmp:
             path=Path(tmp)/'c.sock'
             server=mcp.LocalServer(path,lambda c:dict(ok=c['name']))
             try:
-                self.assertEqual(path.stat().st_mode & 0o777,0o600)
+                if os.name == 'nt':
+                    self.assertTrue(private_file(server.path))
+                else:
+                    self.assertEqual(path.stat().st_mode & 0o777,0o600)
                 self.assertEqual(mcp.call_app(path,'status',{}),dict(ok='status'))
-                with self.assertRaises(ValueError): mcp.LocalServer(path,lambda c:{})
+                with self.assertRaises(BlockingIOError if os.name == 'nt' else ValueError):
+                    mcp.LocalServer(path,lambda c:{})
             finally: server.close()
     def test_app_disabled_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:

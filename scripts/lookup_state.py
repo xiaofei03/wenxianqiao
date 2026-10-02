@@ -11,6 +11,7 @@ import sqlite3
 import time
 import uuid
 from email.utils import parsedate_to_datetime
+from platform_runtime import protect_path
 
 
 def retry_delay(raw, now=None):
@@ -31,6 +32,7 @@ class LookupState:
         self.owner = self.key(os.environ.get('BOOKBRIDGE_RESULT_FILE') or 'process:'+str(os.getpid()))
         folder = Path(root)
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        protect_path(folder)
         self.path = folder/'lookup.sqlite'
         if self.path.is_symlink():
             raise ValueError('lookup_state_symlink')
@@ -46,7 +48,7 @@ class LookupState:
                 CREATE TABLE IF NOT EXISTS api_pacing(host TEXT PRIMARY KEY,gap REAL,
                     healthy INTEGER,updated REAL);
             ''')
-        os.chmod(self.path, 0o600)
+        protect_path(self.path)
 
     def connect(self):
         # Explicit closing: sqlite connection context alone only commits.

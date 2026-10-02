@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -53,10 +54,13 @@ class BotTests(unittest.TestCase):
 
     def test_sigterm_read_stop_exits_cleanly_but_schema_error_does_not(self):
         import signal
-        code = '''import signal, sys
+        code = '''import os, signal, sys, threading
 import assist_bot as bot
 def work():
     signal.signal(signal.SIGTERM, lambda *_: bot.STOP.set())
+    if os.name == 'nt':
+        # Windows terminate() is forceful; desktop shutdown uses a control pipe.
+        threading.Thread(target=lambda: (sys.stdin.readline(), bot.STOP.set()), daemon=True).start()
     print('ready', flush=True)
     bot.STOP.wait(5)
     if sys.argv[1] == 'schema':
@@ -68,10 +72,13 @@ sys.exit(bot.cli())
         for mode, expected in [('read', 0), ('schema', 2)]:
             child = subprocess.Popen([sys.executable, '-c', code, mode],
                                      cwd=Path(__file__).parent, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
+                                     stderr=subprocess.PIPE, stdin=subprocess.PIPE, text=True)
             try:
                 self.assertEqual(child.stdout.readline().strip(), 'ready')
-                child.send_signal(signal.SIGTERM)
+                if os.name == 'nt':
+                    child.stdin.write('stop\n'); child.stdin.flush()
+                else:
+                    child.send_signal(signal.SIGTERM)
                 _, err = child.communicate(timeout=5)
                 self.assertEqual(child.returncode, expected)
                 self.assertEqual(json.loads(err.splitlines()[-1])['status'],

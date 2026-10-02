@@ -29,30 +29,8 @@ VERSION = RELEASE['product_version']
 ENGINE_VERSION = RELEASE['engine_version']
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
-STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
-    'running':'正在应助','stopping':'正在安全停止','completed':'本轮结束','needs_review':'需要核对',
-    'queued':'排队中','lookup':'检索中','waiting_metadata':'等待资料','metadata_only':'已入库元数据，等待全文',
-    'waiting':'等待全文','importing':'导入中','cancelled':'已停止','free_miss':'准备求助',
-    'submitted_unconfirmed':'上传待核实','download_failed':'下载未完成','no_verified_pdf':'暂无合格 PDF',
-    'run_deadline':'本轮时间已到，待下轮','not_verified':'采纳尚未核实','uploaded':'已上传',
-    'lookup_timeout':'本篇检索超时','lookup_failed':'本篇检索失败','posting_uncertain':'上传结果待核实'}
-REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_required':'请先配置联系邮箱。',
-    'saved_login_expired':'保存的会话已过期。', 'login_or_verification_required':'登录未通过；如需验证码，请在网站手动完成。',
-    'zotero_extension_required':'请打开 Zotero、启用本地 API，并安装本包连接器。',
-    'zotero_metadata_extension_update':'请安装本包新版 Zotero 连接器。',
-    'worker_busy':'任务正在处理，请到安全节点后再试。', 'request_budget_exceeded':'本篇预算不足，未追加付费。',
-    'batch_balance_required':'批量付费求助要求当前积分大于 1000。',
-    'task_destination_conflict':'该 DOI 已有任务，不能自动改变其保存位置或分类。',
-    'engine_unavailable':'后台未运行，请重新打开软件；不会自动重复上传。',
-    'control_eof':'界面与后台的通信意外断开，已安全停止；请重新打开软件。',
-    'control_read_failed':'后台通信读取失败，已记录错误码并安全停止；请重新打开软件。',
-    'control_truncated':'后台收到不完整指令，已安全停止；请重新打开软件。',
-    'ui_stop':'已按停止按钮结束本轮，可再次启动。', 'ui_close':'正在按关闭请求退出。',
-    'signal_SIGTERM':'系统终止了后台；请查看本机诊断日志。',
-    'signal_SIGINT':'后台收到系统中断；请查看本机诊断日志。',
-    'run_interrupted':'本轮被中断，未确认的上传不会自动重发。'}
-STATES = STATES | STATE_LABELS
-REASONS = REASONS | REASON_LABELS
+STATES = dict(FILTERS) | STATE_LABELS
+REASONS = REASON_LABELS
 
 
 def label(value):
@@ -498,18 +476,18 @@ class Window(QMainWindow):
         grid.addLayout(target_box,1)
         layout.addWidget(upper)
         self.enable_request = QCheckBox('启用科研通补缺')
-        self.enable_request.setChecked(True)
+        self.enable_request.setChecked(DEFAULTS['request_enabled'])
         self.ai = QCheckBox('AI 本机连接')
-        self.ai.setChecked(True)
+        self.ai.setChecked(DEFAULTS['ai_enabled'])
         body_layout.addWidget(row(self.enable_request,self.ai,button('复制 MCP 配置',self.copy_mcp)))
-        self.reward = spin(10,10,120)
-        self.paper_cap = spin(120,10,120)
+        self.reward = spin(DEFAULTS['reward'],10,120)
+        self.paper_cap = spin(DEFAULTS['per_paper_cap'],10,120)
         self.batch_cap = spin(DEFAULTS['batch_cap'],10,10000)
-        self.wait_minutes = spin(5,1,1440)
+        self.wait_minutes = spin(DEFAULTS['retry_minutes'],1,1440)
         self.fast = QCheckBox('高速下载（最多额外 2 分）')
-        self.fast.setChecked(True)
+        self.fast.setChecked(DEFAULTS['fast_download'])
         self.auto_reward = QCheckBox('按网站最低要求提高悬赏')
-        self.auto_reward.setChecked(True)
+        self.auto_reward.setChecked(DEFAULTS['auto_reward'])
         self.policy_panel = QWidget()
         policy = QFormLayout(self.policy_panel)
         policy.addRow('悬赏 / 单篇累计上限',row(self.reward,self.paper_cap))

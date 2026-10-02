@@ -131,7 +131,7 @@ func reasonLabel(_ value: String) -> String {
         return "发帖准备失败：无法核实\(label)。本次尚未发帖或扣分；重新核对会先重查免费全文。"
     }
     if value.hasPrefix("detail_schema_changed:") {
-        return "求助详情结构无法确认（\(value)）。已暂停，请检查页面；不是账号密码错误。"
+        return "求助详情字段无法确认，请查看技术明细。"
     }
     let taskReasons = [
         "batch_balance_required":"批量科研通求助要求现有积分大于 1000。已发布任务仍会继续跟踪。",
@@ -237,7 +237,7 @@ func reasonLabel(_ value: String) -> String {
     case "detail_schema_repeated": return "连续3条求助详情解析异常，可能存在较大页面变化，已暂停本轮；请检查解析日志。"
     case "engine_missing": return "安装包缺少后台引擎，请重新安装完整应用。"
     case "protocol_error": return "引擎通信异常，已要求停止。请重启应用。"
-    default: return "操作已暂停（\(value)）。请查看日志并核对网站状态。"
+    default: return "处理结果需核对，请查看技术明细。"
     }
 }
 
@@ -307,7 +307,7 @@ final class AppModel: ObservableObject {
     @Published var zoteroRecoveryPath = ""
     @Published var zoteroAppPath = ""
     @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
-    @Published var enableRequest = true
+    @Published var enableRequest = ProductContract.flag("request_enabled")
     @Published var libraryJobs: [[String:Any]] = []
     @Published var libraryFilter = "all"
     @Published var libraryCounts: [String:Int] = [:]
@@ -1760,6 +1760,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["form_failure_not_fake_post"] = reasonLabel("request_form_changed:close_date").contains("尚未发帖")
             checks["keychain_load_nonblocking"] = vaultNonblocking && vaultReadOffMain && vaultCallbackOnMain
             checks["packaged_engine_started"] = model.state == "signed_out"
+            checks["packaged_product_contract_matches_bundle"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String == ProductContract.release["product_version"] as? String
+            checks["shared_state_labels"] = (ProductContract.data["state_labels"] as! [String:String]).allSatisfy { stateLabel($0.key) == $0.value }
             checks["version_label_uses_bundle_values"] = AppVersion.makeLabel(["CFBundleShortVersionString":"9.8.7","CFBundleVersion":"123"]) == "v9.8.7 · 构建 123"
             checks["version_missing_is_not_latest_claim"] = AppVersion.makeLabel([:]) == "开发版本"
             let logModel=AppModel(launch:false)
