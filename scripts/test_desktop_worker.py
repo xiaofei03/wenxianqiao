@@ -180,7 +180,7 @@ class DesktopTests(unittest.TestCase):
             hello = next(e for e in events if e['type'] == 'hello')
             self.assertFalse(hello['ai_required'])
             self.assertFalse(hello['browser_required'])
-            self.assertEqual(events[-1]['type'], 'bye')
+            self.assertEqual(events[-1]['type'], 'bye', events)
 
     def test_transient_read_retry_and_post_never_retry(self):
         for reason in ('site_http_502', 'site_http_503', 'site_http_504'):

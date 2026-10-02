@@ -105,6 +105,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(self.worker.closing.is_set())
         self.assertEqual(self.worker.exit_code,74)
 
+    def test_bye_follows_delayed_control_failure_diagnostics(self):
+        reporting=threading.Event(); release=threading.Event()
+        original=self.worker.lifecycle
+        def delayed(*args,**kwargs):
+            reporting.set()
+            if not release.wait(3): raise AssertionError('test failed to release diagnostics')
+            original(*args,**kwargs)
+        previous=bot.log_event
+        with patch.object(self.worker,'lifecycle',side_effect=delayed):
+            reader=threading.Thread(target=self.worker.control_failed,args=('control_eof',))
+            service=threading.Thread(target=self.worker.serve)
+            try:
+                reader.start(); self.assertTrue(reporting.wait(2))
+                self.assertTrue(bot.STOP.is_set())
+                service.start(); service.join(.1)
+                self.assertTrue(service.is_alive())
+                self.assertFalse(any(e['type']=='bye' for e in self.events))
+            finally:
+                release.set(); reader.join(3); service.join(3)
+                bot.log_event=previous
+        self.assertFalse(reader.is_alive()); self.assertFalse(service.is_alive())
+        self.assertEqual(self.events[-1]['type'],'bye')
+        self.assertEqual(self.events[-1]['reason'],'control_eof')
+        self.assertEqual(self.events[-1]['exit_code'],74)
+        self.assertTrue(any(e['type']=='error' for e in self.events[:-1]))
+
 
 if __name__ == '__main__':
     unittest.main()

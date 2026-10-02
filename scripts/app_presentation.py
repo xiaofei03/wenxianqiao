@@ -8,6 +8,21 @@ from product_contract import STATE_LABELS, REASON_LABELS, STAGE_LABELS
 DETAIL_ONLY = {'site_request','site_response'}
 
 
+def library_task_label(task):
+    """Specific progress is not the broad filter category (e.g. complete)."""
+    if task.get('state') == 'complete':
+        if task.get('acceptance_reason') == 'request_acceptance_stopped':
+            return '已导入，已停止采纳'
+        if task.get('acceptance') == 'review':
+            return '已导入，采纳需处理'
+        if task.get('category') == 'acceptance' or task.get('acceptance') == 'pending':
+            return '已导入，待采纳'
+        return '已完成'
+    if task.get('site_status') == 'answered' and task.get('state') in ('waiting','awaiting_pdf'):
+        return '已有应助，等待下载链接'
+    return state_label(task.get('state') or task.get('category'))
+
+
 def clean(value, limit=1200):
     text = ('' if value is None else str(value)).replace('\r',' ').replace('\n',' ')[:limit]
     return re.sub(r'https?://\S+', '[地址已隐藏]', text)

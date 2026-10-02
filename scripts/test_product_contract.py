@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from product_contract import CONTRACT, DEFAULTS, RELEASE, COLORS, STATE_LABELS
-from app_presentation import format_log, state_label
+from app_presentation import format_log, state_label, library_task_label
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -38,6 +38,14 @@ class ContractTests(unittest.TestCase):
             self.assertIn('--add-data',text)
             self.assertIn("RELEASE['product_version']",text)
         self.assertIn('ProductContract.swift',(ROOT/'desktop/build.py').read_text())
+
+    def test_imported_is_not_confused_with_confirmed_acceptance(self):
+        for fields,expected in [({'acceptance':'pending'},'已导入，待采纳'),
+                                ({'acceptance':'review'},'已导入，采纳需处理'),
+                                ({'acceptance_reason':'request_acceptance_stopped'},'已导入，已停止采纳'),
+                                ({'acceptance':'confirmed'},'已完成')]:
+            self.assertEqual(library_task_label(dict(state='complete',**fields)),expected)
+        self.assertEqual(library_task_label(dict(state='waiting',site_status='answered')),'已有应助，等待下载链接')
 
 
 if __name__ == '__main__':

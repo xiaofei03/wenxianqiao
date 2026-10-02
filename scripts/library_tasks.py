@@ -240,6 +240,7 @@ class LibraryTasks:
             self._emit_view(owner, rows)
 
     def _emit_view(self, owner, rows):
+        from app_presentation import library_task_label
         counts = {key:0 for key in TASK_FILTERS}
         counts['all'] = len(rows)
         counts['missing_pdf'] = sum(r['_missing_pdf'] for r in rows)
@@ -255,6 +256,8 @@ class LibraryTasks:
                    'site_status', 'site_badge', 'acceptance', 'acceptance_reason', 'metadata_reason', 'failure_stage') if k in r}
                   | {'category':self.category(r), 'tracking_acceptance':bool(self.needs_acceptance(r))}
                   for r in selected[start:start+PAGE_SIZE]]
+        for task in visible:
+            task['display_state'] = library_task_label(task)
         payload = dict(tasks=visible,total=len(rows),counts=counts,filter=self.view_filter,
                        page=self.view_page,filtered_total=len(selected))
         fingerprint = json.dumps([owner,payload],sort_keys=True)

@@ -93,6 +93,8 @@ class Records(QAbstractTableModel):
         if role == Qt.DisplayRole:
             key = self.fields[index.column()][0]
             value = record.get(key, '')
+            if key == 'category' and record.get('display_state'):
+                return record['display_state']
             if key == 'state' and value == 'ready':
                 return '待上传（PDF已核验）'
             return label(value) if key in ('state','category','acceptance') else str(value or '')
