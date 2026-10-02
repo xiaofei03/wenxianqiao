@@ -18,6 +18,7 @@ class PointsTests(unittest.TestCase):
         from assist_bot import Halt
         with tempfile.TemporaryDirectory() as root:
             events=[]; worker=DesktopWorker(root,events.append)
+            worker.invitation.active=True  # Licensed fixture; this test concerns session expiry.
             worker.site=Mock(); worker.owner='ME'
             worker.points=Mock(); worker.points.tick.side_effect=Halt('login_required')
             worker.maintenance_tick()
@@ -30,6 +31,7 @@ class PointsTests(unittest.TestCase):
         from assist_bot import Halt
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
             worker=DesktopWorker(root,emit=lambda _:None)
+            worker.invitation_check=Mock(return_value=True)
             for action in ('start','personal_download'):
                 with self.assertRaisesRegex(Halt,'contact_email_required'):
                     worker.dispatch(dict(action=action,require_contact_email=True))

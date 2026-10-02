@@ -69,6 +69,7 @@ class UploadRecoveryTests(unittest.TestCase):
     def test_manual_reconcile_does_not_start_lookup_or_upload(self):
         with tempfile.TemporaryDirectory() as folder:
             worker = DesktopWorker(folder, lambda _: None)
+            worker.invitation_check = MagicMock(return_value=True)
             worker.site, worker.owner = MagicMock(), 'ME'
             worker.ledger = bot.Ledger(Path(folder)/'account')
             worker.ledger.save('ID','posting_uncertain',dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf'))

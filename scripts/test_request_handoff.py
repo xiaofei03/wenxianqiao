@@ -46,6 +46,7 @@ class HandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             w = DesktopWorker(root, lambda e: None)
             w.state = 'running'
+            w.invitation.active = True
             w.busy.set()
             w.accept(dict(action='queue_request'))
             def dispatch(command):

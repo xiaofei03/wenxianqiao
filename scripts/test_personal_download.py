@@ -118,6 +118,7 @@ class PersonalDownloadTests(unittest.TestCase):
         events = []
         site = Mock(side_effect=AssertionError('must not create AbleSci session'))
         worker = DesktopWorker(self.root/'engine', events.append, site_factory=site)
+        worker.invitation_check = Mock(return_value=True)
         result = dict(path=str(self.source), title='test', pages=2)
         with patch('personal_download.download', return_value=result) as download:
             worker.dispatch(dict(action='personal_download', doi=self.meta['doi'], destination=str(self.destination)))

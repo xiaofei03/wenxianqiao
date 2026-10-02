@@ -74,6 +74,7 @@ class MCPTests(unittest.TestCase):
             import queue
             w=DesktopWorker(tmp,emit=lambda _:None)
             w.mcp_enabled=True
+            w.invitation_check=Mock(return_value=True)
             w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=30,batch_cap=40,wait_minutes=3,fast=True,auto_reward=True)
             w.submit_library=Mock(return_value=dict(task_ids=['one']))
             response=queue.Queue()
@@ -113,6 +114,7 @@ class MCPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             events=[]; w=DesktopWorker(tmp,emit=events.append)
             w.mcp_enabled=True; w.mcp_request_settings={'batch_cap':500}
+            w.invitation_check=Mock(return_value=True)
             w.controls.put(dict(action='mcp_config',enabled=True,request_settings={}))
             w.service_controls()
             self.assertFalse(w.mcp_enabled)
@@ -122,6 +124,7 @@ class MCPTests(unittest.TestCase):
     def test_ui_policy_update_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
             w=DesktopWorker(tmp,emit=lambda _:None); w.mcp_server=Mock()
+            w.invitation_check=Mock(return_value=True)
             settings=dict(enable_request=True,reward=10,point_cap=50,batch_cap=200,wait_minutes=5,fast=False,auto_reward=True)
             w.controls.put(dict(action='mcp_config',enabled=True,request_settings=settings)); w.service_controls()
             self.assertTrue(w.mcp_enabled)
