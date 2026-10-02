@@ -34,6 +34,7 @@ from platform_runtime import lock_file, protect_path, installer_guard
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
+from tls_runtime import configure_tls, tls_diagnostics
 
 PROTOCOL = 1
 
@@ -877,6 +878,11 @@ class DesktopWorker:
 
 
 def main():
+    configure_tls()
+    if sys.argv[1:] == ['--tls-probe']:
+        result = tls_diagnostics()
+        print(json.dumps(result), flush=True)
+        return 0 if (result['ca_certificates'] > 0 and result['certificate_required'] and result['hostname_checked']) else 2
     install_mutex = installer_guard('Engine')  # keep handle alive through every CLI mode
     os.umask(0o077)
     for stream in (sys.stdin, sys.stdout, sys.stderr):
