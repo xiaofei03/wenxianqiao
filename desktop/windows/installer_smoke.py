@@ -55,7 +55,16 @@ def run(build_root, output):
     checks['installed_active_engine_lifecycle'] = True
     fixture = Path(__file__).resolve().parents[1]/'parity/ui-fixtures.json'
     execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview', '--ui-fixture',fixture], timeout=45, env=gui_env)
-    assert len(list((output/'screens').glob('*.png'))) == 4
+    screens = output/'screens'
+    required = {'help.png', 'request.png', 'settings.png', 'request-small.png'}
+    required.update(f'sidebar-{mode}-{size}.png'
+                    for mode in ('light', 'dark')
+                    for size in ('compact', 'standard', 'tall'))
+    rendered = {path.name: path for path in screens.glob('*.png')}
+    assert required <= rendered.keys(), sorted(required - rendered.keys())
+    assert all(path.stat().st_size > 1000 for path in rendered.values())
+    initial_layout = json.loads((screens/'layout-report.json').read_text(encoding='utf-8'))
+    assert all(initial_layout['checks'].values()), initial_layout
     checks['native_gui_rendered'] = True
     for scale in ('1','1.25','1.5','2'):
         preview = output/('layout-'+scale)
