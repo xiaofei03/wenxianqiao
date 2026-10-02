@@ -1,11 +1,13 @@
 import tempfile
 import unittest
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 from invitation_client import InvitationClient, InvitationError, _endpoint
 from desktop_worker import DesktopWorker
 import assist_bot as bot
+from platform_runtime import private_file
 
 
 class InvitationClientTests(unittest.TestCase):
@@ -22,7 +24,12 @@ class InvitationClientTests(unittest.TestCase):
             token = 'f' * 64
             with patch.object(client,'_post',return_value={'activation_token':token,'expires_at':2000000000}):
                 self.assertTrue(client.activate('WQ-'+'a'*32)['active'])
-            self.assertEqual((Path(folder)/'invitation-activation.json').stat().st_mode & 0o077,0)
+            stored = Path(folder)/'invitation-activation.json'
+            if os.name == 'nt':
+                self.assertTrue(private_file(stored))
+                self.assertNotIn(token.encode(), stored.read_bytes())  # DPAPI payload
+            else:
+                self.assertEqual(stored.stat().st_mode & 0o077,0)
             reloaded = InvitationClient(folder)
             with patch.object(reloaded,'_post',return_value={'active':True,'next_check_after':900}):
                 self.assertTrue(reloaded.check(force=True))

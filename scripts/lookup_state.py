@@ -55,7 +55,11 @@ class LookupState:
         from contextlib import contextmanager
         @contextmanager
         def opened():
-            db = sqlite3.connect(self.path, timeout=.5)
+            # Windows filesystem scheduling can hold a very short write lock
+            # while several readers initialize together. Waiting for that
+            # transaction preserves single-flight semantics without a second
+            # provider request or a quota burst.
+            db = sqlite3.connect(self.path, timeout=3)
             try:
                 with db:
                     yield db

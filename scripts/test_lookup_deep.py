@@ -186,7 +186,10 @@ class PipelineTests(unittest.TestCase):
             elapsed=time.monotonic()-start
             self.assertEqual(result['status'],'ready')
             self.assertTrue(Path(result['pdf']).is_file())
-            self.assertLess(elapsed,2)
+            # Windows process startup and AV scanning add measurable overhead
+            # on hosted runners; still require early publication well before
+            # the 10-second lookup deadline and a fully reaped child.
+            self.assertLess(elapsed,4.5 if os.name == 'nt' else 2)
             self.assertIsNotNone(children[0].poll())
             with LookupState(root+'/shared').connect() as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
