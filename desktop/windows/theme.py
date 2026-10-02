@@ -78,6 +78,17 @@ class StatusDelegate(QStyledItemDelegate):
 STYLE = '''
 QWidget { font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif; font-size: 13px; color: $ink; }
 QMainWindow, QStackedWidget, QScrollArea, QWidget#page { background: $canvas; }
+QDialog { background: $canvas; }
+QFrame#taskCard { border: 0; border-bottom: 1px solid $divider; background: transparent; }
+QLabel#taskTitle { font-weight: 600; }
+QLabel#dialogTitle { font-size: 18px; font-weight: 600; }
+QLineEdit#taskDOI { border: 0; background: transparent; color: $muted; padding: 0; min-height: 18px; font-family: Consolas, Menlo, monospace; }
+QLineEdit#taskDOI:focus { border: 1px solid $focus; }
+QPushButton#taskLink { border: 0; background: transparent; color: $active_ink; padding: 4px 0; }
+QPushButton#taskLink:hover { text-decoration: underline; }
+QPushButton#taskLink:focus { border: 1px solid $focus; }
+QPushButton#taskAction { color: $active_ink; background: $active_surface; padding: 4px 8px; }
+QPushButton#segment:checked { color: $ink; background: $accent; border-color: $accent; }
 QWidget#sidePanel, QScrollArea#sideScroll { background: $side; }
 QWidget#sidePanel QPushButton { padding: 5px 10px; min-height: 20px; }
 QWidget#sidePanel QPushButton:focus { padding: 4px 9px; }

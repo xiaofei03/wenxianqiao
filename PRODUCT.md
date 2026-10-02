@@ -1,5 +1,21 @@
 # AbleSci Helper
 
+## Confirmed dual-platform direction (2026-10-02)
+
+For the 0.4.0 synchronization candidate, the shared product contract supersedes
+the historical Windows-only design choices below. The user selected the Mac
+interaction model: provider configuration opens a modal without replacing the
+workbench; personal literature tasks and title results use cards, with actions
+bound to each task, and a segmented local/Zotero destination selector.
+Warm colors, auto-checkin enabled, batch budget 200 and per-paper cap 120 are
+shared defaults; upgrades preserve saved choices. An upload authorization is
+still not a saved default. The new layout does not change retrieval or quotas.
+
+This iteration explicitly defers long-running acceptance and native Zotero
+tests at the user's request. They remain untested, not waived passes. Modal/card
+regressions and bounded offline native build/install checks continue. No main
+merge, Release or replacement of the user's installed app is authorized.
+
 ## Register
 
 product

@@ -53,12 +53,13 @@ def run(build_root, output):
     lifecycle = json.loads((data/'installed-lifecycle/report.json').read_text(encoding='utf-8'))
     assert lifecycle['windows_native'] and lifecycle['frozen_engine'] and all(lifecycle['checks'].values())
     checks['installed_active_engine_lifecycle'] = True
-    execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45, env=gui_env)
+    fixture = Path(__file__).resolve().parents[1]/'parity/ui-fixtures.json'
+    execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview', '--ui-fixture',fixture], timeout=45, env=gui_env)
     assert len(list((output/'screens').glob('*.png'))) == 4
     checks['native_gui_rendered'] = True
     for scale in ('1','1.25','1.5','2'):
         preview = output/('layout-'+scale)
-        execute([app,'--preview-dir',preview,'--data-dir',data/('preview-'+scale)],
+        execute([app,'--preview-dir',preview,'--data-dir',data/('preview-'+scale),'--ui-fixture',fixture],
                 timeout=45,env=dict(gui_env,QT_SCALE_FACTOR=scale))
         layout=json.loads((preview/'layout-report.json').read_text(encoding='utf-8'))
         assert all(layout['checks'].values()) and layout['window_size']==CONTRACT['minimum_client_size'], layout

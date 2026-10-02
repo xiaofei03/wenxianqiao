@@ -5,13 +5,25 @@ from PySide6.QtWidgets import QScrollArea
 
 def request_report(window):
     names=('request_form','enable_request','policy_summary','submit_button','filters',
-           'task_table','task_detail')
+           'task_list','request_status')
     boxes={name:QRect(getattr(window,name).mapTo(window,getattr(window,name).rect().topLeft()),
                      getattr(window,name).size()) for name in names}
     overlaps=[(a,b) for i,a in enumerate(names) for b in names[i+1:] if boxes[a].intersects(boxes[b])]
     return dict(no_overlap=not overlaps,all_inside=all(window.rect().contains(b) for b in boxes.values()),
-                task_list_visible=window.task_table.height()>=100,
+                task_list_visible=window.task_list.height()>=100,
                 no_whole_page_scroll=not isinstance(window.stack.widget(1),QScrollArea))
+
+
+def settings_report(window):
+    dialog=window.settings_dialog
+    controls=[*window.provider_fields.values(),window.remember_config,
+              window.apply_button,window.cancel_settings_button]
+    return dict(all_inside=all(dialog.rect().contains(QRect(w.mapTo(dialog,w.rect().topLeft()),w.size()))
+                               for w in controls),
+                all_visible=all(w.isVisible() for w in controls),
+                all_large_enough=all(w.width()>=w.minimumSizeHint().width() and
+                                     w.height()>=w.minimumSizeHint().height() for w in controls),
+                modal=dialog.isModal())
 
 
 def sidebar_report(window):

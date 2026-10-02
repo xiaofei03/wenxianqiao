@@ -23,6 +23,14 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(CONTRACT['labels']),set(policy['labels']))
         self.assertEqual(set(CONTRACT['design_tokens']),set(policy['tokens']))
 
+    def test_confirmed_mac_layout_matches_release_spec(self):
+        spec=json.loads((ROOT/'desktop/parity/product-spec.json').read_text())
+        self.assertEqual(CONTRACT['layout'],spec['layout'])
+        self.assertEqual(CONTRACT['layout']['baseline'],'macos')
+        self.assertEqual(CONTRACT['layout']['provider_settings'],'modal')
+        self.assertEqual(CONTRACT['layout']['request_tasks'],'cards')
+        self.assertEqual(CONTRACT['layout']['task_actions'],'per_task')
+
     def test_chinese_common_copy_and_technical_details(self):
         for key,value in STATE_LABELS.items():
             self.assertEqual(state_label(key),value)

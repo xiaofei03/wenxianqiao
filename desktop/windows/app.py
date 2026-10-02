@@ -19,10 +19,11 @@ from PySide6.QtGui import QIcon, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
-    QScrollArea, QGraphicsOpacityEffect)
+    QScrollArea, QGraphicsOpacityEffect, QDialog, QButtonGroup, QSizePolicy)
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
+from task_cards import TaskCards, TitleCards
 
 from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
 VERSION = RELEASE['product_version']
@@ -107,6 +108,18 @@ class Records(QAbstractTableModel):
         self.endResetModel()
 
 
+class SettingsDialog(QDialog):
+    def reject(self):
+        if self.parent().pending_provider_config is None:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self.parent().pending_provider_config is not None:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
 class Window(QMainWindow):
     def __init__(self, root, launch=True):
         super().__init__()
@@ -139,6 +152,8 @@ class Window(QMainWindow):
         self.title_request_id = ''
         self.title_searching = False
         self.pending_view = None
+        self.provider_snapshot = None
+        self.pending_provider_config = None
         self.prefs_path = self.root/'windows-preferences.json'
         self.vault_path = self.root/'windows-credentials.dpapi'
         try:
@@ -306,7 +321,7 @@ class Window(QMainWindow):
         self.toolbar.addAction('配置',lambda:self.navigate(2))
         self.toolbar.hide()
         self.headers = []
-        for index, title in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
+        for index, title in enumerate(('应助工作台','求助工作台')):
             page = QWidget()
             page.setObjectName('page')
             page.setMinimumWidth(550)
@@ -330,16 +345,17 @@ class Window(QMainWindow):
             elif index == 1:
                 self.request_status = status
                 self.build_request(layout)
-            else:
-                self.build_settings(layout)
-            if index < 2:
-                self.stack.addWidget(page)
-            else:
-                scroll = QScrollArea()
-                scroll.setWidgetResizable(True)
-                scroll.setFrameShape(QScrollArea.NoFrame)
-                scroll.setWidget(page)
-                self.stack.addWidget(scroll)
+            self.stack.addWidget(page)
+        self.settings_dialog = SettingsDialog(self)
+        self.settings_dialog.setWindowTitle('免费渠道配置')
+        self.settings_dialog.setWindowModality(Qt.WindowModal)
+        self.settings_dialog.setMinimumWidth(520)
+        self.settings_dialog.resize(560,650)
+        settings_layout = QVBoxLayout(self.settings_dialog)
+        settings_layout.setContentsMargins(28,24,28,24)
+        settings_layout.setSpacing(12)
+        self.build_settings(settings_layout)
+        self.settings_dialog.rejected.connect(self.cancel_settings)
         self.statusBar().showMessage('后台未连接')
 
     def table(self, fields):
@@ -425,6 +441,7 @@ class Window(QMainWindow):
         self.title_query.setPlaceholderText('输入论文题名，选择结果后添加 DOI')
         self.title_query.setAccessibleName('论文题名检索')
         self.title_search_button = button('检索题名', self.search_titles)
+        self.title_search_button.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
         self.title_query.returnPressed.connect(self.search_titles)
         layout.addWidget(row(self.title_query, self.title_search_button))
         self.title_panel = QWidget()
@@ -433,14 +450,12 @@ class Window(QMainWindow):
         self.title_status = QLabel()
         self.title_status.setWordWrap(True)
         titles.addWidget(self.title_status)
-        self.title_table, self.title_model = self.table([('title','论文'),('authors','作者'),('year','年份')])
-        self.title_table.setMinimumHeight(100)
-        self.title_table.setMaximumHeight(165)
-        self.title_table.setColumnWidth(1,160)
-        self.title_table.setColumnWidth(2,60)
-        self.title_table.doubleClicked.connect(lambda _:self.add_selected_title())
-        titles.addWidget(self.title_table)
-        titles.addWidget(row(button('添加选中文献 DOI',self.add_selected_title),button('收起结果',self.title_panel.hide)))
+        self.title_model = Records([('title','论文'),('authors','作者'),('year','年份')])
+        self.title_cards = TitleCards()
+        self.title_cards.add_doi.connect(self.add_title_doi)
+        self.title_model.modelReset.connect(self.refresh_title_cards)
+        titles.addWidget(self.title_cards)
+        titles.addWidget(button('收起结果',self.title_panel.hide))
         self.title_panel.hide()
         layout.addWidget(self.title_panel)
         upper = QWidget()
@@ -454,15 +469,27 @@ class Window(QMainWindow):
         self.dois.setMaximumHeight(130)
         self.dois.setMinimumHeight(100)
         self.dois.textChanged.connect(lambda:self.doi_count.setText(f'论文 DOI · {len(self.doi_tokens())} / 30 篇'))
+        self.dois.textChanged.connect(self.refresh_title_cards)
         input_box.addWidget(self.dois)
         grid.addLayout(input_box,1)
         target_box = QVBoxLayout()
-        target_box.addWidget(QLabel('文献去向（二选一）'))
-        self.destination_mode = QComboBox()
+        target_box.addWidget(QLabel('文献去向'))
+        self.destination_mode = QComboBox(self)
         self.destination_mode.addItem('保存到本地','local')
         self.destination_mode.addItem('导入 Zotero','zotero')
         self.destination_mode.currentIndexChanged.connect(self.target_changed)
-        target_box.addWidget(self.destination_mode)
+        # Keep a single selection model; both visible segments drive it.
+        self.destination_mode.hide()
+        self.destination_group = QButtonGroup(self)
+        self.destination_buttons = []
+        for index, title in enumerate(('保存到本地','导入 Zotero')):
+            segment = button(title, lambda checked=False, i=index:self.destination_mode.setCurrentIndex(i))
+            segment.setObjectName('segment')
+            segment.setCheckable(True)
+            self.destination_group.addButton(segment,index)
+            self.destination_buttons.append(segment)
+        self.destination_buttons[0].setChecked(True)
+        target_box.addWidget(row(*self.destination_buttons))
         self.destination = QLineEdit(str(Path.home()/'Downloads'))
         self.folder_button = button('选择文件夹',self.choose_folder)
         self.local_target = row(self.destination,self.folder_button)
@@ -474,14 +501,19 @@ class Window(QMainWindow):
         self.zotero_target = row(self.collections,self.refresh_button)
         self.zotero_target.hide()
         target_box.addWidget(self.zotero_target)
+        target_box.addWidget(QLabel('支持中文路径；已有文件不会被覆盖。'))
         target_box.addStretch()
         grid.addLayout(target_box,1)
         layout.addWidget(upper)
-        self.enable_request = QCheckBox('启用科研通补缺')
+        self.enable_request = QCheckBox('启用科研通求助')
         self.enable_request.setChecked(DEFAULTS['request_enabled'])
-        self.ai = QCheckBox('AI 本机连接')
+        self.ai = QCheckBox('AI 连接')
         self.ai.setChecked(DEFAULTS['ai_enabled'])
-        body_layout.addWidget(row(self.enable_request,self.ai,button('复制 MCP 配置',self.copy_mcp)))
+        self.headers[1].layout().removeWidget(self.request_status)
+        self.headers[1].layout().addStretch()
+        self.headers[1].layout().addWidget(self.ai)
+        self.headers[1].layout().addWidget(button('复制 MCP 配置',self.copy_mcp))
+        self.request_status.setText('')
         self.reward = spin(DEFAULTS['reward'],10,120)
         self.paper_cap = spin(DEFAULTS['per_paper_cap'],10,120)
         self.batch_cap = spin(DEFAULTS['batch_cap'],10,10000)
@@ -498,40 +530,64 @@ class Window(QMainWindow):
         policy.addRow(self.auto_reward)
         self.policy_panel.hide()
         self.policy_summary = QLabel()
-        self.policy_summary.setObjectName('summary')
-        controls = row(self.policy_summary,button('求助设置',self.toggle_policy))
+        self.policy_summary.setWordWrap(True)
+        self.policy_toggle = button('求助设置',self.toggle_policy)
+        controls = row(self.enable_request)
+        controls.layout().addStretch()
+        controls.layout().addWidget(self.policy_toggle)
         body_layout.addWidget(controls)
         layout.addWidget(self.policy_panel)
         layout=body_layout
         self.submit_button = button('加入检索队列',self.submit)
         self.submit_button.setObjectName('primary')
-        layout.addWidget(row(QLabel('预算含悬赏及高速费；回执不明不重付。'),self.submit_button))
+        self.submit_button.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
+        disclosure = QWidget()
+        disclosure_layout = QVBoxLayout(disclosure)
+        disclosure_layout.setContentsMargins(0,0,0,0)
+        disclosure_layout.setSpacing(4)
+        disclosure_layout.addWidget(self.policy_summary)
+        explanation = QLabel('加入即授权限额内发帖与下载；核验并导入 Zotero 后自动确认原帖文件。')
+        explanation.setObjectName('muted')
+        explanation.setWordWrap(True)
+        disclosure_layout.addWidget(explanation)
+        layout.addWidget(row(disclosure,self.submit_button))
         self.filters = QComboBox()
+        self.filters.setFixedWidth(155)
+        self.filters.setAccessibleName('按任务状态筛选')
         for key,name in FILTERS:
             self.filters.addItem(name,key)
         self.filters.currentIndexChanged.connect(self.filter_changed)
         self.count = QLabel('0 条')
-        layout.addWidget(row(QLabel('文献任务'),self.filters,self.count,
-            button('上一页',lambda:self.turn_page(-1)),button('下一页',lambda:self.turn_page(1))))
-        self.task_table,self.task_model = self.table([('title','论文'),('doi','DOI'),('category','状态')])
-        self.request_log = self.log_panel(layout,self.task_table,1)
-        self.task_table.selectionModel().selectionChanged.connect(self.show_task_detail)
-        self.task_detail = QLabel('选择任务可查看原因、原帖和 Zotero 条目。')
-        self.task_detail.setWordWrap(True)
-        layout.addWidget(self.task_detail)
-        layout.addWidget(row(button('重新核对',lambda:self.task_command('library_retry')),
-            button('停止跟踪',lambda:self.task_command('library_cancel')),
-            button('查看求助',self.open_request),button('查看 Zotero 条目',self.open_item)))
+        task_heading = row(QLabel('文献任务'),self.filters)
+        task_heading.layout().addStretch()
+        task_heading.layout().addWidget(self.count)
+        layout.addWidget(task_heading)
+        self.previous_page = button('上一页',lambda:self.turn_page(-1))
+        self.next_page = button('下一页',lambda:self.turn_page(1))
+        self.pagination = row(self.previous_page,self.next_page)
+        self.pagination.hide()
+        layout.addWidget(self.pagination)
+        self.task_model = Records([('title','论文'),('doi','DOI'),('category','状态')])
+        self.task_list = TaskCards()
+        self.task_model.modelReset.connect(lambda:self.task_list.replace(self.task_model.rows))
+        self.task_list.action.connect(self.task_action)
+        self.request_log = self.log_panel(layout,self.task_list,1)
+        self.request_status.setAlignment(Qt.AlignLeft|Qt.AlignVCenter)
+        self.request_status.setWordWrap(True)
+        layout.addWidget(self.request_status)
         for field in (self.reward,self.paper_cap,self.batch_cap,self.wait_minutes):
             field.valueChanged.connect(self.policy_changed)
         for field in (self.fast,self.auto_reward,self.enable_request,self.ai):
             field.toggled.connect(self.policy_changed)
 
     def build_settings(self, layout):
+        heading = QLabel('免费渠道配置')
+        heading.setObjectName('dialogTitle')
+        layout.addWidget(heading)
         self.reduce_motion = QCheckBox('减少界面动效')
         self.reduce_motion.setChecked(bool(self.prefs.get('reduce_motion',False)))
         layout.addWidget(self.reduce_motion)
-        note = QLabel('联系邮箱必填，四个 API key 选填，两个工作台共用。\n记住配置仅存本机，API 请求仍需向对应服务商发送密钥。\n数据来源：Semantic Scholar https://www.semanticscholar.org/product/api')
+        note = QLabel('联系邮箱必填，四个 API key 选填。配置在两个工作台共用。')
         note.setWordWrap(True)
         layout.addWidget(note)
         self.provider_fields = {}
@@ -550,13 +606,33 @@ class Window(QMainWindow):
         self.remember_config = QCheckBox('记住配置（Windows 当前用户加密）')
         self.remember_config.setEnabled(os.name == 'nt')
         layout.addWidget(self.remember_config)
+        self.provider_error = QLabel()
+        self.provider_error.setWordWrap(True)
+        layout.addWidget(self.provider_error)
         self.apply_button = button('应用渠道配置',self.apply_config)
-        layout.addWidget(self.apply_button)
         layout.addWidget(button('打开 Zotero 连接器安装文件所在目录',self.open_extension))
-        explanation = QLabel('在 Zotero 的插件管理中从文件安装 wenxianqiao-zotero.xpi，\n并启用 Zotero 本地 API。随后在求助工作台刷新分类。\n\nWindows 首版不迁移 Mac 密码、账本或任务授权。\n关闭窗口会等待后台到达安全节点，不强杀上传或发帖。')
+        explanation = QLabel('数据来源：Semantic Scholar · 密钥调用间隔至少2秒。\nhttps://www.semanticscholar.org/product/api\nCORE 补充仓储全文；限流时其他渠道继续。\n\n配置仅在本机加密保存，密钥请求发送到对应服务商。\n分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。')
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
         layout.addStretch()
+        self.cancel_settings_button = button('取消',self.settings_dialog.reject)
+        layout.addWidget(row(self.cancel_settings_button,self.apply_button))
+
+    def open_settings(self):
+        if not self.settings_dialog.isVisible():
+            self.provider_snapshot = ({k:f.text() for k,f in self.provider_fields.items()},
+                                      self.remember_config.isChecked(),self.reduce_motion.isChecked())
+            self.provider_error.clear()
+        self.settings_dialog.open()
+
+    def cancel_settings(self):
+        if self.provider_snapshot is not None:
+            fields, remember, motion = self.provider_snapshot
+            for key,value in fields.items():
+                self.provider_fields[key].setText(value)
+            self.remember_config.setChecked(remember)
+            self.reduce_motion.setChecked(motion)
+            self.provider_snapshot = None
 
     def restore_fields(self):
         login = self.credentials.get('login',{})
@@ -588,6 +664,8 @@ class Window(QMainWindow):
                     enable_request=self.enable_request.isChecked())
 
     def summary(self):
+        if not self.enable_request.isChecked():
+            return '仅免费渠道，不发帖、不消耗积分。'
         return f'悬赏 {self.reward.value()} · 单篇 ≤ {self.paper_cap.value()} · 本批 ≤ {self.batch_cap.value()} 分'
 
     def policy_changed(self):
@@ -599,6 +677,7 @@ class Window(QMainWindow):
 
     def toggle_policy(self):
         self.policy_panel.setVisible(not self.policy_panel.isVisible())
+        self.policy_toggle.setText('收起设置' if self.policy_panel.isVisible() else '求助设置')
         self.request_form.setFixedHeight(220 if self.policy_panel.isVisible() else 190)
 
     def sync_mcp(self):
@@ -653,7 +732,8 @@ class Window(QMainWindow):
 
     def refresh_controls(self):
         alive = not self.finished and not self.closing and self.process.state() == QProcess.Running
-        self.apply_button.setEnabled(alive and self.idle)
+        self.apply_button.setEnabled(alive and self.idle and self.pending_provider_config is None)
+        self.cancel_settings_button.setEnabled(self.pending_provider_config is None)
         self.login_button.setEnabled(alive and self.idle and not self.logged_in)
         self.logout_button.setEnabled(alive and self.idle and self.logged_in)
         self.start_button.setEnabled(alive and self.idle and self.logged_in and self.configured)
@@ -733,6 +813,16 @@ class Window(QMainWindow):
                     self.pending.append(self.login)
         elif kind == 'configured':
             self.configured = True
+            if self.pending_provider_config is not None:
+                config, remember = self.pending_provider_config
+                if remember:
+                    self.credentials['providers'] = config
+                else:
+                    self.credentials.pop('providers',None)
+                self.save_vault()
+                self.pending_provider_config = None
+                self.provider_snapshot = None
+                self.settings_dialog.accept()
             self.notice('渠道配置已应用。')
             self.sync_mcp()
         elif kind == 'saved_session':
@@ -752,9 +842,15 @@ class Window(QMainWindow):
                 if (event.get('filter'),event.get('page',0)) != self.pending_view:
                     return
                 self.pending_view = None
-            self.task_model.replace(event.get('tasks',[]))
+            self.task_list.filtered = event.get('filter','all') != 'all'
+            self.task_model.replace(event.get('tasks',[])[:100])
+            self.task_list.replace(self.task_model.rows)
             self.page_number = event.get('page',0)
-            self.count.setText(f"{event.get('filtered_total',0)} 条 · 第 {self.page_number+1} 页")
+            total = event.get('filtered_total',0)
+            self.count.setText(f'{total} 条' + (f' · 第 {self.page_number+1} 页' if total > 100 else ''))
+            self.pagination.setVisible(total > 100)
+            self.previous_page.setEnabled(self.page_number > 0)
+            self.next_page.setEnabled((self.page_number+1)*100 < total)
             self.filters.blockSignals(True)
             for i,(key,name) in enumerate(FILTERS):
                 self.filters.setItemText(i,f"{name} · {event.get('counts',{}).get(key,0)}")
@@ -769,6 +865,11 @@ class Window(QMainWindow):
             self.request_status.setText('Zotero ' + str(event.get('version','已连接')) + ' · 请选择分类')
         elif kind in ('library_error','error'):
             self.notice(event.get('reason','操作未完成'))
+            if kind == 'library_error':
+                self.request_status.setText(reason_label(event.get('reason','')))
+            if kind == 'error' and self.pending_provider_config is not None:
+                self.pending_provider_config = None
+                self.provider_error.setText(reason_label(event.get('reason','')))
         elif kind == 'library_submitted':
             self.request_status.setText(f"已加入 {len(event.get('task_ids',[]))} 篇；尚不代表 PDF 已完成。")
         elif kind == 'points' and event.get('field') == 'current' and event.get('ok'):
@@ -804,6 +905,11 @@ class Window(QMainWindow):
                     field.verticalScrollBar().setValue(field.verticalScrollBar().maximum())
 
     def navigate(self, index):
+        if index == 2:
+            self.open_settings()
+            return
+        if self.settings_dialog.isVisible():
+            self.settings_dialog.reject()
         changed = self.stack.currentIndex() != index
         self.stack.setCurrentIndex(index)
         for i, nav in enumerate(self.nav_buttons):
@@ -859,16 +965,17 @@ class Window(QMainWindow):
             self.save_vault()
 
     def apply_config(self):
+        if self.pending_provider_config is not None:
+            return
         config = {key:field.text().strip() for key,field in self.provider_fields.items()}
         if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',config['SCANSCI_EMAIL']):
+            self.provider_error.setText('请填写有效联系邮箱。')
             self.notice('请填写有效联系邮箱。')
             return
         if self.send(dict(action='configure',**config),normal=True):
-            if self.remember_config.isChecked():
-                self.credentials['providers'] = config
-            else:
-                self.credentials.pop('providers',None)
-            self.save_vault()
+            self.pending_provider_config = (config,self.remember_config.isChecked())
+            self.provider_error.setText('正在应用配置…')
+            self.refresh_controls()
 
     def confirm_unverified(self, checked):
         if checked and QMessageBox.question(self,'确认分享责任',
@@ -921,12 +1028,12 @@ class Window(QMainWindow):
             self.title_search_button.setText('检索题名')
             self.title_status.setText('题名检索超时，可重试；下载队列不受影响。')
 
-    def add_selected_title(self):
-        indexes = self.title_table.selectionModel().selectedRows()
-        if not indexes:
-            self.title_status.setText('请先选中一篇检索结果。')
-            return
-        doi = self.normalize_doi(self.title_model.rows[indexes[0].row()].get('doi',''))
+    def refresh_title_cards(self):
+        if hasattr(self,'dois'):
+            self.title_cards.replace(self.title_model.rows,self.doi_tokens())
+
+    def add_title_doi(self, value):
+        doi = self.normalize_doi(value)
         if not re.fullmatch(r'10\.\d{4,9}/\S+',doi):
             self.title_status.setText('该结果没有有效 DOI，未添加。')
         elif doi in self.doi_tokens():
@@ -941,6 +1048,7 @@ class Window(QMainWindow):
         if not hasattr(self,'local_target'):
             return
         zotero = self.destination_mode.currentData() == 'zotero'
+        self.destination_buttons[1 if zotero else 0].setChecked(True)
         self.local_target.setVisible(not zotero)
         self.zotero_target.setVisible(zotero)
         if zotero:
@@ -970,28 +1078,17 @@ class Window(QMainWindow):
         self.pending_view = (self.filters.currentData(),page)
         self.send(dict(action='library_view',filter=self.filters.currentData(),page=page))
 
-    def selected_task(self):
-        indexes = self.task_table.selectionModel().selectedRows()
-        return self.task_model.rows[indexes[0].row()] if indexes else {}
-
-    def show_task_detail(self):
-        task = self.selected_task()
-        self.task_detail.setText('\n'.join(REASONS.get(task[k],reason_label(task[k])) for k in ('reason','metadata_reason','acceptance_reason') if task.get(k)) or '当前没有额外错误提示。')
-
-    def task_command(self, action):
-        task = self.selected_task()
-        if task:
-            self.send(dict(action=action,task_id=task['id']))
-
-    def open_request(self):
-        ident = self.selected_task().get('request_id','')
-        if re.fullmatch(r'[A-Za-z0-9]{1,40}',ident):
-            QDesktopServices.openUrl(QUrl('https://www.ablesci.com/assist/detail?id='+ident))
-
-    def open_item(self):
-        key = self.selected_task().get('item_key','')
-        if re.fullmatch(r'[A-Z0-9]{8}',key):
-            QDesktopServices.openUrl(QUrl('zotero://select/library/items/'+key))
+    def task_action(self, action, task_id):
+        # Bind to the clicked card, never a previous selection or row position.
+        task = next((r for r in self.task_model.rows if r.get('id') == task_id),None)
+        if not task:
+            return
+        if action in ('library_retry','library_cancel'):
+            self.send(dict(action=action,task_id=task_id))
+        elif action == 'request' and re.fullmatch(r'[A-Za-z0-9]{1,40}',str(task.get('request_id',''))):
+            QDesktopServices.openUrl(QUrl('https://www.ablesci.com/assist/detail?id='+task['request_id']))
+        elif action == 'item' and re.fullmatch(r'[A-Z0-9]{8}',str(task.get('item_key',''))):
+            QDesktopServices.openUrl(QUrl('zotero://select/library/items/'+task['item_key']))
 
     def open_extension(self):
         path = Path(sys.executable).parent if getattr(sys,'frozen',False) else SOURCE/'zotero-extension'
@@ -1010,6 +1107,7 @@ class Window(QMainWindow):
         self.engine_exit_code = code
         self.idle = self.logged_in = False
         self.pending.clear()
+        self.pending_provider_config = None
         self.lifecycle('engine_exited', exit_code=code, crashed=_status == QProcess.CrashExit,
                        error_type=self.engine_error, source='ui_close' if self.closing else 'unexpected_exit')
         self.refresh_controls()
@@ -1046,9 +1144,12 @@ def main():
     parser.add_argument('--data-dir',type=Path)
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--preview-dir',type=Path)
+    parser.add_argument('--ui-fixture',type=Path)
     args = parser.parse_args()
     if (args.smoke or args.preview_dir) and not args.data_dir:
         parser.error('Isolated --data-dir is required for smoke/preview.')
+    if args.ui_fixture and not args.preview_dir:
+        parser.error('--ui-fixture is only available in isolated preview mode.')
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     try:
@@ -1060,27 +1161,46 @@ def main():
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True,exist_ok=True)
         def capture():
+            from layout_audit import sidebar_report, request_report, settings_report
+            surface_checks={}
             # Deterministic previews only: do not capture a half-faded title.
             window.reduce_motion.setChecked(True)
             window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,jobs=[
                 dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
                 dict(id='DEMO2',title='示例：许可信息尚不完整',doi='10.0000/demo-two',state='license_metadata_missing',acceptance='not_verified'),
                 dict(id='DEMO3',title='示例：已有其他用户应助',doi='10.0000/demo-three',state='skip_answered',acceptance='not_verified')]))
-            window.task_model.replace([dict(id=str(i),title=title,doi='10.0000/demo-'+str(i),category=category)
-                for i,(title,category) in enumerate([
-                    ('示例：论文已导入指定分类','complete'),('示例：等待科研通全文','waiting'),
-                    ('示例：预算上限待核对','review')])])
+            event = dict(type='library_tasks',filter='all',page=0,filtered_total=3,
+                counts=dict(all=3,complete=1,waiting=1,review=1),tasks=[
+                    dict(id='done',title='示例：论文已导入指定分类',doi='10.0000/demo-0',state='complete',item_key='ITEMKEY1'),
+                    dict(id='wait',title='示例：等待科研通全文',doi='10.0000/demo-1',state='awaiting_pdf',request_id='REQ123'),
+                    dict(id='review',title='示例：预算上限待核对',doi='10.0000/demo-2',state='review',reason='request_point_cap_exceeded')])
+            if args.ui_fixture:
+                fixture = json.loads(args.ui_fixture.read_text(encoding='utf-8'))
+                if fixture.get('synthetic_only') is not True or fixture.get('schema_version') != 1:
+                    app.exit(4)
+                    return
+                event = fixture['library_tasks']
+                window.destination.setText('/Users/example/Downloads')
+            window.handle_event(event)
             for index,name in enumerate(('help','request','settings')):
                 window.navigate(index)
                 app.processEvents()
-                window.grab().save(str(args.preview_dir/(name+'.png')))
+                (window.settings_dialog if index == 2 else window).grab().save(str(args.preview_dir/(name+'.png')))
+                if index == 1:
+                    surface_checks['request_standard']=request_report(window)
+                if index == 2:
+                    surface_checks['provider_settings']=settings_report(window)
             window.navigate(1)
             window.resize(*CONTRACT['minimum_client_size'])
-            window.toggle_policy()
             app.processEvents()
             window.grab().save(str(args.preview_dir/'request-small.png'))
-            from layout_audit import sidebar_report
+            surface_checks['request_compact']=request_report(window)
+            window.toggle_policy()
+            app.processEvents()
+            surface_checks['request_options']=request_report(window)
             report = sidebar_report(window)
+            report['surfaces']=surface_checks
+            report['checks']['request_and_modal_fit']=all(all(checks.values()) for checks in surface_checks.values())
             save_private_json(args.preview_dir/'layout-report.json',report)
             window.close()
             if not all(report['checks'].values()) or report['window_size'] != CONTRACT['minimum_client_size']:

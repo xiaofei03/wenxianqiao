@@ -1,5 +1,15 @@
 {
   "schema_version": 1,
+  "layout": {
+    "baseline": "macos",
+    "provider_settings": "modal",
+    "request_tasks": "cards",
+    "task_actions": "per_task",
+    "title_results": "cards",
+    "destination_selector": "segments",
+    "ai_connection": "request_header",
+    "request_options": "inline_disclosure"
+  },
   "defaults": {
     "help_minutes": 15,
     "upload_cap": 30,
