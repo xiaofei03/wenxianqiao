@@ -31,6 +31,7 @@ def main():
                          '--output',OUT/'installed'])
         packages=list((ROOT/'_work/windows-build').glob('*/*-Setup.exe'))
         identities=list((ROOT/'_work/windows-build').glob('*/dist/Wenxianqiao/build_identity.json'))
+        engines=list((ROOT/'_work/windows-build').glob('*/dist/Wenxianqiao/engine/helper-engine.exe'))
     elif sys.platform=='darwin':
         run('build',[sys.executable,'desktop/build.py','--python',sys.executable])
         apps=list((ROOT/'_work/desktop-build').glob('*/*.app'))
@@ -41,9 +42,12 @@ def main():
         run('archive',['ditto','-c','-k','--sequesterRsrc','--keepParent',app,archive])
         packages=[archive]
         identities=[app/'Contents/Resources/build_identity.json']
+        engines=[app/'Contents/Resources/engine/helper-engine']
     else:
         raise RuntimeError('native_mac_or_windows_required')
     assert len(packages)==len(identities)==1
+    assert len(engines)==1, 'packaged engine path must be unambiguous'
+    run('packaged-tls',[engines[0],'--tls-probe'])
     identity=json.loads(identities[0].read_text(encoding='utf-8'))
     assert not identity['source_dirty'], 'candidate must come from clean commit'
     assert identity['source_commit']==os.environ['GITHUB_SHA']
