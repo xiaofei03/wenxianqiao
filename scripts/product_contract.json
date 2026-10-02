@@ -183,6 +183,7 @@
     "confirmed": "已采纳"
   },
   "reason_labels": {
+    "engine_unavailable": "后台未运行，请重新打开软件；不会自动重复上传。",
     "control_eof": "界面与后台的通信意外断开，已安全停止；请重新打开软件。",
     "control_read_failed": "后台通信读取失败，已记录错误码并安全停止。",
     "control_truncated": "后台收到不完整指令，已安全停止。",

@@ -56,13 +56,24 @@ class WindowsPortTests(unittest.TestCase):
             self.assertEqual(runtime.load_private_json(path),{'title':'文献桥'})
             self.assertEqual(len(list(Path(folder).iterdir())),1)
 
-    @unittest.skipIf(os.name == 'nt','Native DPAPI tested by Windows smoke')
     def test_no_plaintext_crypto_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'credentials'
-            with self.assertRaises(RuntimeError):
+            # Failure injection applies on either OS; no plaintext fallback.
+            with patch.object(runtime,'seal',side_effect=RuntimeError('crypto_unavailable')), self.assertRaises(RuntimeError):
                 runtime.save_private_json(path,{'password':'test'},encrypted=True)
             self.assertFalse(path.exists())
+
+    def test_native_credential_storage_contract(self):
+        if os.name != 'nt':
+            with self.assertRaises(RuntimeError): runtime.seal(b'fixture')
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'credentials'
+            runtime.save_private_json(path,{'password':'fixture-secret'},encrypted=True)
+            self.assertNotIn(b'fixture-secret',path.read_bytes())
+            self.assertTrue(runtime.private_file(path))
+            self.assertEqual(runtime.load_private_json(path,encrypted=True),{'password':'fixture-secret'})
 
     def test_authenticated_transport_schema_and_duplicate_server(self):
         # Transport can be exercised on macOS using an explicitly fake encryption

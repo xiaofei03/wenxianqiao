@@ -1812,6 +1812,14 @@ def main():
         print(json.dumps(BrowserSite.prepare_worker(args.worker_window)))
         return
     ledger = Ledger(args.work_dir)
+    try:
+        return run_with_ledger(args, parser, ledger)
+    finally:
+        ledger.db.close()
+
+
+def run_with_ledger(args, parser, ledger):
+    global TRACE_FILE
     if args.mode in ('run', 'login-check', 'reconcile'):
         TRACE_FILE = ledger.root / 'runtime.jsonl'
     if args.mode == 'status':
@@ -1830,7 +1838,15 @@ def main():
     try:
         lock_file(lock)
     except BlockingIOError:
+        lock.close()
         raise Halt('another_runner_owns_this_work_directory')
+    try:
+        return run_locked(args, site, ledger)
+    finally:
+        lock.close()
+
+
+def run_locked(args, site, ledger):
     if args.mode == 'reconcile':
         print(json.dumps(reconcile(site, ledger, args.max_items_per_cycle, own_id=args.own_user_id))); return
     if args.allow_upload:

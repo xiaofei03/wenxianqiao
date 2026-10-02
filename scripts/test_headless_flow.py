@@ -156,7 +156,8 @@ class HeadlessFlowTests(unittest.TestCase):
                 if desktop and outcome == 'challenge':
                     self.assertFalse(dbpath.exists())
                     return
-                with sqlite3.connect(dbpath) as db:
+                # sqlite's context commits but does not close the handle.
+                with contextlib.closing(sqlite3.connect(dbpath)) as db:
                     rows = db.execute('SELECT state,data FROM jobs').fetchall()
                     if outcome == 'challenge':
                         self.assertEqual(rows, [])

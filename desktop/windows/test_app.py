@@ -224,6 +224,16 @@ class UITests(unittest.TestCase):
         self.window.restore_login()
         self.assertFalse(self.window.send.call_args.args[0]['auto_checkin'])
 
+    def test_free_only_ai_does_not_require_site_login(self):
+        self.window.configured=True
+        self.window.logged_in=False
+        self.window.enable_request.setChecked(False)
+        self.window.sync_mcp()
+        self.assertTrue(self.window.send.call_args.args[0]['enabled'])
+        self.window.enable_request.setChecked(True)
+        self.window.sync_mcp()
+        self.assertFalse(self.window.send.call_args.args[0]['enabled'])
+
     def test_upgrade_preserves_explicit_preferences_and_never_restores_upload_permission(self):
         self.window.prefs={'batch_cap':500,'auto_checkin':False,'ai':False,'minutes':37,
                            'upload_cap':19,'unverified_sharing':True}

@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from free_sources import FreeSources
 from lookup_state import LookupState, retry_delay
 from paper_core import cached_crossref, parallel_metadata
+from platform_runtime import private_file
 
 
 def metadata():
@@ -67,7 +68,7 @@ class SharedStateTests(unittest.TestCase):
             for i in range(520): state.put(str(i),{'value':i},100)
             with state.connect() as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM cache').fetchone()[0],512)
-            self.assertEqual(state.path.stat().st_mode & 0o777,0o600)
+            self.assertTrue(private_file(state.path))
 
     def test_shared_slots_cooldown_and_expiring_dead_child_lease(self):
         with tempfile.TemporaryDirectory() as root:
@@ -179,7 +180,7 @@ class PipelineTests(unittest.TestCase):
             children.append(child)
             return child
         with tempfile.TemporaryDirectory() as root, patch('assist_bot.subprocess.Popen',side_effect=spawn), \
-                patch.dict(os.environ,{'BOOKBRIDGE_LOOKUP_STATE':root+'/shared'},clear=True):
+                patch.dict(os.environ,{'BOOKBRIDGE_LOOKUP_STATE':root+'/shared'}):
             bot.STOP.clear(); start=time.monotonic()
             result=bot.lookup_child(Path(root),metadata()['doi'],start+10,5,True)
             elapsed=time.monotonic()-start

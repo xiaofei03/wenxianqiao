@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 from zotero_durable import DurableZotero
 from personal_download import DownloadError
+from platform_runtime import protect_path, private_file
 
 class DurableTests(unittest.TestCase):
     def test_acceptance_receipt_requires_exact_attachment_hash_and_collection(self):
@@ -69,7 +70,8 @@ class DurableTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name)
-        self.token=self.root/'token'; self.token.write_text('a'*64); self.token.chmod(0o600)
+        self.token=self.root/'token'; self.token.write_text('a'*64); protect_path(self.token)
+        self.assertTrue(private_file(self.token))
         self.client=Mock(); self.bridge=DurableZotero(self.client,self.token)
     def tearDown(self): self.tmp.cleanup()
     def test_missing_extension_token_does_not_call_network(self):
@@ -77,9 +79,17 @@ class DurableTests(unittest.TestCase):
         with self.assertRaisesRegex(DownloadError,'extension_required'): self.bridge.probe('TESTKEY1')
         self.client.call.assert_not_called()
     def test_world_readable_or_symlink_token_rejected(self):
-        self.token.chmod(0o644)
+        if os.name == 'nt':
+            import win32security as security
+            descriptor=security.GetNamedSecurityInfo(str(self.token),security.SE_FILE_OBJECT,security.DACL_SECURITY_INFORMATION)
+            acl=descriptor.GetSecurityDescriptorDacl()
+            acl.AddAccessAllowedAce(security.ACL_REVISION,0x120089,security.ConvertStringSidToSid('S-1-1-0'))
+            security.SetNamedSecurityInfo(str(self.token),security.SE_FILE_OBJECT,security.DACL_SECURITY_INFORMATION,None,None,acl,None)
+        else:
+            self.token.chmod(0o644)
+        self.assertFalse(private_file(self.token))
         with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
-        self.token.chmod(0o600)
+        protect_path(self.token)
         link=self.root/'link'; link.symlink_to(self.token); self.bridge.token_path=link
         with self.assertRaises(DownloadError): self.bridge.probe('TESTKEY1')
         self.client.call.assert_not_called()
