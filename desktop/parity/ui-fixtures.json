@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "library_tasks": {
+    "type": "library_tasks",
+    "filter": "all",
+    "page": 0,
+    "filtered_total": 3,
+    "counts": {"all": 3, "complete": 1, "waiting": 1, "review": 1},
+    "tasks": [
+      {"id": "done", "title": "示例：论文已导入指定分类", "doi": "10.0000/demo-0", "state": "complete", "item_key": "ITEMKEY1"},
+      {"id": "wait", "title": "示例：等待科研通全文", "doi": "10.0000/demo-1", "state": "awaiting_pdf", "request_id": "REQ123"},
+      {"id": "review", "title": "示例：预算上限待核对", "doi": "10.0000/demo-2", "state": "review", "reason": "request_point_cap_exceeded"}
+    ]
+  }
+}

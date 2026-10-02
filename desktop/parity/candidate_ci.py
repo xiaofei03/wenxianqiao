@@ -49,6 +49,7 @@ def main():
     assert identity['source_commit']==os.environ['GITHUB_SHA']
     report=dict(platform=sys.platform,architecture=platform.machine(),identity=identity,
         artifact=packages[0].name,sha256=hashlib.sha256(packages[0].read_bytes()).hexdigest(),
+        ui_fixture_sha256=hashlib.sha256((ROOT/'desktop/parity/ui-fixtures.json').read_bytes()).hexdigest(),
         status='candidate_only',synchronized_release='blocked',
         missing=['same-fixture full UI review','native Zotero isolated-library acceptance',
                  '900-second installed app soak and 30-sample UI performance acceptance'])

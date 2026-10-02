@@ -6,9 +6,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
-from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QDialog, QTableView
 from PySide6.QtGui import QPalette, QImage
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, Qt, QRect
 from app import Window, Records, VERSION, ENGINE_VERSION, label
 from product_contract import CONTRACT, DEFAULTS, STATE_LABELS
 from theme import COLORS, PALETTE, apply_theme
@@ -322,19 +322,17 @@ class UITests(unittest.TestCase):
         self.window.handle_event(dict(type='title_results',request_id=ident,
             results=[dict(doi='10.1234/TEST',title='A synthetic title',authors='A',year='2026')],providers=[]))
         self.assertFalse(self.window.title_searching)
-        self.window.title_table.selectRow(0)
-        self.window.add_selected_title()
+        self.window.title_cards.entries[0][1].click()
         self.assertEqual(self.window.dois.toPlainText(),'10.1234/test')
         self.window.send.assert_not_called()
 
     def test_title_doi_duplicate_and_batch_cap(self):
         self.window.title_model.replace([dict(doi='10.1234/TEST')])
-        self.window.title_table.selectRow(0)
         self.window.dois.setPlainText('https://doi.org/10.1234/test')
-        self.window.add_selected_title()
+        self.window.add_title_doi('10.1234/TEST')
         self.assertEqual(len(self.window.doi_tokens()),1)
         self.window.dois.setPlainText('\n'.join(f'10.1234/{i}' for i in range(30)))
-        self.window.add_selected_title()
+        self.window.add_title_doi('10.1234/TEST')
         self.assertEqual(len(self.window.doi_tokens()),30)
         self.assertNotIn('10.1234/test',self.window.doi_tokens())
 
@@ -366,6 +364,144 @@ class UITests(unittest.TestCase):
                         display_state='已导入，采纳需处理')]))
         model=self.window.task_model
         self.assertEqual(model.data(model.index(0,2)),'已导入，采纳需处理')
+
+    def test_settings_are_modal_without_replacing_workbench(self):
+        self.window.navigate(1)
+        self.window.dois.setPlainText('10.1234/keep')
+        self.window.send.reset_mock()
+        self.window.navigate(2)
+        QT.processEvents()
+        self.assertIsInstance(self.window.settings_dialog,QDialog)
+        self.assertEqual(self.window.settings_dialog.windowModality(),Qt.WindowModal)
+        self.assertEqual(self.window.stack.count(),2)
+        self.assertEqual(self.window.stack.currentIndex(),1)
+        self.assertTrue(self.window.settings_dialog.isVisible())
+        self.window.settings_dialog.reject()
+        self.assertEqual(self.window.dois.toPlainText(),'10.1234/keep')
+        self.window.send.assert_not_called()
+
+    def test_cancel_settings_restores_draft_and_sends_nothing(self):
+        self.window.provider_fields['SCANSCI_EMAIL'].setText('before@example.org')
+        self.window.navigate(2)
+        self.window.provider_fields['SCANSCI_EMAIL'].setText('after@example.org')
+        self.window.provider_fields['CORE_API_KEY'].setText('synthetic-not-real')
+        self.window.send.reset_mock()
+        self.window.settings_dialog.reject()
+        self.assertEqual(self.window.provider_fields['SCANSCI_EMAIL'].text(),'before@example.org')
+        self.assertEqual(self.window.provider_fields['CORE_API_KEY'].text(),'')
+        self.window.send.assert_not_called()
+
+    def test_config_applies_once_closes_only_after_receipt(self):
+        self.window.navigate(2)
+        self.window.provider_fields['SCANSCI_EMAIL'].setText('test@example.org')
+        self.window.send.reset_mock()
+        self.window.apply_config()
+        self.window.apply_config()
+        self.assertEqual(self.window.send.call_count,1)
+        self.assertTrue(self.window.settings_dialog.isVisible())
+        self.window.settings_dialog.reject()
+        self.assertTrue(self.window.settings_dialog.isVisible())
+        self.assertFalse(self.window.credentials)
+        self.window.handle_event(dict(type='configured'))
+        self.assertFalse(self.window.settings_dialog.isVisible())
+        self.assertIsNone(self.window.pending_provider_config)
+
+    def test_config_error_preserves_draft_and_can_cancel(self):
+        self.window.navigate(2)
+        self.window.provider_fields['SCANSCI_EMAIL'].setText('test@example.org')
+        self.window.apply_config()
+        self.window.handle_event(dict(type='error',reason='worker_busy'))
+        self.assertTrue(self.window.settings_dialog.isVisible())
+        self.assertEqual(self.window.provider_fields['SCANSCI_EMAIL'].text(),'test@example.org')
+        self.assertTrue(self.window.provider_error.text())
+        self.assertFalse(self.window.credentials)
+        self.window.settings_dialog.reject()
+        self.assertFalse(self.window.settings_dialog.isVisible())
+
+    def test_request_cards_show_reason_and_bind_actions_by_id(self):
+        self.window.navigate(1)
+        rows=[dict(id='A',title='<b>Plain title</b>',doi='10.1234/a',state='review',reason='identity_mismatch'),
+              dict(id='B',title='Waiting title',doi='10.1234/b',state='awaiting_pdf',request_id='ABC123')]
+        self.window.handle_event(dict(type='library_tasks',filter='all',page=0,tasks=rows,filtered_total=2))
+        QT.processEvents()
+        first=self.window.task_list.cards['A']
+        self.assertEqual(first.title.textFormat(),Qt.PlainText)
+        self.assertTrue(first.notes.text())
+        self.assertTrue(first.buttons['library_retry'].isVisible())
+        self.assertFalse(first.buttons['library_cancel'].isVisible())
+        self.assertFalse(self.window.stack.widget(1).findChildren(QTableView))
+        self.window.send.reset_mock()
+        first.buttons['library_retry'].click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_retry',task_id='A'))
+        self.window.task_list.cards['B'].buttons['library_cancel'].click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_cancel',task_id='B'))
+        self.window.task_model.replace(rows[::-1])
+        self.assertIs(self.window.task_list.cards['A'],first)
+        first.buttons['library_retry'].click()
+        self.assertEqual(self.window.send.call_args.args[0]['task_id'],'A')
+        self.window.task_model.replace(rows[1:])
+        self.window.send.reset_mock()
+        self.window.task_action('library_retry','A')
+        self.window.send.assert_not_called()
+
+    def test_completed_card_does_not_offer_retry_or_cancel_unless_acceptance_pending(self):
+        self.window.navigate(1)
+        row=dict(id='done',title='Complete',state='complete',acceptance='confirmed')
+        self.window.task_model.replace([row])
+        card=self.window.task_list.cards['done']
+        self.assertFalse(card.buttons['library_cancel'].isVisible())
+        self.assertFalse(card.buttons['library_retry'].isVisible())
+        self.window.task_model.replace([dict(row,acceptance='pending')])
+        QT.processEvents()
+        self.assertTrue(card.buttons['library_cancel'].isVisible())
+        self.assertEqual(card.state.text(),'已导入，待采纳')
+
+    def test_card_unchanged_snapshot_preserves_selection_and_widgets(self):
+        row=dict(id='keep',doi='10.1234/selection',state='awaiting_pdf')
+        self.window.task_model.replace([row])
+        card=self.window.task_list.cards['keep']
+        card.doi.setSelection(0,7)
+        self.window.task_model.replace([dict(row)])
+        self.assertIs(self.window.task_list.cards['keep'],card)
+        self.assertEqual(card.doi.selectedText(),'10.1234')
+
+    def test_destination_segments_use_same_explicit_selection(self):
+        self.window.destination_buttons[1].click()
+        self.assertEqual(self.window.destination_mode.currentData(),'zotero')
+        self.assertTrue(self.window.destination_buttons[1].isChecked())
+        self.window.destination_mode.setCurrentIndex(0)
+        self.assertTrue(self.window.destination_buttons[0].isChecked())
+        self.assertFalse(self.window.destination_buttons[1].isChecked())
+
+    def test_long_card_keeps_all_actions_inside_at_minimum_size(self):
+        self.window.navigate(1)
+        self.window.resize(*CONTRACT['minimum_client_size'])
+        self.window.task_model.replace([dict(id='long',state='review',item_key='ITEMKEY1',request_id='REQ123',
+            title='很长的中文论文标题与英文版本需要保留完整查看能力。' * 12,
+            doi='10.1234/long-doi',reason='identity_mismatch')])
+        QT.processEvents()
+        card=self.window.task_list.cards['long']
+        for key in ('item','request','library_retry'):
+            control=card.buttons[key]
+            rect=QRect(control.mapTo(card,control.rect().topLeft()),control.size())
+            self.assertTrue(control.isVisible(),key)
+            self.assertTrue(card.rect().contains(rect),(key,rect,card.rect()))
+            self.assertGreaterEqual(control.width(),control.minimumSizeHint().width())
+        self.assertEqual(self.window.task_list.horizontalScrollBar().maximum(),0)
+        self.assertEqual(card.title.toolTip(),card.record['title'])
+
+    def test_modal_fields_and_buttons_fit_without_scroll(self):
+        self.window.resize(*CONTRACT['minimum_client_size'])
+        self.window.navigate(2)
+        QT.processEvents()
+        dialog=self.window.settings_dialog
+        controls=[*self.window.provider_fields.values(),self.window.remember_config,
+                  self.window.apply_button,self.window.cancel_settings_button]
+        for control in controls:
+            rect=QRect(control.mapTo(dialog,control.rect().topLeft()),control.size())
+            self.assertTrue(control.isVisible())
+            self.assertTrue(dialog.rect().contains(rect),(rect,dialog.rect()))
+            self.assertGreaterEqual(control.height(),control.minimumSizeHint().height())
 
 
 if __name__ == '__main__':

@@ -1634,6 +1634,7 @@ struct LibraryQueueView: View {
                             VStack(alignment:.leading,spacing:6) {
                                 HStack(alignment:.top) {
                                     Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
+                                        .help(job["title"] as? String ?? job["doi"] as? String ?? "")
                                     Spacer()
                                     Text(job["display_state"] as? String ?? Self.completionLabel(job) ?? (job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
                                          ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对")).font(.callout)
@@ -2094,6 +2095,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if scene == "sidebar-hidden-request" {
                 window.setContentSize(NSSize(width:880,height:660))
                 model.showingRequest=true
+            }
+            if scene.hasPrefix("parity-request") {
+                let fixturePath=ProcessInfo.processInfo.environment["HELPER_TEST_UI_FIXTURE"] ?? ""
+                let fixture=(try? Data(contentsOf:URL(fileURLWithPath:fixturePath)))
+                    .flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }
+                checks["shared_ui_fixture_loaded"] = fixture?["synthetic_only"] as? Bool == true && fixture?["schema_version"] as? Int == 1
+                model.showingRequest=true; model.loggedIn=false; model.aiEnabled=true
+                personalModel.downloadDOI=""; personalModel.downloadDirectory="/Users/example/Downloads"
+                personalModel.destinationMode="local"; personalModel.enableRequest=true
+                personalModel.requestReward="10"; personalModel.requestCap="120"; personalModel.batchCap="200"
+                personalModel.libraryJobs=[]; personalModel.libraryFilter="all"; personalModel.titleResults=[]
+                if let event=fixture?["library_tasks"] as? [String:Any] { personalModel.receive(event) }
+                checks["shared_ui_task_count"] = personalModel.libraryJobs.count == 3 && personalModel.libraryFilteredTotal == 3
+                let size=scene == "parity-request-compact" ? ProductContract.minimum : ProductContract.standard
+                window.setContentSize(NSSize(width:size[0],height:size[1]))
             }
             window.contentView?.layoutSubtreeIfNeeded()
             let stress = scene == "library-stress"
