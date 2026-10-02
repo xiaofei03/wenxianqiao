@@ -15,11 +15,11 @@ def configure_tls():
         return
     if 'SSL_CERT_FILE' in os.environ or 'SSL_CERT_DIR' in os.environ:
         return
-    system_roots = Path('/etc/ssl/cert.pem')
-    if system_roots.is_file():
+    system_roots = '/etc/ssl/cert.pem'
+    if Path(system_roots).is_file():
         # Load now to fail closed if the OS bundle is corrupt or unreadable.
-        ssl.create_default_context(cafile=str(system_roots))
-        os.environ['SSL_CERT_FILE'] = str(system_roots)
+        ssl.create_default_context(cafile=system_roots)
+        os.environ['SSL_CERT_FILE'] = system_roots
 
 
 def tls_diagnostics():
