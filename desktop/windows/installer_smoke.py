@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
 
 
 def execute(command, timeout=120, env=None):
@@ -41,7 +42,8 @@ def run(build_root, output):
     gui_env = dict(os.environ, QT_QPA_PLATFORM='windows')
     execute([app, '--smoke', '--data-dir', data/'installed-smoke'], timeout=45, env=gui_env)
     gui = json.loads((data/'installed-smoke/gui-smoke-report.json').read_text(encoding='utf-8'))
-    assert all(gui['checks'].values()) and gui['version'] == '0.3.4' and gui['engine_version'] == '0.2.27'
+    from product_contract import RELEASE, CONTRACT
+    assert all(gui['checks'].values()) and gui['version'] == RELEASE['product_version'] and gui['engine_version'] == RELEASE['engine_version']
     checks['installed_gui_and_engine_start_exit'] = True
     execute([sys.executable, Path(__file__).with_name('smoke.py'), '--engine',
              target/'engine/helper-engine.exe', '--output', data/'installed-protocol'], timeout=90)
@@ -54,12 +56,12 @@ def run(build_root, output):
     execute([app, '--preview-dir', output/'screens', '--data-dir', data/'preview'], timeout=45, env=gui_env)
     assert len(list((output/'screens').glob('*.png'))) == 4
     checks['native_gui_rendered'] = True
-    for scale in ('1','1.25','1.5'):
+    for scale in ('1','1.25','1.5','2'):
         preview = output/('layout-'+scale)
         execute([app,'--preview-dir',preview,'--data-dir',data/('preview-'+scale)],
                 timeout=45,env=dict(gui_env,QT_SCALE_FACTOR=scale))
         layout=json.loads((preview/'layout-report.json').read_text(encoding='utf-8'))
-        assert all(layout['checks'].values()) and layout['window_size']==[860,620], layout
+        assert all(layout['checks'].values()) and layout['window_size']==CONTRACT['minimum_client_size'], layout
         assert abs(layout['device_pixel_ratio']-float(scale)) < .01, layout
         checks['sidebar_no_scroll_scale_'+scale] = True
     # Exercise installer guards with the same named mutex as a running app.

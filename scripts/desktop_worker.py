@@ -28,6 +28,8 @@ import zotero_bridge
 import library_tasks
 import library_mcp
 from worker_protocol import read_commands, diagnostic_event
+from product_contract import RELEASE
+from app_presentation import format_log
 from platform_runtime import lock_file, protect_path, installer_guard
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
@@ -214,6 +216,12 @@ class DesktopWorker:
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)
+        if kind == 'log':
+            facts=event.get('event',{})
+            event['display_text']=format_log(facts)
+            event['technical_text']=format_log(facts,detail=True)
+        elif kind == 'hello':
+            event['release']=RELEASE
         if self.request_scope:
             event.setdefault('scope', 'request')
         with self.output_lock:

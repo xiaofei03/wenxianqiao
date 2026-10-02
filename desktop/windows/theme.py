@@ -22,23 +22,11 @@ def oklch(lightness, chroma, hue):
 
 
 # Lightness is explicit so the dark navigation and light workspace remain distinct.
-TOKENS = {
-    'ink': (.25,.012,65), 'muted': (.45,.018,65),
-    'canvas': (.981,.006,75), 'surface': (1,0,0), 'subtle': (.956,.009,75),
-    'border': (.64,.025,65), 'divider': (.885,.014,75),
-    'side': (.245,.012,65), 'side_raised': (.31,.016,65),
-    'side_hover': (.37,.018,65), 'side_border': (.58,.025,65),
-    'side_ink': (.962,.012,75), 'side_muted': (.78,.021,75),
-    'accent': (.79,.15,65), 'accent_hover': (.825,.14,65), 'accent_pressed': (.72,.145,65),
-    'focus': (.53,.12,50), 'selection': (.937,.049,75),
-    'disabled_ink': (.46,.016,65), 'disabled_surface': (.89,.012,75),
-    'neutral_ink': (.43,.018,65), 'neutral_surface': (.935,.012,75),
-    'active_ink': (.43,.10,50), 'active_surface': (.955,.032,70),
-    'success_ink': (.43,.078,163), 'success_surface': (.957,.025,164),
-    'warning_ink': (.43,.064,80), 'warning_surface': (.953,.039,85),
-    'error_ink': (.45,.15,28), 'error_surface': (.955,.022,32),
-}
-COLORS = {name: oklch(*value) for name, value in TOKENS.items()}
+import sys
+from pathlib import Path
+if not getattr(sys,'frozen',False):
+    sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
+from product_contract import COLORS, TOKENS
 PALETTE = {name: (COLORS[name+'_ink'], COLORS[name+'_surface'])
            for name in ('neutral','active','success','warning','error')}
 

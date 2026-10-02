@@ -24,8 +24,9 @@ from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
 
-VERSION = '0.3.4'
-ENGINE_VERSION = '0.2.27'
+from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
+VERSION = RELEASE['product_version']
+ENGINE_VERSION = RELEASE['engine_version']
 FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
 STATES = dict(FILTERS) | {'signed_out':'尚未登录','signing_in':'正在登录','ready':'已就绪',
@@ -50,8 +51,8 @@ REASONS = {'request_login_required':'请先登录科研通。', 'contact_email_r
     'signal_SIGTERM':'系统终止了后台；请查看本机诊断日志。',
     'signal_SIGINT':'后台收到系统中断；请查看本机诊断日志。',
     'run_interrupted':'本轮被中断，未确认的上传不会自动重发。'}
-STATES = STATE_LABELS | STATES
-REASONS = REASON_LABELS | REASONS
+STATES = STATES | STATE_LABELS
+REASONS = REASONS | REASON_LABELS
 
 
 def label(value):
@@ -114,6 +115,8 @@ class Records(QAbstractTableModel):
         if role == Qt.DisplayRole:
             key = self.fields[index.column()][0]
             value = record.get(key, '')
+            if key == 'state' and value == 'ready':
+                return '待上传（PDF已核验）'
             return label(value) if key in ('state','category','acceptance') else str(value or '')
 
     def replace(self, rows):
@@ -167,8 +170,8 @@ class Window(QMainWindow):
             self.credentials = {}
             QTimer.singleShot(0, lambda:self.notice('本地配置未能读取，请重新填写；未清除任务记录。'))
         self.setWindowTitle('文献桥 · Windows ' + VERSION)
-        self.resize(1240, 880)
-        self.setMinimumSize(860, 620)
+        self.resize(*CONTRACT['standard_client_size'])
+        self.setMinimumSize(*CONTRACT['minimum_client_size'])
         self.setWindowIcon(QIcon(QPixmap.fromImage(render_brand_image())))
         self.build_ui()
         self.header_effects = []
@@ -256,8 +259,14 @@ class Window(QMainWindow):
         run_heading = QLabel('本轮应助')
         run_heading.setObjectName('section')
         left.addWidget(run_heading)
-        self.minutes = spin(15,1,10080)
-        self.upload_cap = spin(30,1,10000)
+        self.auto_checkin = QCheckBox('自动签到')
+        self.auto_checkin.setObjectName('sideCheck')
+        self.auto_checkin.setChecked(DEFAULTS['auto_checkin'])
+        self.auto_checkin.setToolTip('登录后检查；每日北京时间08:00自动检查。')
+        self.auto_checkin.toggled.connect(lambda value:self.send(dict(action='auto_checkin',enabled=value)))
+        left.addWidget(self.auto_checkin)
+        self.minutes = spin(DEFAULTS['help_minutes'],1,10080)
+        self.upload_cap = spin(DEFAULTS['upload_cap'],1,10000)
         # Qt's Windows spin-box hint includes both arrows and the widest allowed
         # number. Propagate it through the two nested layout columns.
         for field in (self.minutes,self.upload_cap):
@@ -320,7 +329,7 @@ class Window(QMainWindow):
         for index, title in enumerate(('应助工作台','求助工作台','配置渠道与连接')):
             page = QWidget()
             page.setObjectName('page')
-            page.setMinimumSize(550,760 if index < 2 else 600)
+            page.setMinimumWidth(550)
             layout = QVBoxLayout(page)
             layout.setContentsMargins(24,20,24,20)
             layout.setSpacing(14)
@@ -343,11 +352,14 @@ class Window(QMainWindow):
                 self.build_request(layout)
             else:
                 self.build_settings(layout)
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QScrollArea.NoFrame)
-            scroll.setWidget(page)
-            self.stack.addWidget(scroll)
+            if index < 2:
+                self.stack.addWidget(page)
+            else:
+                scroll = QScrollArea()
+                scroll.setWidgetResizable(True)
+                scroll.setFrameShape(QScrollArea.NoFrame)
+                scroll.setWidget(page)
+                self.stack.addWidget(scroll)
         self.statusBar().showMessage('后台未连接')
 
     def table(self, fields):
@@ -415,6 +427,19 @@ class Window(QMainWindow):
         layout.addWidget(button('核实待确认上传',lambda:self.send({'action':'reconcile'},normal=True)))
 
     def build_request(self, layout):
+        body_layout=layout
+        body_layout.setSpacing(10)
+        self.request_form=QScrollArea()
+        self.request_form.setWidgetResizable(True)
+        self.request_form.setFrameShape(QScrollArea.NoFrame)
+        self.request_form.setFixedHeight(190)
+        form=QWidget()
+        form.setObjectName('page')
+        layout=QVBoxLayout(form)
+        layout.setContentsMargins(0,0,4,0)
+        layout.setSpacing(12)
+        self.request_form.setWidget(form)
+        body_layout.addWidget(self.request_form)
         self.title_query = QLineEdit()
         self.title_query.setMaxLength(300)
         self.title_query.setPlaceholderText('输入论文题名，选择结果后添加 DOI')
@@ -476,10 +501,10 @@ class Window(QMainWindow):
         self.enable_request.setChecked(True)
         self.ai = QCheckBox('AI 本机连接')
         self.ai.setChecked(True)
-        layout.addWidget(row(self.enable_request,self.ai,button('复制 MCP 配置',self.copy_mcp)))
+        body_layout.addWidget(row(self.enable_request,self.ai,button('复制 MCP 配置',self.copy_mcp)))
         self.reward = spin(10,10,120)
         self.paper_cap = spin(120,10,120)
-        self.batch_cap = spin(500,10,10000)
+        self.batch_cap = spin(DEFAULTS['batch_cap'],10,10000)
         self.wait_minutes = spin(5,1,1440)
         self.fast = QCheckBox('高速下载（最多额外 2 分）')
         self.fast.setChecked(True)
@@ -495,8 +520,9 @@ class Window(QMainWindow):
         self.policy_summary = QLabel()
         self.policy_summary.setObjectName('summary')
         controls = row(self.policy_summary,button('求助设置',self.toggle_policy))
-        layout.addWidget(controls)
+        body_layout.addWidget(controls)
         layout.addWidget(self.policy_panel)
+        layout=body_layout
         self.submit_button = button('加入检索队列',self.submit)
         self.submit_button.setObjectName('primary')
         layout.addWidget(row(QLabel('预算含悬赏及高速费；回执不明不重付。'),self.submit_button))
@@ -568,6 +594,12 @@ class Window(QMainWindow):
             if type(self.prefs.get(key)) is bool:
                 field.setChecked(self.prefs[key])
         self.destination.setText(self.prefs.get('destination',self.destination.text()))
+        for key,field in [('minutes',self.minutes),('upload_cap',self.upload_cap)]:
+            if type(self.prefs.get(key)) is int:
+                field.setValue(self.prefs[key])
+        self.auto_checkin.blockSignals(True)
+        self.auto_checkin.setChecked(self.prefs.get('auto_checkin',DEFAULTS['auto_checkin']) is True)
+        self.auto_checkin.blockSignals(False)
         self.policy_summary.setText(self.summary())
 
     def policy(self):
@@ -587,10 +619,11 @@ class Window(QMainWindow):
 
     def toggle_policy(self):
         self.policy_panel.setVisible(not self.policy_panel.isVisible())
-        self.stack.widget(1).widget().setMinimumHeight(980 if self.policy_panel.isVisible() else 760)
+        self.request_form.setFixedHeight(220 if self.policy_panel.isVisible() else 190)
 
     def sync_mcp(self):
-        self.send(dict(action='mcp_config', enabled=self.ai.isChecked() and self.configured and self.logged_in,
+        self.send(dict(action='mcp_config', enabled=self.ai.isChecked() and self.configured and
+                       (self.logged_in or not self.enable_request.isChecked()),
                        request_settings=self.policy()))
 
     def send(self, command, normal=False):
@@ -760,6 +793,11 @@ class Window(QMainWindow):
             self.request_status.setText(f"已加入 {len(event.get('task_ids',[]))} 篇；尚不代表 PDF 已完成。")
         elif kind == 'points' and event.get('field') == 'current' and event.get('ok'):
             self.account.setText('现有积分 ' + str(event.get('value','未获取')))
+        elif kind == 'checkin':
+            status=event.get('status','')
+            self.auto_checkin.setToolTip({'checked_in':'今日签到成功','already_checked_in':'今日已签到',
+                'checking':'正在检查签到','disabled':'自动签到已关闭','enabled':'自动签到已开启'}.get(status,
+                '签到状态待核实；请查看日志，程序不会因此重复上传。'))
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
@@ -813,13 +851,13 @@ class Window(QMainWindow):
             self.notice('请填写账号和密码。')
             return
         self.send(dict(action='login',username=self.username.text().strip(),password=self.password.text(),
-                       remember_login=self.remember_login.isChecked(),auto_checkin=False),normal=True)
+                       remember_login=self.remember_login.isChecked(),auto_checkin=self.auto_checkin.isChecked()),normal=True)
 
     def restore_login(self):
         saved = self.credentials.get('login',{})
         if saved.get('session'):
             self.restoring_session = True
-            self.send(dict(action='login',session=saved['session'],remember_login=True,auto_checkin=False),normal=True)
+            self.send(dict(action='login',session=saved['session'],remember_login=True,auto_checkin=self.auto_checkin.isChecked()),normal=True)
         # No silent password loop. Password fallback only follows explicit expiry.
 
     def logout(self):
@@ -1004,8 +1042,9 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         if not self.closing:
             try:
-                save_private_json(self.prefs_path,dict(**self.policy(),ai=self.ai.isChecked(),
+                save_private_json(self.prefs_path,dict(self.prefs,**self.policy(),ai=self.ai.isChecked(),
                     destination=self.destination.text(),collection=self.collections.currentData(),
+                    auto_checkin=self.auto_checkin.isChecked(),minutes=self.minutes.value(),upload_cap=self.upload_cap.value(),
                     reduce_motion=self.reduce_motion.isChecked()))
             except Exception:
                 self.notice('界面配置保存失败。')
@@ -1056,7 +1095,7 @@ def main():
                 app.processEvents()
                 window.grab().save(str(args.preview_dir/(name+'.png')))
             window.navigate(1)
-            window.resize(860,620)
+            window.resize(*CONTRACT['minimum_client_size'])
             window.toggle_policy()
             app.processEvents()
             window.grab().save(str(args.preview_dir/'request-small.png'))
@@ -1064,7 +1103,7 @@ def main():
             report = sidebar_report(window)
             save_private_json(args.preview_dir/'layout-report.json',report)
             window.close()
-            if not all(report['checks'].values()) or report['window_size'] != [860,620]:
+            if not all(report['checks'].values()) or report['window_size'] != CONTRACT['minimum_client_size']:
                 app.exit(4)
         QTimer.singleShot(200,capture)
     if args.smoke:
