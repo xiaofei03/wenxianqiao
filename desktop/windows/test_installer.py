@@ -15,6 +15,8 @@ import platform_runtime
 class InstallerTests(unittest.TestCase):
     def test_source_contains_installer(self):
         self.assertIn(build.ROOT/'desktop/windows/installer.iss', build.source_files())
+        self.assertIn(build.ROOT/'desktop/assets/BookBridgeWarm.png',build.source_files())
+        self.assertIn("'--add-data',str(ROOT/'desktop/assets/BookBridgeWarm.png')",(build.ROOT/'desktop/windows/build.py').read_text())
 
     def test_developer_path_has_no_required_drive(self):
         entry = (build.ROOT/'desktop/windows/BUILD.cmd').read_text(encoding='utf-8')

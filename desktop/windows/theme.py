@@ -21,12 +21,13 @@ def oklch(lightness, chroma, hue):
     return '#' + ''.join(f'{channel(value):02x}' for value in linear)
 
 
-# Lightness is explicit so the dark navigation and light workspace remain distinct.
+# Both platforms read the same semantic light/dark palette.
 import sys
 from pathlib import Path
 if not getattr(sys,'frozen',False):
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
-from product_contract import COLORS, TOKENS
+from product_contract import CONTRACT, COLORS as LIGHT_COLORS, TOKENS
+COLORS = dict(LIGHT_COLORS)
 PALETTE = {name: (COLORS[name+'_ink'], COLORS[name+'_surface'])
            for name in ('neutral','active','success','warning','error')}
 
@@ -88,7 +89,7 @@ QPushButton#taskLink { border: 0; background: transparent; color: $active_ink; p
 QPushButton#taskLink:hover { text-decoration: underline; }
 QPushButton#taskLink:focus { border: 1px solid $focus; }
 QPushButton#taskAction { color: $active_ink; background: $active_surface; padding: 4px 8px; }
-QPushButton#segment:checked { color: $ink; background: $accent; border-color: $accent; }
+QPushButton#segment:checked { color: #26211c; background: $accent; border-color: $accent; }
 QWidget#sidePanel, QScrollArea#sideScroll { background: $side; }
 QWidget#sidePanel QPushButton { padding: 5px 10px; min-height: 20px; }
 QWidget#sidePanel QPushButton:focus { padding: 4px 9px; }
@@ -97,33 +98,33 @@ QWidget#sidePanel QPushButton#nav:focus { padding: 6px 11px; }
 QWidget#sidePanel QLineEdit, QWidget#sidePanel QSpinBox { padding: 5px 7px; min-height: 18px; }
 QLabel#heading { font-size: 26px; font-weight: 700; color: $ink; }
 QLabel#brand { font-size: 22px; font-weight: 700; color: $side_ink; }
-QLabel#section { color: $accent; font-weight: 600; padding-top: 2px; }
+QLabel#section { color: $side_ink; font-weight: 600; padding-top: 2px; }
 QLabel#sideLabel, QCheckBox#sideCheck { color: $side_ink; }
 QLabel#sideMuted, QCheckBox#sideCheck:disabled { color: $side_muted; }
 QLabel#muted { color: $muted; }
-QLabel#statusBadge { border-radius: 5px; padding: 7px 12px; background: $active_surface; color: $active_ink; }
+QLabel#workbenchStatus { padding: 0; border: 0; background: transparent; color: $ink; }
 QLabel#empty { color: $muted; padding: 36px 22px; background: $subtle; border-radius: 6px; }
 QLabel#summary { color: $active_ink; padding: 10px 14px; background: $active_surface; border-radius: 6px; }
 QPushButton { min-height: 20px; padding: 8px 13px; border: 1px solid $border; border-radius: 6px; background: $surface; font-weight: 500; }
 QPushButton:hover { background: $active_surface; border-color: $focus; }
 QPushButton:pressed { background: $selection; }
 QPushButton:focus { border: 2px solid $focus; padding: 7px 12px; }
-QPushButton#primary { background: $accent; color: $ink; border-color: $accent; font-weight: 600; }
+QPushButton#primary { background: $accent; color: #26211c; border-color: $accent; font-weight: 600; }
 QPushButton#primary:hover { background: $accent_hover; }
 QPushButton#primary:pressed { background: $accent_pressed; }
 QPushButton#primary:focus { border: 2px solid $ink; }
 QPushButton#sideButton { background: $side_raised; border-color: $side_border; color: $side_ink; }
 QPushButton#sideButton:hover { background: $side_hover; border-color: $accent; }
 QPushButton#sideButton:pressed { background: $side; }
-QPushButton#sideButton:focus { border: 2px solid $accent; }
+QPushButton#sideButton:focus { border: 2px solid $focus; }
 QPushButton#sideButton:disabled { background: $side; color: $side_muted; border-color: $side_border; }
 QPushButton#stop { color: $error_ink; background: $error_surface; border-color: $error_ink; }
 QPushButton#stop:hover { border: 2px solid $error_ink; padding: 7px 12px; }
 QPushButton#nav { text-align: left; padding: 11px 14px; background: transparent; border: 1px solid transparent; color: $side_ink; }
 QPushButton#nav:hover { background: $side_hover; }
-QPushButton#nav:checked { background: $accent; color: $ink; font-weight: 600; }
-QPushButton#nav:checked:hover { background: $accent_hover; }
-QPushButton#nav:focus { border: 2px solid $accent; }
+QPushButton#nav:checked { background: $side_selection; color: $side_selected_ink; font-weight: 600; }
+QPushButton#nav:checked:hover { background: $side_hover; }
+QPushButton#nav:focus { border: 2px solid $focus; }
 QPushButton#nav:checked:focus { border: 2px solid $ink; }
 QPushButton:disabled, QPushButton#primary:disabled, QPushButton#stop:disabled { color: $disabled_ink; background: $disabled_surface; border-color: $divider; }
 QLineEdit, QSpinBox, QComboBox { min-height: 21px; padding: 7px; border: 1px solid $border; border-radius: 5px; background: $surface; placeholder-text-color: $muted; }
@@ -146,18 +147,33 @@ QStatusBar { background: $subtle; color: $muted; padding: 3px 8px; }
 QToolBar { background: $side; border: 0; spacing: 8px; }
 QToolButton { color: $side_ink; padding: 8px 12px; }
 QToolButton:hover { background: $side_hover; }
-QToolButton:focus { border: 2px solid $accent; }
+QToolButton:focus { border: 2px solid $focus; }
 QToolTip { color: $ink; background: $surface; border: 1px solid $border; padding: 6px; }
 '''
-STYLE = Template(STYLE).substitute(COLORS)
+STYLE_TEMPLATE = Template(STYLE)
+STYLE = STYLE_TEMPLATE.substitute(COLORS)
 
 
-def apply_theme(app):
+def theme_colors(mode='light', system_dark=False):
+    dark = mode == 'dark' or (mode == 'system' and system_dark)
+    return dict(LIGHT_COLORS, **(CONTRACT['dark_colors'] if dark else {}))
+
+
+def apply_theme(app, mode='light'):
     from PySide6.QtGui import QPalette
-    app.setStyle('Fusion')
-    app.setStyleSheet(STYLE)
-    palette = app.palette()
+    system_dark = app.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    COLORS.clear()
+    COLORS.update(theme_colors(mode,system_dark))
+    PALETTE.update({name:(COLORS[name+'_ink'],COLORS[name+'_surface']) for name in PALETTE})
+    if app.style().objectName().lower() != 'fusion':
+        app.setStyle('Fusion')
+    app.setStyleSheet(STYLE_TEMPLATE.substitute(COLORS))
+    palette = QPalette()
+    for role,key in ((QPalette.Window,'canvas'),(QPalette.WindowText,'ink'),
+                     (QPalette.Base,'surface'),(QPalette.Text,'ink'),
+                     (QPalette.Button,'surface'),(QPalette.ButtonText,'ink')):
+        palette.setColor(role,QColor(COLORS[key]))
     palette.setColor(QPalette.PlaceholderText, QColor(COLORS['muted']))
     palette.setColor(QPalette.Highlight, QColor(COLORS['accent']))
-    palette.setColor(QPalette.HighlightedText, QColor(COLORS['ink']))
+    palette.setColor(QPalette.HighlightedText, QColor(LIGHT_COLORS['ink']))
     app.setPalette(palette)

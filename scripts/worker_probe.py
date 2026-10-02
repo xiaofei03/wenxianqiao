@@ -24,6 +24,14 @@ def make_worker(base, root):
     block_network()
     import assist_bot as bot
     class OfflineWorker(base):
+        def invitation_check(self, force=False):
+            # This mode accepts only synthetic offline commands below and
+            # explicitly forbids network sockets. It cannot reach user data.
+            return True
+
+        def invitation_watch(self):
+            return
+
         def accept(self, command):
             if not isinstance(command,dict) or command.get('action') not in ('configure','start','stop','shutdown'):
                 self.emit('error',reason='offline_probe_command_rejected')

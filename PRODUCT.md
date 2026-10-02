@@ -1,5 +1,68 @@
 # AbleSci Helper
 
+## Online invitation candidate (2026-10-02, build57)
+
+Mac and Windows share one invitation protocol. A single-use code activates one
+installation record; an existing installation may retry the same code. The
+client stores its activation credential in the app's private data directory
+(Windows DPAPI, Mac file mode 0600) and checks authorization on startup and at
+most every 15 minutes while active. Without authorization, research-site login,
+assistance, personal PDF requests, and task-mutating operations are blocked.
+Offline configuration and local status inspection remain available. There is
+no silent offline grace: a service/network outage can temporarily pause work.
+The administrator's Mac stores its admin key separately in the encrypted local
+vault; neither this key nor issued invitation codes are bundled into installers.
+The key is not uploaded to the research site.
+
+The invitation service is an independent WSGI application with its own SQLite
+database and systemd account. It is bound only to 127.0.0.1:8796 and exposed
+through a dedicated HTTPS `/wenxianqiao-license/` Nginx location. It does not
+receive DOI, PDF, Zotero, or research-site account data. Back up
+`/var/lib/wenxianqiao-invite/invitations.sqlite` together with the two root-owned
+files in `/etc/wenxianqiao-invite/`; restoring the database without the signing
+secret invalidates all activations. Revoke a code from the Mac admin dialog; a
+connected client stops no later than its next online check. Code binding is to
+an installation identifier, not hardware attestation. A determined adversary
+can patch a local executable or clone its private credential; online invitation
+control is not absolute anti-tamper protection.
+
+This candidate does not count as Windows native acceptance until the installer
+and GUI have been tested on Windows. The invitation service is independent of
+the existing `aidoc-magic.cn` application and must not alter its root proxy.
+
+## Sidebar and brand refinement (2026-10-02, build56 local candidate)
+
+Light mode uses a warm light sidebar with dark text and a pale amber selection;
+dark mode retains the deep brown sidebar. Both read the shared semantic palettes
+and support system/light/dark appearance, preserving saved preferences. Surplus
+height is spread across functional groups, not placed in one bottom spacer.
+Controls remain reachable without sidebar scrolling at the common minimum size.
+The open book shaped like a bridge is the brand invariant. Both platforms use
+`desktop/assets/BookBridgeWarm.png` for sidebar and installed application icons.
+
+Remove the helping table's acceptance column: the current readback verifies
+upload attribution, not a reliable live acceptance outcome. Do not label an
+unrelated/unuploaded paper as pending adoption. Retain the ledger and upload
+statistics, uncertain-upload recovery, and the separate personal-request flow's
+verified Zotero import followed by website acceptance. No new polling is added.
+This visual iteration does not authorize replacing the running app or publishing.
+
+Confirmed helping uploads have click-through warm confetti across the complete
+helping-records area (96 paper pieces, 5 seconds, 30 fps; no sound or flashing).
+This supersedes build55's small top-right burst per the user's visual feedback.
+The animation resizes with the records area, does not extend into the sidebar,
+header/search/statistics or logs, and stops when the helping page is hidden.
+The header status is plain text without a colored background or badge frame.
+The native SwiftUI/Qt renderers share these parameters, inspired by
+https://github.com/catdad/canvas-confetti (no webview or JS dependency).
+Only a new upload acknowledgement or a tracked uncertain upload newly confirmed
+by readback triggers it. Snapshot/history loads, repeated confirmations, PDF
+downloads, personal requests, and unconfirmed uploads never celebrate. De-dup
+memory is account-scoped and bounded to 16,384 entries. Honor OS reduced-motion
+and the Windows UI's reduced-motion preference; disabled events are not replayed.
+Animation clocks stop when idle and bursts are bounded to three; no network,
+ledger writes, points assumptions or scheduling changes accompany the effect.
+
 ## Confirmed dual-platform direction (2026-10-02)
 
 For the 0.4.0 synchronization candidate, the shared product contract supersedes

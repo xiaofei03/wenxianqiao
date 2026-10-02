@@ -1,0 +1,25 @@
+[Unit]
+Description=Wenxianqiao invitation authority
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wenxianqiao
+Group=wenxianqiao
+WorkingDirectory=/opt/wenxianqiao-invite
+StateDirectory=wenxianqiao-invite
+Environment=WENXIANQIAO_INVITE_DATABASE=/var/lib/wenxianqiao-invite/invitations.sqlite
+Environment=WENXIANQIAO_ADMIN_TOKEN_FILE=/etc/wenxianqiao-invite/admin-token
+Environment=WENXIANQIAO_SIGNING_SECRET_FILE=/etc/wenxianqiao-invite/signing-secret
+ExecStart=/usr/local/bin/gunicorn --workers 2 --threads 2 --bind 127.0.0.1:8796 --timeout 15 --access-logfile - service:wsgi
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/wenxianqiao-invite
+
+[Install]
+WantedBy=multi-user.target

@@ -40,12 +40,13 @@ resources = contents / 'Resources'
 resources.mkdir()
 shutil.copy2(CONTRACT_PATH,resources/'product_contract.json')
 write_identity(root,resources/'build_identity.json')
-build_icon(root / 'desktop' / 'assets' / 'BookBridge.png', build,
+shutil.copy2(root/'desktop/assets/BookBridgeWarm.png',resources/'BookBridgeWarm.png')
+build_icon(root / 'desktop' / 'assets' / 'BookBridgeWarm.png', build,
            resources / 'AppIcon.icns')
 shutil.copytree(build / 'dist' / 'helper-engine', resources / 'engine')
 subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', platform.machine()+'-apple-macosx14.0',
     *(['-sdk', str(args.sdk.absolute())] if args.sdk else []),
-    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'), str(root/'desktop/ProductContract.swift'),
+    '-module-cache-path', str(build / 'swift-cache'), str(root / 'desktop' / 'HelperApp.swift'), str(root / 'desktop' / 'LocalVault.swift'), str(root/'desktop/ProductContract.swift'), str(root/'desktop/UploadCelebration.swift'),
     '-o', str(contents / 'MacOS' / 'AbleSciHelper')], check=True)
 info = dict(CFBundleName='文献桥', CFBundleDisplayName='文献桥',
     CFBundleIdentifier='org.ablescihelper.desktop', CFBundleVersion=str(RELEASE['build']),

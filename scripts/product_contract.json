@@ -1,10 +1,16 @@
 {
   "schema_version": 1,
   "release": {
-    "product_version": "0.4.0",
-    "engine_version": "0.2.29",
+    "product_version": "0.5.0",
+    "engine_version": "0.3.0",
     "protocol_version": 1,
-    "build": 54
+    "build": 57
+  },
+  "invitation": {
+    "required": true,
+    "service_url": "https://aidoc-magic.cn/wenxianqiao-license",
+    "check_interval_seconds": 900,
+    "one_installation_per_code": true
   },
   "layout": {
     "baseline": "macos",
@@ -14,7 +20,18 @@
     "title_results": "cards",
     "destination_selector": "segments",
     "ai_connection": "request_header",
-    "request_options": "inline_disclosure"
+    "request_options": "inline_disclosure",
+    "sidebar_spacing": "distribute_surplus_between_groups",
+    "appearance_modes": ["system", "light", "dark"],
+    "help_table_columns": ["title", "doi", "state"]
+  },
+  "upload_celebration": {
+    "particles": 96,
+    "duration_ms": 5000,
+    "fps": 30,
+    "region": "help_records",
+    "max_bursts": 3,
+    "colors": ["#FCA443", "#D39236", "#F4C779", "#B97944"]
   },
   "minimum_client_size": [
     1024,
@@ -59,7 +76,7 @@
   "design_tokens": {
     "accent": "#fca443",
     "canvas": "#fbf8f4",
-    "sidebar": "#251f1b",
+    "sidebar": "#f3ede4",
     "text": "#26211c",
     "success": "#1d5d43",
     "warning": "#624c24",
@@ -79,12 +96,14 @@
     "subtle": "#f4f0ea",
     "border": "#97897d",
     "divider": "#dfd8cf",
-    "side": "#251f1b",
-    "side_raised": "#362f28",
-    "side_hover": "#473e36",
-    "side_border": "#85786b",
-    "side_ink": "#f7f1ea",
-    "side_muted": "#bfb6a9",
+    "side": "#f3ede4",
+    "side_raised": "#fffcf8",
+    "side_hover": "#e9dfd2",
+    "side_border": "#97897d",
+    "side_ink": "#302820",
+    "side_muted": "#6b5b4d",
+    "side_selection": "#f9dfbc",
+    "side_selected_ink": "#713d17",
     "accent": "#fca443",
     "accent_hover": "#ffb15b",
     "accent_pressed": "#e28f2e",
@@ -102,6 +121,37 @@
     "warning_surface": "#fceed3",
     "error_ink": "#972620",
     "error_surface": "#ffebe7"
+  },
+  "dark_colors": {
+    "ink": "#f7f1ea",
+    "muted": "#bfb6a9",
+    "canvas": "#201c19",
+    "surface": "#302a25",
+    "subtle": "#29231f",
+    "border": "#968778",
+    "divider": "#51463c",
+    "side": "#251f1b",
+    "side_raised": "#362f28",
+    "side_hover": "#473e36",
+    "side_border": "#968778",
+    "side_ink": "#f7f1ea",
+    "side_muted": "#bfb6a9",
+    "side_selection": "#513920",
+    "side_selected_ink": "#ffd6a5",
+    "focus": "#fca443",
+    "selection": "#513920",
+    "disabled_ink": "#bfb6a9",
+    "disabled_surface": "#38322b",
+    "neutral_ink": "#e1d6c9",
+    "neutral_surface": "#39312b",
+    "active_ink": "#ffd6a5",
+    "active_surface": "#513920",
+    "success_ink": "#b3e4cc",
+    "success_surface": "#203e30",
+    "warning_ink": "#f4d598",
+    "warning_surface": "#46381f",
+    "error_ink": "#ffc6bf",
+    "error_surface": "#502b29"
   },
   "state_labels": {
     "booting": "引擎启动中",
@@ -193,6 +243,16 @@
     "confirmed": "已采纳"
   },
   "reason_labels": {
+    "invitation_required": "请先输入邀请码激活本机。",
+    "invitation_invalid_input": "邀请码格式不正确，请核对后重试。",
+    "invitation_denied": "邀请码无效、已到期或已撤销，请联系管理员。",
+    "invitation_used": "该邀请码已绑定另一台设备。",
+    "invitation_rate_limited": "尝试次数过多，请稍后再试。",
+    "invitation_network_unavailable": "授权服务暂时无法连接，请检查网络后重试。",
+    "invitation_service_error": "授权服务响应异常，请稍后重试。",
+    "invitation_service_invalid": "授权地址未通过 HTTPS 安全校验。",
+    "invitation_admin_denied": "管理员密钥无效，请核对后重试。",
+    "invitation_storage_invalid": "本机激活记录无法读取，请联系管理员。",
     "engine_unavailable": "后台未运行，请重新打开软件；不会自动重复上传。",
     "control_eof": "界面与后台的通信意外断开，已安全停止；请重新打开软件。",
     "control_read_failed": "后台通信读取失败，已记录错误码并安全停止。",

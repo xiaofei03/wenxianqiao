@@ -27,9 +27,9 @@ def settings_report(window):
 
 
 def sidebar_report(window):
-    names = ('collapse_button','remember_login','username','password','login_button',
+    names = ('collapse_button','invitation_button','remember_login','username','password','login_button',
              'logout_button','account','minutes','upload_cap','unverified','start_button',
-             'stop_button','version_label','diagnostics_button','auto_checkin')
+             'stop_button','version_label','diagnostics_button','auto_checkin','appearance')
     widgets = [(name,getattr(window,name)) for name in names]
     widgets += [(f'navigation_{i}',widget) for i,widget in enumerate(window.nav_buttons)]
     rectangles = {}

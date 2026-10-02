@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the actual packaged app + engine without credentials/live uploads."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,6 @@ import statistics
 import subprocess
 import threading
 import time
-from reportlab.pdfgen import canvas
 
 parser=argparse.ArgumentParser()
 parser.add_argument('app',type=Path)
@@ -26,27 +24,8 @@ env['PATH']='/usr/bin:/bin:/usr/sbin:/sbin'
 env['LANG']='en_US.UTF-8'
 report={'engine':[],'ui':[],'live_uploads':0,'browser_used':False}
 
-# A cached, synthetic paper exercises the actual bundled subprocess, validator
-# and filesystem publication without contacting a publisher or uploading anything.
-doi='10.1234/desktop-fixture'
-cache=args.output/'protocol'/'downloads'
-metadata=cache/'metadata-cache'
-metadata.mkdir(parents=True,exist_ok=True)
-meta=dict(doi=doi,title='Desktop Download Fixture',authors=['Smith'],licenses=[],metadata_source='Crossref')
-(metadata/(hashlib.sha256(doi.encode()).hexdigest()+'.json')).write_text(json.dumps(dict(at=time.time(),metadata=meta)))
-pdf_folder=cache/'free_sources'/hashlib.sha256(doi.encode()).hexdigest()[:20]
-pdf_folder.mkdir(parents=True,exist_ok=True)
-pdf=pdf_folder/'fixture.pdf'
-c=canvas.Canvas(str(pdf))
-c.drawString(20,800,'Desktop Download Fixture Smith '+doi)
-for _ in range(2):
-    for y in range(40,750,20):
-        c.drawString(20,y,'Synthetic test results methods evidence. '*3)
-    c.showPage()
-c.save()
-pdf.with_suffix('.json').write_text(json.dumps(dict(source='publisher',source_url='https://example.org/fixture.pdf',source_version='publishedVersion')))
-destination=args.output/'personal-output'
-destination.mkdir(exist_ok=True)
+# Packaged protocol checks must stay unlicensed and offline. Authorized PDF
+# acquisition is exercised separately with an activated test installation.
 
 for index in range(10):
     started=time.monotonic()
@@ -69,22 +48,17 @@ for index in range(10):
         hello=until('hello')
         assert hello['ai_required'] is False and hello['browser_required'] is False
         until('state','signed_out')
-        # Exercise actual protocol validation without a network call.
+        # No invitation: fail closed before account login or any paper lookup.
         p.stdin.write(json.dumps({'action':'login','username':'','password':'TEST_SECRET_NEVER_LOG'})+'\n')
         p.stdin.flush()
         event=until('state','needs_review')
-        assert event['reason']=='credentials_required'
-        p.stdin.write(json.dumps({'action':'personal_download','doi':'invalid','destination':str(args.output)})+'\n')
+        assert event['reason']=='invitation_required'
+        p.stdin.write(json.dumps({'action':'personal_download','doi':'10.1234/desktop-fixture',
+                                  'destination':str(args.output)})+'\n')
         p.stdin.flush()
-        event=until('state','download_failed')
-        assert event['reason']=='invalid_doi'
-        p.stdin.write(json.dumps({'action':'personal_download','doi':doi,'destination':str(destination.absolute())})+'\n')
-        p.stdin.flush()
-        result=until('personal_result')
-        saved=Path(result['path'])
-        assert saved.parent==destination.resolve() and saved.read_bytes()==pdf.read_bytes()
-        assert result['validation']=='verified' and result['pages']==2
-        assert result['reused']==(index>0)
+        event=until('state','needs_review')
+        assert event['reason']=='invitation_required'
+        assert not list(args.output.rglob('*.pdf'))
         assert not list((args.output/'protocol').rglob('assist.sqlite'))
         p.stdin.write('{"action":"shutdown"}\n');p.stdin.flush()
         until('bye')
@@ -97,7 +71,8 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact'):
+for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','invitation','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
+              'theme-light','theme-dark','theme-login-compact','theme-pending-compact','theme-tall-light','theme-tall-dark','theme-celebration-light','theme-celebration-dark'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()
@@ -115,6 +90,6 @@ for file in args.output.rglob('*.log'):
     assert 'TEST_SECRET_NEVER_LOG' not in file.read_text()
 report['engine_median_seconds']=round(statistics.median(row['seconds'] for row in report['engine']),3)
 report['secret_log_check']=True
-report['personal_cached_fixture_end_to_end']=True
+report['unlicensed_operations_blocked']=True
 (args.output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(report,ensure_ascii=False))

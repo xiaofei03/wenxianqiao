@@ -1,5 +1,11 @@
 {
   "schema_version": 1,
+  "invitation": {
+    "required": true,
+    "service_url": "https://aidoc-magic.cn/wenxianqiao-license",
+    "check_interval_seconds": 900,
+    "one_installation_per_code": true
+  },
   "layout": {
     "baseline": "macos",
     "provider_settings": "modal",
@@ -8,7 +14,18 @@
     "title_results": "cards",
     "destination_selector": "segments",
     "ai_connection": "request_header",
-    "request_options": "inline_disclosure"
+    "request_options": "inline_disclosure",
+    "sidebar_spacing": "distribute_surplus_between_groups",
+    "appearance_modes": ["system", "light", "dark"],
+    "help_table_columns": ["title", "doi", "state"]
+  },
+  "upload_celebration": {
+    "particles": 96,
+    "duration_ms": 5000,
+    "fps": 30,
+    "region": "help_records",
+    "max_bursts": 3,
+    "colors": ["#FCA443", "#D39236", "#F4C779", "#B97944"]
   },
   "defaults": {
     "help_minutes": 15,
@@ -45,7 +62,7 @@
   "tokens": {
     "accent": "#fca443",
     "canvas": "#fbf8f4",
-    "sidebar": "#251f1b",
+    "sidebar": "#f3ede4",
     "text": "#26211c",
     "success": "#1d5d43",
     "warning": "#624c24",
@@ -58,6 +75,7 @@
     "motion_ms": 180
   },
   "features": [
+    "online_invitation",
     "login",
     "provider_config",
     "auto_checkin",

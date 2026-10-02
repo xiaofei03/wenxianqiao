@@ -1,7 +1,7 @@
 name: Dual-platform parity candidate
 on:
   push:
-    branches: ['codex/parity-sync-20261002']
+    branches: ['codex/parity-sync-20261002', 'codex/invite-build57-20261002']
   workflow_dispatch:
 permissions:
   contents: read

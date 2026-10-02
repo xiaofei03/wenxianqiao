@@ -39,6 +39,18 @@ class ContractTests(unittest.TestCase):
         self.assertIn('unknown_technical_code',format_log(event,detail=True))
         self.assertEqual(state_label('new_unrecognized_state'),'待核对')
 
+    def test_sidebar_modes_and_help_columns_match_shared_spec(self):
+        self.assertEqual(CONTRACT['layout']['appearance_modes'],['system','light','dark'])
+        self.assertEqual(CONTRACT['layout']['sidebar_spacing'],'distribute_surplus_between_groups')
+        self.assertEqual(CONTRACT['layout']['help_table_columns'],['title','doi','state'])
+        self.assertEqual(CONTRACT['design_tokens']['sidebar'],COLORS['side'])
+        self.assertNotEqual(COLORS['side'],CONTRACT['dark_colors']['side'])
+        mac=(ROOT/'desktop/HelperApp.swift').read_text()
+        self.assertNotIn('TableColumn("采纳")',mac)
+        self.assertNotIn('.environment(\\.colorScheme,.dark)',mac)
+        # Personal import/acceptance is a separate feature, deliberately retained.
+        self.assertIn('tracking_acceptance',mac)
+
     def test_both_packagers_include_same_resource(self):
         for file in ('desktop/build.py','desktop/windows/build.py'):
             text=(ROOT/file).read_text()
@@ -46,6 +58,20 @@ class ContractTests(unittest.TestCase):
             self.assertIn('--add-data',text)
             self.assertIn("RELEASE['product_version']",text)
         self.assertIn('ProductContract.swift',(ROOT/'desktop/build.py').read_text())
+
+    def test_native_confetti_uses_common_small_bounded_profile(self):
+        spec=json.loads((ROOT/'desktop/parity/product-spec.json').read_text())
+        self.assertEqual(CONTRACT['upload_celebration'],spec['upload_celebration'])
+        self.assertEqual(CONTRACT['upload_celebration']['particles'],96)
+        self.assertEqual(CONTRACT['upload_celebration']['duration_ms'],5000)
+        self.assertEqual(CONTRACT['upload_celebration']['region'],'help_records')
+        self.assertIn('UploadCelebration.swift',(ROOT/'desktop/build.py').read_text())
+        swift=(ROOT/'desktop/UploadCelebration.swift').read_text()
+        qt=(ROOT/'desktop/windows/celebration.py').read_text()
+        self.assertIn('allowsHitTesting(false)',swift)
+        self.assertIn('accessibilityReduceMotion',swift)
+        self.assertIn('WA_TransparentForMouseEvents',qt)
+        self.assertIn('self.timer.stop()',qt)
 
     def test_imported_is_not_confused_with_confirmed_acceptance(self):
         for fields,expected in [({'acceptance':'pending'},'已导入，待采纳'),

@@ -22,7 +22,7 @@ enum VaultIO {
 }
 
 enum Theme {
-    // OKLCH seed 290°, restrained accent. Native semantic surfaces support dark mode.
+    // Shared warm palette. Semantic colors resolve from the effective appearance.
     static func oklch(_ l: Double, _ c: Double, _ h: Double) -> Color {
         let a = c * cos(h * .pi / 180), b = c * sin(h * .pi / 180)
         let x = pow(l + 0.3963377774*a + 0.2158037573*b, 3)
@@ -37,7 +37,20 @@ enum Theme {
     static let canvas = ProductContract.color("canvas")
     static let sidebar = ProductContract.color("side")
     static let sideInk = ProductContract.color("side_ink")
+    static let sideMuted = ProductContract.color("side_muted")
+    static let sideSelection = ProductContract.color("side_selection")
+    static let sideSelectedInk = ProductContract.color("side_selected_ink")
     static let muted = Color.primary.opacity(0.72)
+}
+
+enum BrandArtwork {
+    static let image: NSImage = {
+        guard let url=Bundle.main.url(forResource:"BookBridgeWarm",withExtension:"png"),
+              let image=NSImage(contentsOf:url) else {
+            fatalError("安装包缺少文献桥图标，请重新安装完整软件")
+        }
+        return image
+    }()
 }
 
 struct Job: Identifiable {
@@ -249,6 +262,8 @@ final class AppModel: ObservableObject {
     @Published var titleResultsExpanded = false
     private var titleRequestID = ""
     @Published var state = "booting"
+    @Published var celebrationSerial = 0
+    private var celebrationGate=UploadCelebrationGate()
     @Published var account = ""
     @Published var loggedIn = false
     @Published var currentPoints: Int? = nil
@@ -290,6 +305,16 @@ final class AppModel: ObservableObject {
     @Published var started: Date?
     @Published var stopped: Date?
     @Published var showSettings = false
+    @Published var showInvitation = false
+    @Published var invitationActive = false
+    @Published var invitationMessage = "正在核验本机授权…"
+    @Published var invitationCode = ""
+    @Published var invitationAdminToken = ""
+    @Published var invitationDays = "30"
+    @Published var invitationLabel = ""
+    @Published var generatedInvitation = ""
+    @Published var invitationEntries: [[String:Any]] = []
+    private var pendingInvitationList = false
     @Published private(set) var allowUnverifiedSharing = false
     @Published var showSharingWarning = false
     private var sharingConfirmationPending = false
@@ -340,6 +365,10 @@ final class AppModel: ObservableObject {
 
     init(launch: Bool = true, personal: Bool = false) {
         isPersonal=personal
+        if !personal, !CommandLine.arguments.contains("--self-test"),
+           let stored=InvitationAdminVault.load(), let token=String(data:stored,encoding:.utf8) {
+            invitationAdminToken=token
+        }
         if !CommandLine.arguments.contains("--self-test") { rememberLogin=UserDefaults.standard.bool(forKey:"rememberLogin") }
         let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AbleSci Helper", isDirectory: true)
@@ -406,6 +435,7 @@ final class AppModel: ObservableObject {
             p.arguments = ["--data-dir", dataRoot.path]
             var env = ProcessInfo.processInfo.environment
             for key in ["ABLESCI_USERNAME","ABLESCI_PASSWORD","PYTHONPATH","PYTHONHOME"] { env.removeValue(forKey:key) }
+            env["WENXIANQIAO_LICENSE_DIR"] = (isPersonal ? dataRoot.deletingLastPathComponent() : dataRoot).path
             p.environment = env
             p.standardInput = incoming; p.standardOutput = outgoing; p.standardError = errorPipe
             input=incoming; output=outgoing; errors=errorPipe; process=p
@@ -457,6 +487,26 @@ final class AppModel: ObservableObject {
             return
         }
         switch object["type"] as? String {
+        case "invitation_status":
+            invitationActive=object["active"] as? Bool ?? false
+            invitationMessage=invitationActive ? "本机已激活；授权定期在线核验。" : reasonLabel(object["reason"] as? String ?? "invitation_required")
+            if invitationActive && !isPersonal { providerPeer?.send(["action":"invitation_status"]) }
+        case "invitation_admin":
+            if let reason=object["reason"] as? String {
+                invitationMessage=reasonLabel(reason)
+            } else if let code=object["code"] as? String {
+                generatedInvitation=code
+                invitationMessage="邀请码已生成，仅此处显示一次；请安全发送给指定同学。"
+                if let data=invitationAdminToken.data(using:.utf8) { _=InvitationAdminVault.save(data) }
+                pendingInvitationList=true
+            } else if let entries=object["invitations"] as? [[String:Any]] {
+                invitationEntries=entries
+                invitationMessage="已刷新邀请码列表。"
+                if let data=invitationAdminToken.data(using:.utf8) { _=InvitationAdminVault.save(data) }
+            } else if object["revoked"] as? Bool == true {
+                invitationMessage="邀请码已撤销；已激活设备在下次在线核验时停止使用。"
+                pendingInvitationList=true
+            }
         case "title_results":
             guard object["request_id"] as? String == titleRequestID else { return }
             titleSearching=false
@@ -508,6 +558,7 @@ final class AppModel: ObservableObject {
             }
             state=next; loggedIn=object["logged_in"] as? Bool ?? false
             account=object["account"] as? String ?? ""
+            celebrationGate.observeAccount(account)
             if let reason=object["reason"] as? String { message=reasonLabel(reason); appendLog(message) }
             else if next != "stopping" { message="" }
             if ["request_minimum_reward_required","request_budget_exceeded","request_insufficient_points"].contains(object["reason"] as? String ?? ""), downloadPhase.hasPrefix("网站最低悬赏") {
@@ -537,6 +588,10 @@ final class AppModel: ObservableObject {
                 }
             }
         case "idle":
+            if pendingInvitationList {
+                pendingInvitationList=false
+                listInvitations()
+            }
             if credentialFallbackPending {
                 credentialFallbackPending=false
                 retrySavedCredentials()
@@ -561,6 +616,7 @@ final class AppModel: ObservableObject {
                 pointsTimes[field]=Date(); pointsFailures.remove(field)
             } else { pointsFailures.insert(field) }
         case "snapshot":
+            celebrationGate.observeSnapshot(object["jobs"] as? [[String:Any]] ?? [])
             counts=object["counts"] as? [String:Int] ?? [:]
             runAttempts=object["run_attempts"] as? Int ?? 0
             jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
@@ -571,6 +627,7 @@ final class AppModel: ObservableObject {
             }
         case "log":
             guard let event=object["event"] as? [String:Any] else { return }
+            if !isPersonal, celebrationGate.confirmed(event) { celebrationSerial += 1 }
             if let technical=object["technical_text"] as? String {
                 let display=object["display_text"] as? String
                 logs.append(LogLine(time:Date(),text:display ?? technical,detailOnly:display == nil,technicalText:technical))
@@ -677,11 +734,36 @@ final class AppModel: ObservableObject {
         }
     }
     func login() {
+        guard invitationActive else { showInvitation=true; return }
         guard canLogin else { return }
         restoreAttempted=true; restoringSession=false; credentialFallbackPending=false
         pendingCredentials=rememberLogin ? ["username":username.trimmingCharacters(in:.whitespacesAndNewlines),"password":password] : nil
         state="signing_in"; message=""
         send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin,"remember_login":rememberLogin]); password=""
+    }
+    func activateInvitation() {
+        guard !invitationCode.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            invitationMessage=reasonLabel("invitation_invalid_input"); return
+        }
+        send(["action":"invitation_activate","code":invitationCode.trimmingCharacters(in:.whitespacesAndNewlines)])
+        invitationCode=""
+        invitationMessage="正在在线激活…"
+    }
+    func createInvitation() {
+        guard let days=Int(invitationDays), (1...365).contains(days), invitationAdminToken.count >= 32 else {
+            invitationMessage="请填写管理员密钥和 1–365 天有效期。"; return
+        }
+        generatedInvitation=""
+        send(["action":"invitation_create","admin_token":invitationAdminToken,"days":days,"label":invitationLabel])
+        invitationMessage="正在生成邀请码…"
+    }
+    func listInvitations() {
+        guard invitationAdminToken.count >= 32 else { invitationMessage="请先填写管理员密钥。"; return }
+        send(["action":"invitation_list","admin_token":invitationAdminToken])
+    }
+    func revokeInvitation(_ identifier:String) {
+        guard invitationAdminToken.count >= 32 else { invitationMessage="请先填写管理员密钥。"; return }
+        send(["action":"invitation_revoke","admin_token":invitationAdminToken,"id":identifier])
     }
     func restoreLogin(_ data:Data) {
         guard let record=try? JSONSerialization.jsonObject(with:data) as? [String:Any], record["version"] as? Int == 1 else {
@@ -708,6 +790,7 @@ final class AppModel: ObservableObject {
               "remember_login":true,"auto_checkin":autoCheckin])
     }
     func start() {
+        guard invitationActive else { showInvitation=true; return }
         guard requireEmail() else { return }
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
@@ -910,6 +993,38 @@ final class AppModel: ObservableObject {
     }
 }
 
+// Measure content before allocating spare height: account rows/errors may change
+// at runtime. No fixed bottom spacer or scrolling sidebar is needed.
+struct SidebarColumn: Layout {
+    var gap: CGFloat
+    // Synthetic self-tests only. Never collect account content or user screenshots.
+    static var testFrames: [CGRect] = []
+    static var testBounds: CGRect = .zero
+    static func spacing(height:CGFloat,content:CGFloat,count:Int,minimum:CGFloat)->CGFloat {
+        max(0,max(minimum,(height-content)/CGFloat(max(1,count-1))))
+    }
+    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) -> CGSize {
+        let width=proposal.width ?? 268
+        let content=subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(ProposedViewSize(width:width,height:nil)).height }
+        return CGSize(width:width,height:max(proposal.height ?? 0,content+gap*CGFloat(max(0,subviews.count-1))))
+    }
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
+        let sizes=subviews.map { $0.sizeThatFits(ProposedViewSize(width:bounds.width,height:nil)) }
+        let spacing=Self.spacing(height:bounds.height,content:sizes.reduce(0) { $0+$1.height },count:subviews.count,minimum:gap)
+        var y=bounds.minY
+        var frames: [CGRect] = []
+        for (view,size) in zip(subviews,sizes) {
+            view.place(at:CGPoint(x:bounds.minX,y:y),anchor:.topLeading,
+                       proposal:ProposedViewSize(width:bounds.width,height:size.height))
+            frames.append(CGRect(x:bounds.minX,y:y,width:bounds.width,height:size.height))
+            y += size.height+spacing
+        }
+        if CommandLine.arguments.contains("--self-test") {
+            Self.testFrames=frames; Self.testBounds=bounds
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var personalModel: AppModel
@@ -973,6 +1088,7 @@ struct ContentView: View {
                 TextField("搜索最近 100 条记录：题名、DOI 或编号",text:$searchText)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("record-search")
                     .padding(.horizontal,24).padding(.bottom,12)
+                ZStack {
                 if model.jobs.isEmpty {
                     VStack(spacing:12) {
                         Image(systemName:"doc.text.magnifyingglass").font(.system(size:32)).foregroundStyle(.secondary)
@@ -997,11 +1113,11 @@ struct ContentView: View {
                                 .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" :
                                       job.reason.isEmpty ? stateLabel(job.state) : licenseReasonLabel(job.reason))
                         }.width(130)
-                        TableColumn("采纳") { job in
-                            Text(stateLabel(job.acceptance)).foregroundStyle(Theme.muted)
-                        }.width(100)
                     }.accessibilityIdentifier("jobs-table")
                 }
+                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                .overlay { UploadConfettiView(serial:model.celebrationSerial) }
+                .clipped()
                 Divider()
                 if logExpanded {
                     Capsule().fill(Theme.muted.opacity(0.45)).frame(width:32,height:3)
@@ -1047,10 +1163,11 @@ struct ContentView: View {
         }
         }
         .frame(minWidth:ProductContract.minimum[0],minHeight:ProductContract.minimum[1])
-        .background(appearance == .dark ? Color(nsColor:.windowBackgroundColor) : Theme.canvas).tint(Theme.accent)
+        .background(Theme.canvas).tint(Theme.accent)
         .onChange(of:[model.minutesText,model.uploadLimitText,String(model.autoCheckin)]) { _,_ in model.savePreferences() }
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
+        .sheet(isPresented:$model.showInvitation) { InvitationView(model:model) }
         .alert("允许上传未核查许可文件？",isPresented:$model.showSharingWarning) {
             Button("取消",role:.cancel) { model.cancelSharingRisk() }
             Button("我已了解并承担风险，开启") { model.confirmSharingRisk() }
@@ -1067,17 +1184,17 @@ struct ContentView: View {
     }
     var sidebar: some View {
         GeometryReader { geometry in
-            let sectionGap: CGFloat = min(32,max(12,(geometry.size.height-550)/5))
-            VStack(alignment:.leading,spacing:0) {
+            let rowGap: CGFloat = geometry.size.height >= 900 ? 16 : geometry.size.height >= 800 ? 12 : 10
+            SidebarColumn(gap:8) {
                 HStack(spacing:10) {
-                    Image(systemName:"book.closed.fill").font(.system(size:28)).foregroundStyle(Theme.accent)
+                    Image(nsImage:BrandArtwork.image).resizable().interpolation(.high).scaledToFit()
                         .frame(width:40,height:40).accessibilityHidden(true)
                     Text("文献桥").font(.title3.bold())
                     Spacer(minLength:8)
                     sidebarToggle
                 }.padding(.top,6)
-                Divider().padding(.vertical,sectionGap / 2)
-                VStack(alignment:.leading,spacing:10) {
+                Divider()
+                VStack(alignment:.leading,spacing:rowGap) {
                     Text("科研通账号").font(.headline)
                     if model.loggedIn {
                         Label(model.account,systemImage:"person.crop.circle.badge.checkmark")
@@ -1107,8 +1224,8 @@ struct ContentView: View {
                         .help("在本机保存账号、密码和会话，不使用钥匙串。会话失效时尝试登录一次；取消勾选或退出登录会清除。本机加密密钥也在本机，同一账户下的程序仍可能读取。")
                     }
                 }.textFieldStyle(.roundedBorder)
-                Divider().padding(.vertical,sectionGap / 2)
-                VStack(alignment:.leading,spacing:10) {
+                Divider()
+                VStack(alignment:.leading,spacing:rowGap) {
                     HStack {
                         Toggle("自动签到",isOn:$model.autoCheckin)
                         .onChange(of:model.autoCheckin) { _, value in model.send(["action":"auto_checkin","enabled":value]) }
@@ -1149,8 +1266,8 @@ struct ContentView: View {
                             .help("点击即授权按填写的时长和次数自动上传；结果不明也占次数。")
                     }
                 }
-                Divider().padding(.vertical,sectionGap / 2)
-                VStack(alignment:.leading,spacing:10) {
+                Divider()
+                VStack(alignment:.leading,spacing:rowGap) {
                 if model.loggedIn {
                     Button("核实待确认上传",action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
@@ -1160,28 +1277,31 @@ struct ContentView: View {
                 navigationButton("求助工作台",icon:"arrow.down.doc",request:true)
                     .accessibilityIdentifier("personal-download-button")
                 }
-                Divider().padding(.vertical,sectionGap / 2)
-                VStack(alignment:.leading,spacing:12) {
-                Button { model.showSettings=true } label: {
-                    Label(ProductContract.label("provider_settings"),systemImage:"slider.horizontal.3")
-                        .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
-                }.tint(.primary).disabled(!model.canConfigure)
-                    .accessibilityIdentifier("configure-button")
+                Divider()
+                VStack(alignment:.leading,spacing:rowGap) {
+                HStack(spacing:6) {
+                    Button { model.showSettings=true } label: {
+                        Label(ProductContract.label("provider_settings"),systemImage:"slider.horizontal.3")
+                            .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
+                    }.tint(.primary).disabled(!model.canConfigure)
+                        .accessibilityIdentifier("configure-button")
+                    Button(model.invitationActive ? "已激活" : "邀请码") { model.showInvitation=true }
+                        .tint(model.invitationActive ? .primary : Theme.accent)
+                        .accessibilityIdentifier("invitation-button")
+                }
                 Picker("外观",selection:$appearanceMode) {
                     Text("跟随系统").tag("system")
                     Text("浅色").tag("light")
                     Text("深色").tag("dark")
                 }.pickerStyle(.menu).accessibilityIdentifier("appearance-picker")
                 }
-                Spacer(minLength:8)
-                Text(AppVersion.label).font(.caption).foregroundStyle(Theme.muted)
+                Text(AppVersion.label).font(.caption).foregroundStyle(Theme.sideMuted)
                     .textSelection(.enabled)
                     .help("当前运行的安装版本；此标识不代表已联网检查更新。")
                     .accessibilityIdentifier("app-version")
             }.padding(16)
         .frame(maxHeight:.infinity,alignment:.top)
         .foregroundStyle(Theme.sideInk)
-        .environment(\.colorScheme,.dark)
         .background(Theme.sidebar)
         }
     }
@@ -1192,10 +1312,10 @@ struct ContentView: View {
                 Spacer()
                 if model.showingRequest == request { Image(systemName:"checkmark").font(.caption.bold()) }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,10).padding(.vertical,8)
-                .background(model.showingRequest == request ? Theme.accent.opacity(0.12) : Color.clear)
+                .background(model.showingRequest == request ? Theme.sideSelection : Color.clear)
                 .cornerRadius(6)
         }.buttonStyle(.plain)
-            .foregroundStyle(Theme.sideInk)
+            .foregroundStyle(model.showingRequest == request ? Theme.sideSelectedInk : Theme.sideInk)
             .fontWeight(model.showingRequest == request ? .semibold : .regular)
             .accessibilityValue(model.showingRequest == request ? "当前工作台" : "")
             .keyboardShortcut(request ? "2" : "1",modifiers:.command)
@@ -1310,6 +1430,83 @@ struct ProviderSettingsView: View {
                 }.buttonStyle(.borderedProminent).disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
         }.padding(28).frame(width:480)
         .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; coreAPI=model.coreAPI; semanticScholarAPI=model.semanticScholarAPI; remember=model.rememberProviders }
+    }
+}
+
+struct InvitationView: View {
+    @ObservedObject var model: AppModel
+    @State private var revokeID: String?
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("邀请码与授权").font(.title2.bold())
+                Spacer()
+                Button("关闭") { model.showInvitation=false }
+            }
+            Label(model.invitationMessage,systemImage:model.invitationActive ? "checkmark.shield" : "key.horizontal")
+                .foregroundStyle(model.invitationActive ? ProductContract.color("success_ink") : Theme.muted)
+                .fixedSize(horizontal:false,vertical:true)
+            HStack {
+                TextField("输入同学发给你的邀请码",text:$model.invitationCode)
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation-code")
+                Button("激活本机") { model.activateInvitation() }
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("立即重新核验") { model.send(["action":"invitation_status"]) }
+                .font(.caption)
+            Divider()
+            Text("管理员发码").font(.headline)
+            Text("管理员密钥只保存在本机加密存储，不随安装包分发；普通用户不需要填写。每个邀请码只绑定一台安装，且可以撤销。")
+                .font(.caption).foregroundStyle(Theme.muted)
+            SecureField("管理员密钥",text:$model.invitationAdminToken)
+                .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation-admin-token")
+            HStack {
+                TextField("备注（选填）",text:$model.invitationLabel)
+                    .textFieldStyle(.roundedBorder)
+                TextField("有效天数",text:$model.invitationDays)
+                    .textFieldStyle(.roundedBorder).frame(width:90)
+                Button("生成邀请码") { model.createInvitation() }.buttonStyle(.borderedProminent)
+            }
+            if !model.generatedInvitation.isEmpty {
+                HStack {
+                    Text(model.generatedInvitation).textSelection(.enabled).font(.system(.body,design:.monospaced))
+                    Spacer()
+                    Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.generatedInvitation,forType:.string) }
+                }.padding(10).background(ProductContract.color("subtle")).cornerRadius(6)
+            }
+            HStack {
+                Text("已生成的邀请码").font(.headline)
+                Spacer()
+                Button("刷新") { model.listInvitations() }
+            }
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:8) {
+                    ForEach(model.invitationEntries.indices,id:\.self) { index in
+                        let row=model.invitationEntries[index]
+                        let identifier=row["id"] as? String ?? ""
+                        HStack {
+                            VStack(alignment:.leading,spacing:3) {
+                                Text((row["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未命名邀请码")
+                                let expired=(row["expires_at"] as? Double) ?? Double(row["expires_at"] as? Int ?? 0)
+                                Text("到期：\(Date(timeIntervalSince1970:expired).formatted(date:.abbreviated,time:.omitted)) · \(row["revoked_at"] is NSNull ? (row["installation_id"] is NSNull ? "未使用" : "已激活") : "已撤销")")
+                                    .font(.caption).foregroundStyle(Theme.muted)
+                            }
+                            Spacer()
+                            if row["revoked_at"] is NSNull {
+                                Button("撤销") { revokeID=identifier }.tint(.red)
+                            }
+                        }.padding(8).background(ProductContract.color("subtle")).cornerRadius(6)
+                    }
+                }
+            }.frame(maxHeight:200)
+            Button("忘记本机管理员密钥") {
+                _=InvitationAdminVault.clear(); model.invitationAdminToken=""; model.invitationEntries=[]
+            }.font(.caption)
+        }.padding(24).frame(width:610)
+        .alert("撤销这个邀请码？",isPresented:Binding(get:{revokeID != nil},set:{if !$0 { revokeID=nil }})) {
+            Button("取消",role:.cancel) { revokeID=nil }
+            Button("撤销",role:.destructive) { if let id=revokeID { model.revokeInvitation(id) }; revokeID=nil }
+        } message: { Text("已激活的设备将在下次在线核验时停止使用。") }
     }
 }
 
@@ -1730,6 +1927,40 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let vaultNonblocking=Date().timeIntervalSince(vaultStart) < 0.1
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
+            let celebrationModel=AppModel(launch:false)
+            var celebrationCommands=0
+            celebrationModel.testCommandObserver={ _ in celebrationCommands += 1 }
+            celebrationModel.receive(["type":"snapshot","jobs":[["id":"OLD","state":"uploaded"]]])
+            func uploadEvent(_ stage:String,_ id:String,_ result:String="",_ scope:String="help") {
+                celebrationModel.receive(["type":"log","scope":scope,"technical_text":"fixture",
+                    "event":["stage":stage,"request_id":id,"result":result]])
+            }
+            uploadEvent("upload_acknowledged","OLD")
+            uploadEvent("upload_readback","HISTORICAL","uploaded")
+            uploadEvent("upload_acknowledged","PERSONAL","","request")
+            uploadEvent("storage_response_uncertain","PENDING")
+            uploadEvent("pdf_result","PDF","ready")
+            checks["confetti_no_history_pending_personal"] = celebrationModel.celebrationSerial == 0
+            uploadEvent("upload_acknowledged","NEW")
+            uploadEvent("upload_acknowledged","NEW")
+            uploadEvent("upload_readback","NEW","uploaded")
+            checks["confetti_confirmation_once"] = celebrationModel.celebrationSerial == 1
+            uploadEvent("upload_readback","PENDING","uploaded")
+            checks["confetti_uncertain_resolved_once"] = celebrationModel.celebrationSerial == 2
+            checks["confetti_no_engine_commands"] = celebrationCommands == 0
+            var gate=UploadCelebrationGate()
+            gate.observeAccount("A")
+            _=gate.confirmed(["stage":"upload_acknowledged","request_id":"ONE"])
+            gate.observeAccount(""); gate.observeAccount("A")
+            checks["confetti_no_replay_on_disconnect"] = !gate.confirmed(["stage":"upload_acknowledged","request_id":"ONE"])
+            gate.observeAccount("B")
+            checks["confetti_account_scoped"] = gate.confirmed(["stage":"upload_acknowledged","request_id":"ONE"])
+            checks["confetti_duration_five_seconds"] = CelebrationProfile.duration == 5
+            checks["confetti_covers_work_area"] = [0.1,0.4,0.85].allSatisfy { t in
+                let poses=(0..<CelebrationProfile.count).map { CelebrationProfile.pose($0,t,CGSize(width:1000,height:600)) }
+                let cells=Set(poses.filter { $0.0>=0 && $0.0<1000 && $0.1>=0 && $0.1<600 }.map { Int($0.0/250)+4*Int($0.1/150) })
+                return cells.count == 16
+            }
             let searchModel=AppModel(launch:false)
             var titleCommands:[[String:Any]]=[]
             searchModel.testCommandObserver={ titleCommands.append($0) }
@@ -1985,6 +2216,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.receive(["type":"state","state":"signed_out","logged_in":false])
             model.logs=[]; model.appendLog("自检模式：未登录，未上传。")
             let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] ?? "login"
+            if scene.hasPrefix("theme-") {
+                model.loggedIn = !scene.contains("login")
+                model.account="DEMO"; model.state="ready"; model.currentPoints=1200
+                if scene.contains("pending") { model.pendingPoints=30; model.pointsFailures=[] }
+                let height:Double = scene.contains("tall") ? 1100 : scene.contains("compact") ? 760 : 800
+                window.setContentSize(NSSize(width:scene.contains("compact") ? 1024 : 1280,height:height))
+                model.receive(["type":"snapshot","counts":["uploaded":12],"run_attempts":0,"jobs":[
+                    ["id":"DEMO1","title":"界面预览：已核验的开放获取论文","doi":"10.0000/preview-one","state":"uploaded"],
+                    ["id":"DEMO2","title":"界面预览：等待其他来源的论文","doi":"10.0000/preview-two","state":"no_verified_pdf"]]])
+                if scene.contains("celebration") {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.65) { [self] in
+                        model.receive(["type":"log","event":["stage":"upload_acknowledged","request_id":"PREVIEW-NEW"]])
+                    }
+                }
+            }
             if scene.hasPrefix("logs-") {
                 model.receive(["type":"log","event":["stage":"pdf_result","request_id":"DEMO1","result":"no_verified_pdf",
                     "summary":"出版商：下载站点要求浏览器验证，未绕过；Semantic Scholar：本次记录未提供全文地址",
@@ -2051,6 +2297,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.contactEmail="reader@example.org"; model.rememberProviders=true
                 window.contentView=NSHostingView(rootView:ProviderSettingsView(model:model))
                 window.setContentSize(NSSize(width:600,height:530))
+            }
+            if scene == "invitation" {
+                model.invitationActive=false
+                model.invitationMessage="本机尚未激活；请输入邀请码。"
+                window.contentView=NSHostingView(rootView:InvitationView(model:model))
+                window.setContentSize(NSSize(width:680,height:700))
+                checks["invitation_self_test_does_not_load_admin_key"] = model.invitationAdminToken.isEmpty
+                checks["invitation_activation_is_distinct_from_account_login"] = !model.invitationActive && !model.loggedIn
             }
             if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" || scene == "zotero" {
                 // Render the personal surface in the test window, without real requests.
@@ -2130,6 +2384,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             DispatchQueue.main.asyncAfter(deadline:.now()+(stress ? 4 : 1)) { [self] in
+                if scene.hasPrefix("theme-") {
+                    let frames=SidebarColumn.testFrames, bounds=SidebarColumn.testBounds
+                    checks["sidebar_all_groups_inside"] = frames.count == 10 && frames.allSatisfy { bounds.insetBy(dx:-0.5,dy:-0.5).contains($0) }
+                    checks["sidebar_groups_do_not_overlap"] = zip(frames,frames.dropFirst()).allSatisfy { $0.maxY <= $1.minY }
+                    checks["sidebar_spare_height_distributed"] = abs((frames.last?.maxY ?? 0)-bounds.maxY) < 1
+                    checks["shared_book_bridge_artwork_loaded"] = BrandArtwork.image.isValid
+                    if scene.contains("celebration"), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        checks["confetti_canvas_fills_records"] = CelebrationProfile.testCanvasSize.width > 550 && CelebrationProfile.testCanvasSize.height > 200
+                    }
+                }
                 if stress {
                     checks["live_updates_remain_responsive"] = stressTicks == 30 && Date().timeIntervalSince(stressStart) < 6
                     checks["stable_task_identity"] = Set(personalModel.libraryJobs.map { LibraryRowIdentity(data:$0).id }).count == 30

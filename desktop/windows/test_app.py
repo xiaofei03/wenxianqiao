@@ -11,7 +11,7 @@ from PySide6.QtGui import QPalette, QImage
 from PySide6.QtCore import QProcess, Qt, QRect
 from app import Window, Records, VERSION, ENGINE_VERSION, label
 from product_contract import CONTRACT, DEFAULTS, STATE_LABELS
-from theme import COLORS, PALETTE, apply_theme
+from theme import COLORS, PALETTE, apply_theme, theme_colors
 
 QT = QApplication.instance() or QApplication([])
 apply_theme(QT)
@@ -27,6 +27,122 @@ def contrast(first, second):
 
 
 class UITests(unittest.TestCase):
+    def test_upload_confetti_only_confirmed_new_uploads_and_no_commands(self):
+        from celebration import PROFILE
+        self.window.send.reset_mock()
+        with patch('app.system_motion',return_value=True):
+            def log(stage,ident,result=None,scope=None):
+                self.window.handle_event(dict(type='log',scope=scope,event=dict(stage=stage,request_id=ident,result=result)))
+            self.window.handle_event(dict(type='state',state='running',account='DEMO',logged_in=True))
+            self.window.handle_event(dict(type='snapshot',jobs=[dict(id='OLD',state='uploaded')]))
+            for stage in ('upload_acknowledged','upload_readback'):
+                log(stage,'OLD','uploaded')
+            log('upload_readback','HISTORICAL','uploaded')
+            log('upload_acknowledged','PERSONAL',scope='request')
+            log('storage_response_uncertain','PENDING')
+            log('pdf_result','PDF','ready')
+            self.assertFalse(self.window.celebration.timer.isActive())
+            log('upload_acknowledged','NEW')
+            self.assertEqual(len(self.window.celebration.bursts),1)
+            log('upload_acknowledged','NEW')
+            log('upload_readback','NEW','uploaded')
+            self.assertEqual(len(self.window.celebration.bursts),1)
+            log('upload_readback','PENDING','uploaded')
+            self.assertEqual(len(self.window.celebration.bursts),2)
+            self.window.celebration.bursts = [time.monotonic()-6]
+            self.window.celebration.advance()
+            self.assertFalse(self.window.celebration.timer.isActive())
+            self.assertTrue(self.window.celebration.isHidden())
+            for i in range(10):
+                log('upload_acknowledged',f'NEW-{i}')
+            self.assertEqual(len(self.window.celebration.bursts),PROFILE['max_bursts'])
+            self.assertTrue(self.window.celebration.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.window.send.assert_not_called()
+
+    def test_confetti_respects_reduced_motion_and_does_not_replay(self):
+        def upload(ident):
+            self.window.handle_event(dict(type='log',event=dict(stage='upload_acknowledged',request_id=ident)))
+        with patch('app.system_motion',return_value=True):
+            self.window.reduce_motion.setChecked(True)
+            upload('MUTED')
+            self.assertFalse(self.window.celebration.timer.isActive())
+            self.window.reduce_motion.setChecked(False)
+            upload('MUTED')
+            self.assertFalse(self.window.celebration.timer.isActive())
+            upload('NEW')
+            self.assertTrue(self.window.celebration.timer.isActive())
+            self.window.reduce_motion.setChecked(True)
+            self.assertFalse(self.window.celebration.timer.isActive())
+        self.window.reduce_motion.setChecked(False)
+        with patch('app.system_motion',return_value=False):
+            upload('OS-MUTED')
+            self.assertFalse(self.window.celebration.timer.isActive())
+
+    def test_celebration_account_and_snapshot_gates(self):
+        from celebration import UploadCelebrationGate
+        gate = UploadCelebrationGate()
+        event = dict(stage='upload_acknowledged',request_id='ONE')
+        gate.observe_account('A')
+        self.assertTrue(gate.confirmed(event))
+        gate.observe_account('')
+        gate.observe_account('A')
+        self.assertFalse(gate.confirmed(event))
+        gate.observe_account('B')
+        self.assertTrue(gate.confirmed(event))
+        gate.observe_snapshot([dict(id='RESTORED',state='posting_uncertain')])
+        self.assertTrue(gate.confirmed(dict(stage='upload_readback',request_id='RESTORED',result='uploaded')))
+        self.assertFalse(gate.confirmed(dict(stage='upload_acknowledged',request_id='')))
+
+    def test_confetti_fills_records_only_and_tracks_resizes(self):
+        from celebration import PROFILE, particle_pose
+        self.window.handle_event(dict(type='snapshot',jobs=[dict(id='NEW',state='ready')]))
+        with patch('app.system_motion',return_value=True):
+            self.window.handle_event(dict(type='log',event=dict(stage='upload_acknowledged',request_id='NEW')))
+            for size in (CONTRACT['minimum_client_size'],CONTRACT['standard_client_size']):
+                self.window.resize(*size)
+                QT.processEvents()
+                self.assertIs(self.window.celebration.parentWidget(),self.window.help_table)
+                self.assertEqual(self.window.celebration.geometry(),self.window.help_table.rect())
+                self.assertGreater(self.window.celebration.width(),500)
+                self.assertGreater(self.window.celebration.height(),200)
+            for t in (.1,.4,.85):
+                poses=[particle_pose(i,t,1000,600) for i in range(PROFILE['particles'])]
+                occupied={(int(x/250),int(y/150)) for x,y,_,_ in poses if 0<=x<1000 and 0<=y<600}
+                self.assertEqual(len(occupied),16,'particles must cover every work-area quadrant')
+            self.window.navigate(1)
+            QT.processEvents()
+            self.assertFalse(self.window.celebration.timer.isActive())
+            self.window.navigate(0)
+            self.assertFalse(self.window.celebration.timer.isActive())
+
+    def test_confetti_lasts_five_seconds_without_delaying_input(self):
+        from PySide6.QtTest import QTest
+        from celebration import PROFILE
+        self.assertEqual(PROFILE['duration_ms'],5000)
+        with patch('app.system_motion',return_value=True):
+            self.window.celebration.burst()
+            QTest.qWait(1100)
+            self.assertTrue(self.window.celebration.timer.isActive())
+            self.window.minutes.setValue(27)
+            self.assertEqual(self.window.minutes.value(),27)
+            # At 4.5 seconds it remains visible, and expires on the next frame
+            # after 5 seconds. Advancing the clock avoids slow suite-wide waits.
+            self.window.celebration.bursts=[time.monotonic()-4.5]
+            self.window.celebration.advance()
+            self.assertTrue(self.window.celebration.timer.isActive())
+            self.window.celebration.bursts=[time.monotonic()-5.05]
+            self.window.celebration.advance()
+            self.assertFalse(self.window.celebration.timer.isActive())
+
+    def test_ready_header_is_plain_text_in_both_themes(self):
+        for mode in ('light','dark'):
+            self.window.appearance.setCurrentIndex(self.window.appearance.findData(mode))
+            self.window.handle_event(dict(type='state',state='ready',account='DEMO',logged_in=True))
+            self.assertEqual(self.window.help_status.text(),'已就绪')
+            self.assertEqual(self.window.help_status.objectName(),'workbenchStatus')
+            self.assertIn('background: transparent',self.window.help_status.styleSheet())
+            self.assertIn('border: 0',self.window.help_status.styleSheet())
+
     def test_request_form_never_overlaps_or_pushes_task_actions_below_viewport(self):
         from layout_audit import request_report
         self.window.navigate(1)
@@ -54,6 +170,19 @@ class UITests(unittest.TestCase):
                 self.assertLessEqual(report['window_size'][0],width)
                 self.assertLessEqual(report['window_size'][1],height)
             self.assertTrue(all(report['checks'].values()),str(report))
+
+    def test_invitation_screen_and_activation_state(self):
+        self.assertFalse(self.window.invitation_active)
+        self.assertTrue(self.window.invitation_button.isVisible())
+        self.window.handle_event(dict(type='invitation_status',active=False,reason='invitation_required'))
+        self.assertIn('邀请码',self.window.invitation_status.text())
+        self.window.handle_event(dict(type='invitation_status',active=True))
+        self.assertTrue(self.window.invitation_active)
+        self.assertEqual(self.window.invitation_button.text(),'已激活')
+        self.window.handle_event(dict(type='invitation_admin',operation='invitation_create',
+                                      code='WQ-'+'a'*32,id='b'*32,expires_at=2000000000))
+        self.assertEqual(self.window.generated_invitation.text(),'WQ-'+'a'*32)
+        self.assertNotIn('WQ-'+'a'*32,self.window.invitation_list.toPlainText())
 
     def test_stats_use_full_account_ledger_not_visible_rows(self):
         event=dict(type='snapshot',jobs=[dict(id='X',state='uploaded')],
@@ -153,7 +282,7 @@ class UITests(unittest.TestCase):
                             ('disabled_ink','disabled_surface')]:
             with self.subTest(ink=ink,surface=surface):
                 self.assertGreaterEqual(contrast(COLORS[ink],COLORS[surface]),4.5)
-        for border,surface in [('focus','surface'),('focus','canvas'),('accent','side'),('border','surface')]:
+        for border,surface in [('focus','surface'),('focus','canvas'),('focus','side'),('border','surface')]:
             with self.subTest(border=border,surface=surface):
                 self.assertGreaterEqual(contrast(COLORS[border],COLORS[surface]),3)
 
@@ -165,12 +294,69 @@ class UITests(unittest.TestCase):
             self.assertEqual(color.alpha(),255)
             self.assertGreaterEqual(contrast(color.name(),COLORS['surface']),4.5)
 
+    def test_sidebar_palette_has_readable_light_and_dark_states(self):
+        for mode in ('light','dark'):
+            colors=theme_colors(mode)
+            for text,surface in (('side_ink','side'),('side_muted','side'),
+                                 ('side_ink','side_raised'),('side_ink','side_hover'),
+                                 ('side_selected_ink','side_selection')):
+                with self.subTest(mode=mode,text=text,surface=surface):
+                    self.assertGreaterEqual(contrast(colors[text],colors[surface]),4.5)
+        self.assertEqual(theme_colors('system',True),theme_colors('dark'))
+        self.assertEqual(theme_colors('system',False),theme_colors('light'))
+
+    def test_sidebar_distributes_spare_height_in_both_modes(self):
+        from layout_audit import sidebar_report
+        gaps=[]
+        for mode in ('light','dark'):
+            self.window.appearance.setCurrentIndex(self.window.appearance.findData(mode))
+            for height in (760,1000):
+                self.window.resize(1280,height)
+                QT.processEvents()
+                report=sidebar_report(self.window)
+                self.assertTrue(all(report['checks'].values()),report)
+                # Last control stays anchored near the footer; extra height is
+                # not concentrated between the run controls and navigation.
+                def bottom(widget):
+                    return widget.mapTo(self.window.sidebar,widget.rect().bottomLeft()).y()
+                def top(widget):
+                    return widget.mapTo(self.window.sidebar,widget.rect().topLeft()).y()
+                gap=top(self.window.nav_buttons[0])-bottom(self.window.start_button)
+                self.assertLess(gap,max(100,self.window.sidebar.height()*0.2))
+                gaps.append((height,gap))
+        self.window.appearance.setCurrentIndex(self.window.appearance.findData('light'))
+
+    def test_appearance_switch_is_presentation_only_and_saved(self):
+        self.window.minutes.setValue(37)
+        self.window.send.reset_mock()
+        for mode in ('dark','light','system'):
+            self.window.appearance.setCurrentIndex(self.window.appearance.findData(mode))
+            QT.processEvents()
+            self.assertEqual(self.window.minutes.value(),37)
+        self.window.send.assert_not_called()
+        self.window.appearance.setCurrentIndex(self.window.appearance.findData('dark'))
+        self.window.close()
+        import json
+        saved=json.loads(self.window.prefs_path.read_text())
+        self.assertEqual(saved['appearance'],'dark')
+        # A separate isolated window proves preference restoration, not only writing.
+        restored=Window(Path(self.tmp.name),launch=False)
+        self.assertEqual(restored.appearance.currentData(),'dark')
+        restored.close()
+
+    def test_help_table_omits_unreliable_acceptance_without_changing_tasks(self):
+        self.assertEqual([key for key,_ in self.window.help_model.fields],CONTRACT['layout']['help_table_columns'])
+        self.assertIn(('acceptance','待采纳'),__import__('app').FILTERS)
+
     def test_windows_book_icon_and_installer_ico_use_same_warm_asset(self):
-        from brand_icon import render_brand_image
+        from brand_icon import render_brand_image, asset_path
+        original=QImage(str(asset_path()))
         for size in (32,256):
             image=render_brand_image(size)
             self.assertFalse(image.isNull())
-            self.assertEqual(image.pixelColor(size//4,size*3//5).name(),COLORS['accent'])
+            self.assertEqual(image,original.scaled(size,size,Qt.IgnoreAspectRatio,Qt.SmoothTransformation))
+            self.assertTrue(image.hasAlphaChannel())
+            self.assertEqual(image.pixelColor(0,0).alpha(),0)
         target=Path(self.tmp.name)/'warm.ico'
         self.assertTrue(render_brand_image().save(str(target),'ICO'))
         image=QImage(str(target))
@@ -193,6 +379,7 @@ class UITests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.window = Window(Path(self.tmp.name),launch=False)
+        self.window.appearance.setCurrentIndex(self.window.appearance.findData('light'))
         self.window.send = Mock(return_value=True)
         self.window.show()
         QT.processEvents()

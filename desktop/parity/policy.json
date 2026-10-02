@@ -15,6 +15,7 @@
     }
   },
   "features": {
+    "online_invitation": "同一在线授权、单设备激活、定期核验、撤销与管理员发码",
     "login": "登录、恢复会话、退出、切换账号与错误提示",
     "provider_config": "联系邮箱、可选密钥、缺配置/限流/授权失败的分开说明",
     "auto_checkin": "自动签到开关、默认值、调度与结果",
@@ -52,6 +53,8 @@
     "performance_and_soak"
   ],
   "scenes": [
+    "invitation_required",
+    "invitation_admin",
     "signed_out",
     "help_running",
     "help_review",
@@ -62,7 +65,9 @@
     "provider_settings",
     "sidebar_collapsed",
     "long_text",
-    "reduced_motion"
+    "reduced_motion",
+    "sidebar_light",
+    "sidebar_dark"
   ],
   "layouts": {
     "macos": [

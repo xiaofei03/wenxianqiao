@@ -24,6 +24,7 @@ from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
 from task_cards import TaskCards, TitleCards
+from celebration import UploadCelebrationGate, UploadConfetti
 
 from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
 VERSION = RELEASE['product_version']
@@ -132,6 +133,7 @@ class Window(QMainWindow):
         self.pending = []
         self.idle = False
         self.logged_in = False
+        self.invitation_active = False
         self.configured = False
         self.closing = False
         self.finished = not launch
@@ -169,6 +171,9 @@ class Window(QMainWindow):
         self.setMinimumSize(*CONTRACT['minimum_client_size'])
         self.setWindowIcon(QIcon(QPixmap.fromImage(render_brand_image())))
         self.build_ui()
+        self.celebration_gate = UploadCelebrationGate()
+        self.celebration = UploadConfetti(self.help_table,lambda: not self.reduce_motion.isChecked() and system_motion())
+        self.reduce_motion.toggled.connect(lambda value: self.celebration.reset() if value else None)
         self.header_effects = []
         for header in self.headers:
             effect = QGraphicsOpacityEffect(header)
@@ -214,7 +219,7 @@ class Window(QMainWindow):
         self.sidebar.setMinimumWidth(270)
         left = QVBoxLayout(self.sidebar)
         left.setContentsMargins(16,12,16,12)
-        left.setSpacing(6)
+        left.setSpacing(10)
         brand = QLabel('文献桥')
         brand.setObjectName('brand')
         logo = QLabel()
@@ -223,7 +228,10 @@ class Window(QMainWindow):
         self.collapse_button = button('收起',self.toggle_sidebar)
         self.collapse_button.setObjectName('sideButton')
         left.addWidget(row(logo,brand,self.collapse_button))
-        left.addSpacing(6)
+        self.invitation_button = button('邀请码',self.open_invitation)
+        self.invitation_button.setObjectName('sideButton')
+        self.invitation_button.setToolTip('激活本机或管理邀请码')
+        left.addStretch(1)
         account_heading = QLabel('科研通账号')
         account_heading.setObjectName('section')
         self.remember_login = QCheckBox('记住登录')
@@ -250,7 +258,7 @@ class Window(QMainWindow):
         self.account.setObjectName('sideLabel')
         self.account.setWordWrap(True)
         left.addWidget(self.account)
-        left.addSpacing(6)
+        left.addStretch(1)
         run_heading = QLabel('本轮应助')
         run_heading.setObjectName('section')
         left.addWidget(run_heading)
@@ -298,7 +306,22 @@ class Window(QMainWindow):
             nav.setObjectName('nav')
             nav.setCheckable(True)
             self.nav_buttons.append(nav)
-            left.addWidget(nav)
+            left.addWidget(row(nav,self.invitation_button) if index == 2 else nav)
+        left.addStretch(1)
+        self.appearance = QComboBox()
+        for title,value in (('跟随系统','system'),('浅色','light'),('深色','dark')):
+            self.appearance.addItem(title,value)
+        saved = self.prefs.get('appearance','system')
+        self.appearance.setCurrentIndex(max(0,self.appearance.findData(saved)))
+        self.appearance.setAccessibleName('外观')
+        caption = QLabel('外观')
+        caption.setObjectName('sideLabel')
+        caption.setBuddy(self.appearance)
+        left.addWidget(row(caption,self.appearance))
+        self.appearance.currentIndexChanged.connect(self.apply_appearance)
+        QApplication.instance().styleHints().colorSchemeChanged.connect(self.system_appearance_changed)
+        self.apply_appearance()
+        left.addStretch(1)
         self.version_label = QLabel(f'v{VERSION} · 引擎 {ENGINE_VERSION}')
         self.version_label.setObjectName('sideMuted')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -334,7 +357,7 @@ class Window(QMainWindow):
             status.setWordWrap(True)
             status.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
             if index == 0:
-                status.setObjectName('statusBadge')
+                status.setObjectName('workbenchStatus')
                 status.setMaximumWidth(220)
             header = row(heading,status)
             self.headers.append(header)
@@ -356,7 +379,87 @@ class Window(QMainWindow):
         settings_layout.setSpacing(12)
         self.build_settings(settings_layout)
         self.settings_dialog.rejected.connect(self.cancel_settings)
+        self.build_invitation_dialog()
         self.statusBar().showMessage('后台未连接')
+
+    def build_invitation_dialog(self):
+        self.invitation_dialog = QDialog(self)
+        self.invitation_dialog.setWindowTitle('邀请码与授权')
+        self.invitation_dialog.setMinimumSize(600,520)
+        layout = QVBoxLayout(self.invitation_dialog)
+        layout.setContentsMargins(24,24,24,24)
+        layout.setSpacing(10)
+        self.invitation_status = QLabel('正在核验本机授权…')
+        self.invitation_status.setWordWrap(True)
+        layout.addWidget(self.invitation_status)
+        self.invitation_code = QLineEdit()
+        self.invitation_code.setPlaceholderText('输入同学发给你的邀请码')
+        self.invitation_code.setAccessibleName('邀请码')
+        layout.addWidget(row(self.invitation_code,button('激活本机',self.activate_invitation)))
+        layout.addWidget(button('立即重新核验',lambda:self.send({'action':'invitation_status'},normal=True)))
+        heading = QLabel('管理员发码')
+        heading.setObjectName('section')
+        layout.addWidget(heading)
+        description = QLabel('管理员密钥只保存在本机加密存储，不随安装包分发；普通用户不需要填写。每个邀请码只绑定一台安装，且可以撤销。')
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.invitation_admin = QLineEdit(self.credentials.get('invitation_admin',''))
+        self.invitation_admin.setEchoMode(QLineEdit.Password)
+        self.invitation_admin.setPlaceholderText('管理员密钥')
+        self.invitation_admin.setAccessibleName('管理员密钥')
+        layout.addWidget(self.invitation_admin)
+        self.invitation_label = QLineEdit()
+        self.invitation_label.setPlaceholderText('备注（选填）')
+        self.invitation_days = spin(30,1,365)
+        self.invitation_days.setAccessibleName('有效天数')
+        layout.addWidget(row(self.invitation_label,self.invitation_days,button('生成邀请码',self.create_invitation)))
+        self.generated_invitation = QLineEdit()
+        self.generated_invitation.setReadOnly(True)
+        self.generated_invitation.setPlaceholderText('生成后仅此处显示一次')
+        layout.addWidget(row(self.generated_invitation,button('复制',lambda:QApplication.clipboard().setText(self.generated_invitation.text()))))
+        layout.addWidget(button('刷新邀请码列表',self.list_invitations))
+        self.invitation_list = QPlainTextEdit()
+        self.invitation_list.setReadOnly(True)
+        self.invitation_list.setPlaceholderText('管理员可以查看邀请码状态；不会再次显示邀请码原文。')
+        layout.addWidget(self.invitation_list,1)
+        self.revoke_id = QLineEdit()
+        self.revoke_id.setPlaceholderText('粘贴下方编号，撤销指定邀请码')
+        layout.addWidget(row(self.revoke_id,button('撤销邀请码',self.revoke_invitation)))
+        layout.addWidget(button('关闭',self.invitation_dialog.accept))
+
+    def open_invitation(self):
+        self.invitation_dialog.open()
+
+    def activate_invitation(self):
+        code = self.invitation_code.text().strip()
+        if not re.fullmatch(r'WQ-[A-Za-z0-9_-]{24,48}',code):
+            self.invitation_status.setText('邀请码格式不正确，请核对后重试。')
+            return
+        if self.send(dict(action='invitation_activate',code=code),normal=True):
+            self.invitation_code.clear()
+            self.invitation_status.setText('正在在线激活…')
+
+    def create_invitation(self):
+        token = self.invitation_admin.text()
+        if len(token) < 32:
+            self.invitation_status.setText('请先填写管理员密钥。')
+            return
+        if self.send(dict(action='invitation_create',admin_token=token,
+                          days=self.invitation_days.value(),label=self.invitation_label.text()),normal=True):
+            self.generated_invitation.clear()
+            self.invitation_status.setText('正在生成邀请码…')
+
+    def list_invitations(self):
+        self.send(dict(action='invitation_list',admin_token=self.invitation_admin.text()),normal=True)
+
+    def revoke_invitation(self):
+        identifier = self.revoke_id.text().strip()
+        if not re.fullmatch(r'[a-f0-9]{32}',identifier):
+            self.invitation_status.setText('请先填写列表中的完整编号。')
+            return
+        if QMessageBox.question(self,'撤销邀请码','撤销后，已激活设备将在下次在线核验时停止使用。确定撤销？',
+                                QMessageBox.Yes|QMessageBox.No,QMessageBox.No) == QMessageBox.Yes:
+            self.send(dict(action='invitation_revoke',admin_token=self.invitation_admin.text(),id=identifier),normal=True)
 
     def table(self, fields):
         model = Records(fields)
@@ -407,14 +510,14 @@ class Window(QMainWindow):
         search = QLineEdit()
         search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
         layout.addWidget(search)
-        self.help_table,self.help_model = self.table([('title','论文'),('doi','DOI'),('state','处理状态'),('acceptance','采纳')])
+        self.help_table,self.help_model = self.table([('title','论文'),('doi','DOI'),('state','处理状态')])
         self.proxy = QSortFilterProxyModel(self)
         self.proxy.setSourceModel(self.help_model)
         self.proxy.setFilterKeyColumn(-1)
         self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
         search.textChanged.connect(self.proxy.setFilterFixedString)
         self.help_table.setModel(self.proxy)
-        self.help_empty = QLabel('等待开始本轮检索\n\n完成账号登录和渠道配置后，点击左侧“启动应助”。\n上传结果与采纳状态将分别显示。')
+        self.help_empty = QLabel('等待开始本轮检索\n\n完成账号登录和渠道配置后，点击左侧“启动应助”。\n处理状态显示检索与上传结果；上传成功不等于被采纳。')
         self.help_empty.setObjectName('empty')
         self.help_empty.setAlignment(Qt.AlignCenter)
         self.help_empty.setWordWrap(True)
@@ -634,6 +737,17 @@ class Window(QMainWindow):
             self.reduce_motion.setChecked(motion)
             self.provider_snapshot = None
 
+    def apply_appearance(self):
+        apply_theme(QApplication.instance(),self.appearance.currentData())
+        if hasattr(self,'help_status_state'):
+            ink, _ = PALETTE[tone(self.help_status_state)]
+            self.help_status.setStyleSheet(f'color: {ink}; background: transparent; border: 0; padding: 0;')
+        self.update()
+
+    def system_appearance_changed(self, scheme):
+        if self.appearance.currentData() == 'system':
+            self.apply_appearance()
+
     def restore_fields(self):
         login = self.credentials.get('login',{})
         self.username.setText(login.get('username',''))
@@ -734,9 +848,9 @@ class Window(QMainWindow):
         alive = not self.finished and not self.closing and self.process.state() == QProcess.Running
         self.apply_button.setEnabled(alive and self.idle and self.pending_provider_config is None)
         self.cancel_settings_button.setEnabled(self.pending_provider_config is None)
-        self.login_button.setEnabled(alive and self.idle and not self.logged_in)
+        self.login_button.setEnabled(alive and self.idle and self.invitation_active and not self.logged_in)
         self.logout_button.setEnabled(alive and self.idle and self.logged_in)
-        self.start_button.setEnabled(alive and self.idle and self.logged_in and self.configured)
+        self.start_button.setEnabled(alive and self.idle and self.invitation_active and self.logged_in and self.configured)
         self.stop_button.setEnabled(alive and not self.idle)
         self.unverified.setEnabled(alive and self.idle)
         if not alive:
@@ -760,7 +874,37 @@ class Window(QMainWindow):
 
     def handle_event(self, event):
         kind = event['type']
-        if kind == 'title_results':
+        if kind == 'invitation_status':
+            self.invitation_active = event.get('active') is True
+            message = ('本机已激活；授权定期在线核验。' if self.invitation_active else
+                       reason_label(event.get('reason') or 'invitation_required'))
+            self.invitation_status.setText(message)
+            self.invitation_button.setText('已激活' if self.invitation_active else '邀请码')
+            if not self.invitation_active:
+                self.notice(message)
+        elif kind == 'invitation_admin':
+            if event.get('reason'):
+                self.invitation_status.setText(reason_label(event['reason']))
+            else:
+                self.credentials['invitation_admin'] = self.invitation_admin.text()
+                self.save_vault()
+                if event.get('code'):
+                    self.generated_invitation.setText(event['code'])
+                    self.invitation_status.setText('邀请码已生成，仅显示一次；请安全发送给指定同学。')
+                    self.pending.append(self.list_invitations)
+                elif 'invitations' in event:
+                    import datetime
+                    lines = []
+                    for item in event['invitations']:
+                        expiry = datetime.datetime.fromtimestamp(item['expires_at']).strftime('%Y-%m-%d')
+                        state = '已撤销' if item['revoked_at'] else '已激活' if item['installation_id'] else '未使用'
+                        lines.append(f"{item['label'] or '未命名邀请码'} · {state} · 到期 {expiry}\n编号 {item['id']}")
+                    self.invitation_list.setPlainText('\n\n'.join(lines))
+                    self.invitation_status.setText('已刷新邀请码列表。')
+                elif event.get('revoked'):
+                    self.invitation_status.setText('邀请码已撤销；已激活设备在下次在线核验时停止使用。')
+                    self.pending.append(self.list_invitations)
+        elif kind == 'title_results':
             if event.get('request_id') != self.title_request_id:
                 return
             self.title_searching = False
@@ -794,13 +938,15 @@ class Window(QMainWindow):
             elif self.pending:
                 self.pending.pop(0)()
         elif kind == 'state' and event.get('scope') != 'request':
+            self.celebration_gate.observe_account(event.get('account',''))
+            self.help_status_state = event.get('state')
             self.logged_in = event.get('logged_in',False)
             if event.get('state') in ('signed_out','signing_in') or not self.logged_in:
                 self.help_stats.setText('累计已上传 — 篇 · 本轮尝试 — 次')
                 self.account.setText('尚未登录 · 积分未获取')
             self.help_status.setText(label(event.get('state')))
-            ink, surface = PALETTE[tone(event.get('state'))]
-            self.help_status.setStyleSheet(f'color: {ink}; background: {surface};')
+            ink, _ = PALETTE[tone(event.get('state'))]
+            self.help_status.setStyleSheet(f'color: {ink}; background: transparent; border: 0; padding: 0;')
             if self.logged_in:
                 self.account.setText('账号 ' + str(event.get('account','')))
             if event.get('state') == 'ready':
@@ -830,6 +976,7 @@ class Window(QMainWindow):
                 self.credentials['login'] = dict(username=self.username.text(),password=self.password.text(),session=event['session'])
                 self.save_vault()
         elif kind == 'snapshot':
+            self.celebration_gate.observe_snapshot(event.get('jobs',[]))
             self.help_model.replace(event.get('jobs',[]))
             self.help_empty.setVisible(not event.get('jobs'))
             counts = event.get('counts')
@@ -882,6 +1029,8 @@ class Window(QMainWindow):
         elif kind == 'log':
             index = 1 if event.get('scope') == 'request' else 0
             facts = event.get('event',{})
+            if index == 0 and self.celebration_gate.confirmed(facts):
+                self.celebration.burst()
             text = format_log(facts)
             if text:
                 self.logs[index].append(text)
@@ -1119,11 +1268,12 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if not self.closing:
+            self.celebration.reset()
             try:
                 save_private_json(self.prefs_path,dict(self.prefs,**self.policy(),ai=self.ai.isChecked(),
                     destination=self.destination.text(),collection=self.collections.currentData(),
                     auto_checkin=self.auto_checkin.isChecked(),minutes=self.minutes.value(),upload_cap=self.upload_cap.value(),
-                    reduce_motion=self.reduce_motion.isChecked()))
+                    reduce_motion=self.reduce_motion.isChecked(),appearance=self.appearance.currentData()))
             except Exception:
                 self.notice('界面配置保存失败。')
         if not self.finished:
@@ -1198,6 +1348,33 @@ def main():
             window.toggle_policy()
             app.processEvents()
             surface_checks['request_options']=request_report(window)
+            # Both appearances at compact/standard/tall sizes, with the same
+            # synthetic data. This also runs in the native Windows preview job.
+            window.navigate(0)
+            for mode in ('light','dark'):
+                window.appearance.setCurrentIndex(window.appearance.findData(mode))
+                for size_name,size in (('compact',CONTRACT['minimum_client_size']),
+                                       ('standard',CONTRACT['standard_client_size']),('tall',[1280,1100])):
+                    window.resize(*size)
+                    app.processEvents()
+                    window.grab().save(str(args.preview_dir/f'sidebar-{mode}-{size_name}.png'))
+                    surface_checks[f'sidebar_{mode}_{size_name}']=sidebar_report(window)['checks']
+                # Deterministic synthetic animation sample; never emits a worker
+                # command. Normal UI/OS reduced-motion behavior remains unchanged.
+                window.reduce_motion.setChecked(False)
+                window.resize(*CONTRACT['standard_client_size'])
+                app.processEvents()
+                window.handle_event(dict(type='log',event=dict(stage='upload_acknowledged',request_id='PREVIEW-'+mode)))
+                if window.celebration.bursts:
+                    window.celebration.bursts=[time.monotonic()-2.0]
+                    window.celebration.update()
+                    app.processEvents()
+                    window.grab().save(str(args.preview_dir/f'celebration-{mode}.png'))
+                window.celebration.reset()
+                window.reduce_motion.setChecked(True)
+            window.appearance.setCurrentIndex(window.appearance.findData('light'))
+            window.resize(*CONTRACT['minimum_client_size'])
+            app.processEvents()
             report = sidebar_report(window)
             report['surfaces']=surface_checks
             report['checks']['request_and_modal_fit']=all(all(checks.values()) for checks in surface_checks.values())

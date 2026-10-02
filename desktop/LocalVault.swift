@@ -67,7 +67,7 @@ final class LocalSecretStore {
     }
     func load(_ name:String) -> Data? {
         lock.lock(); defer { lock.unlock() }
-        guard ["login","providers"].contains(name) else { return nil }
+        guard ["login","providers","invitation-admin"].contains(name) else { return nil }
         do {
             try prepare()
             guard let data=try read(name+".enc"), let key=try key(create:false) else { return nil }
@@ -76,7 +76,7 @@ final class LocalSecretStore {
     }
     func save(_ data:Data,name:String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard ["login","providers"].contains(name), data.count <= 524_288 else { return false }
+        guard ["login","providers","invitation-admin"].contains(name), data.count <= 524_288 else { return false }
         do {
             try prepare()
             guard let key=try key(create:true), let sealed=try AES.GCM.seal(data,using:key,authenticating:Data(name.utf8)).combined else { return false }
@@ -85,7 +85,7 @@ final class LocalSecretStore {
     }
     func clear(_ name:String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard ["login","providers"].contains(name) else { return false }
+        guard ["login","providers","invitation-admin"].contains(name) else { return false }
         do {
             try prepare()
             let path=directory.appendingPathComponent(name+".enc").path
@@ -105,4 +105,9 @@ enum ProviderVault {
     static func load() -> Data? { LocalSecretStore.shared.load("providers") }
     static func save(_ data:Data) -> Bool { LocalSecretStore.shared.save(data,name:"providers") }
     static func clear() -> Bool { LocalSecretStore.shared.clear("providers") }
+}
+enum InvitationAdminVault {
+    static func load() -> Data? { LocalSecretStore.shared.load("invitation-admin") }
+    static func save(_ data:Data) -> Bool { LocalSecretStore.shared.save(data,name:"invitation-admin") }
+    static func clear() -> Bool { LocalSecretStore.shared.clear("invitation-admin") }
 }

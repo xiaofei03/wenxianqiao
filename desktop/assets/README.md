@@ -1,5 +1,23 @@
 # Application icon
 
+## Current shared artwork — 2026-10-02
+
+`BookBridgeWarm.png` is the shared source for Mac app/Dock/sidebar and Windows
+app/taskbar/sidebar/installer icons. Generated using the built-in imagegen edit
+tool from `BookBridge.png`. The open book and its bridge-shaped arch are retained;
+only the violet palette changes to amber orange, ivory pages and warm shadows.
+Transparent outer pixels are preserved. Do not substitute OS book glyphs or a
+second hand-drawn Windows mark. Packaging converts the same raster to ICNS/ICO.
+Old source artwork remains in Git for traceability and is not the build input.
+
+Prompt: Preserve the existing symmetrical open-book/bridge geometry and centered
+rounded tile. Change only violet to the UI's amber-orange (#FCA443), ivory/warm
+cream pages (#F3EDE4), warm brown shadows (#302820). Keep layered pages and bridge
+arch, quiet dimensional shading, transparent outside the rounded tile. No text,
+dot, extra symbols, closed book, literal added bridge, mockup or checkerboard.
+
+## Historical artwork
+
 `AppIcon.png` is the canonical raster artwork, generated with the built-in
 imagegen tool on 2026-09-09. It is an independent mark, not AbleSci's official logo.
 The generated alpha channel is preserved. `desktop/build_icon.py` uses macOS

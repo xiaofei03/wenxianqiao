@@ -23,6 +23,7 @@ def run(name,command,timeout=1800):
 def main():
     OUT.mkdir(parents=True,exist_ok=False)
     run('contract-policy',[sys.executable,'scripts/check_release_parity.py','--check-policy'])
+    run('invitation-service-tests',[sys.executable,'-m','unittest','discover','-s','invitation_service','-p','test_*.py'])
     run('engine-tests',[sys.executable,'-m','unittest','discover','-s','scripts','-p','test_*.py'])
     run('qt-tests',[sys.executable,'-m','unittest','discover','-s','desktop/windows','-p','test_*.py'])
     if sys.platform=='win32':

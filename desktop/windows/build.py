@@ -21,6 +21,7 @@ VERSION = RELEASE['product_version']
 def source_files():
     result = list((ROOT/'scripts').glob('*.py'))
     result.append(CONTRACT_PATH)
+    result.append(ROOT/'desktop/assets/BookBridgeWarm.png')
     result += list((ROOT/'desktop'/'windows').glob('*.py'))
     result += [ROOT/name for name in ('desktop/windows/BUILD.cmd','desktop/windows/requirements.txt',
         'desktop/windows/README.md','desktop/windows/installer.iss','desktop/build_extension.py','desktop/build_identity.py',
@@ -105,7 +106,8 @@ def build(output, compiler=None):
               '--hidden-import','win32file','--hidden-import','win32pipe']
     run(common+['--name','helper-engine','--exclude-module','PySide6','--exclude-module','PIL',
         '--collect-all','pypdf','--hidden-import','core_api',ROOT/'scripts/desktop_worker.py'])
-    run(common+['--windowed','--name','Wenxianqiao','--icon',icon,ROOT/'desktop/windows/app.py'])
+    run(common+['--windowed','--name','Wenxianqiao','--icon',icon,
+        '--add-data',str(ROOT/'desktop/assets/BookBridgeWarm.png')+os.pathsep+'.',ROOT/'desktop/windows/app.py'])
     app = output/'dist'/'Wenxianqiao'
     shutil.copytree(output/'dist'/'helper-engine', app/'engine')
     sys.path.insert(0,str(ROOT/'desktop'))

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import AppKit
 
 enum ProductContract {
     static let data: [String:Any] = {
@@ -23,8 +24,13 @@ enum ProductContract {
     static func state(_ key:String)->String? { (data["state_labels"] as! [String:String])[key] }
     static func reason(_ key:String)->String? { (data["reason_labels"] as! [String:String])[key] }
     static func color(_ key:String)->Color {
-        let value=UInt32(colors[key]!.dropFirst(),radix:16)!
-        return Color(.sRGB,red:Double((value>>16)&255)/255,
-                     green:Double((value>>8)&255)/255,blue:Double(value&255)/255)
+        Color(nsColor:NSColor(name:nil) { appearance in
+            let dark=appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
+            let overrides=data["dark_colors"] as! [String:String]
+            let hex=(dark ? overrides[key] : nil) ?? colors[key]!
+            let value=UInt32(hex.dropFirst(),radix:16)!
+            return NSColor(srgbRed:Double((value>>16)&255)/255,
+                           green:Double((value>>8)&255)/255,blue:Double(value&255)/255,alpha:1)
+        })
     }
 }
