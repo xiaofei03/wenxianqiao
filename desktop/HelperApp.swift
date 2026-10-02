@@ -1635,7 +1635,7 @@ struct LibraryQueueView: View {
                                 HStack(alignment:.top) {
                                     Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
                                     Spacer()
-                                    Text(Self.completionLabel(job) ?? (job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
+                                    Text(job["display_state"] as? String ?? Self.completionLabel(job) ?? (job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
                                          ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对")).font(.callout)
                                 }
                                 SelectableDOILine(text:job["doi"] as? String ?? "").frame(height:18)

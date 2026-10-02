@@ -53,6 +53,8 @@ class DesktopWorker:
         self.lock_file = None
         self.busy = threading.Event()
         self.closing = threading.Event()
+        self.control_failure_done = threading.Event()
+        self.control_failure_done.set()
         self.stop_reason = None
         self.exit_code = 0
         self.requested_stop = threading.Event()
@@ -245,6 +247,13 @@ class DesktopWorker:
             pass  # Disk evidence still exists if the GUI's output pipe is gone.
 
     def control_failed(self, reason, error=None):
+        self.control_failure_done.clear()
+        try:
+            self._report_control_failure(reason, error)
+        finally:
+            self.control_failure_done.set()
+
+    def _report_control_failure(self, reason, error=None):
         self.exit_code = 74
         self.stop_reason = reason
         # Stop authority is revoked BEFORE any fallible output/diagnostics.
@@ -861,7 +870,10 @@ class DesktopWorker:
             if self.mcp_server:
                 self.mcp_server.close()
             self.close_account()
-            self.emit('bye')
+            # Revocation happens immediately in the reader; its diagnostics must
+            # finish before the terminal event, even with delayed disk output.
+            self.control_failure_done.wait()
+            self.emit('bye', reason=self.stop_reason, exit_code=self.exit_code)
 
 
 def main():

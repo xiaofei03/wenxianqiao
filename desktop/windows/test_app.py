@@ -360,6 +360,13 @@ class UITests(unittest.TestCase):
         self.window.handle_event(dict(type='library_tasks',filter='missing_pdf',page=0,tasks=[dict(title='current')]))
         self.assertEqual(self.window.task_model.rows[0]['title'],'current')
 
+    def test_task_uses_shared_specific_state_not_filter_bucket(self):
+        self.window.handle_event(dict(type='library_tasks',filter='all',page=0,
+            tasks=[dict(id='test',title='fixture',category='acceptance',state='complete',
+                        display_state='已导入，采纳需处理')]))
+        model=self.window.task_model
+        self.assertEqual(model.data(model.index(0,2)),'已导入，采纳需处理')
+
 
 if __name__ == '__main__':
     unittest.main()

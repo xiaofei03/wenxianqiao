@@ -1,0 +1,9 @@
+# Identical source bytes in both native packages; native command launchers
+# alone use CRLF. No platform-dependent hash drift in the shared engine.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary
+*.xpi binary
