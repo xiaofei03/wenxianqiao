@@ -51,6 +51,32 @@ class ContractTests(unittest.TestCase):
         # Personal import/acceptance is a separate feature, deliberately retained.
         self.assertIn('tracking_acceptance',mac)
 
+    def test_action_text_is_readable_on_warm_surfaces_in_both_themes(self):
+        def luminance(hex_color):
+            values=[int(hex_color[index:index+2],16)/255 for index in (1,3,5)]
+            linear=[value/12.92 if value <= .04045 else ((value+.055)/1.055)**2.4 for value in values]
+            return sum(value*weight for value,weight in zip(linear,(.2126,.7152,.0722)))
+
+        for mode,palette in (('light',COLORS),('dark',dict(COLORS,**CONTRACT['dark_colors']))):
+            for ink,surface in (('accent_ink','accent'),('accent_ink','accent_hover'),
+                                ('accent_ink','accent_pressed'),('active_ink','active_surface'),
+                                ('active_ink','surface'),('active_ink','canvas'),
+                                ('disabled_ink','disabled_surface')):
+                with self.subTest(mode=mode,ink=ink,surface=surface):
+                    first,second=sorted((luminance(palette[ink]),luminance(palette[surface])))
+                    self.assertGreaterEqual((second+.05)/(first+.05),4.5)
+        mac=(ROOT/'desktop/HelperApp.swift').read_text()
+        qt=(ROOT/'desktop/windows/theme.py').read_text()
+        self.assertIn('static let actionInk = ProductContract.color("active_ink")',mac)
+        self.assertIn('static let accentInk = ProductContract.color("accent_ink")',mac)
+        self.assertIn('struct WarmPrimaryButtonStyle: ButtonStyle',mac)
+        self.assertIn('struct WarmSegmentButtonStyle: ButtonStyle',mac)
+        self.assertIn('foregroundStyle(isEnabled ? Theme.accentInk : Theme.disabledInk)',mac)
+        self.assertNotIn('foregroundStyle(model.showingRequest == request ? Theme.accent :',mac)
+        self.assertIn('background: $accent; color: $accent_ink',qt)
+        self.assertIn('color: $active_ink; background: $active_surface',qt)
+        self.assertIn('QPushButton#segment { color: $active_ink; background: $subtle;',qt)
+
     def test_both_packagers_include_same_resource(self):
         for file in ('desktop/build.py','desktop/windows/build.py'):
             text=(ROOT/file).read_text()

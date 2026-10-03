@@ -89,7 +89,9 @@ QPushButton#taskLink { border: 0; background: transparent; color: $active_ink; p
 QPushButton#taskLink:hover { text-decoration: underline; }
 QPushButton#taskLink:focus { border: 1px solid $focus; }
 QPushButton#taskAction { color: $active_ink; background: $active_surface; padding: 4px 8px; }
-QPushButton#segment:checked { color: #26211c; background: $accent; border-color: $accent; }
+QPushButton#taskAction:disabled, QPushButton#taskLink:disabled { color: $disabled_ink; background: $disabled_surface; border-color: $divider; }
+QPushButton#segment { color: $active_ink; background: $subtle; border-color: $divider; min-height: 30px; padding: 0 8px; }
+QPushButton#segment:checked { color: $accent_ink; background: $accent; border-color: $divider; font-weight: 600; }
 QWidget#sidePanel, QScrollArea#sideScroll { background: $side; }
 QWidget#sidePanel QPushButton { padding: 5px 10px; min-height: 20px; }
 QWidget#sidePanel QPushButton:focus { padding: 4px 9px; }
@@ -109,7 +111,7 @@ QPushButton { min-height: 20px; padding: 8px 13px; border: 1px solid $border; bo
 QPushButton:hover { background: $active_surface; border-color: $focus; }
 QPushButton:pressed { background: $selection; }
 QPushButton:focus { border: 2px solid $focus; padding: 7px 12px; }
-QPushButton#primary { background: $accent; color: #26211c; border-color: $accent; font-weight: 600; }
+QPushButton#primary { background: $accent; color: $accent_ink; border-color: $accent; font-weight: 600; }
 QPushButton#primary:hover { background: $accent_hover; }
 QPushButton#primary:pressed { background: $accent_pressed; }
 QPushButton#primary:focus { border: 2px solid $ink; }
@@ -126,7 +128,7 @@ QPushButton#nav:checked { background: $side_selection; color: $side_selected_ink
 QPushButton#nav:checked:hover { background: $side_hover; }
 QPushButton#nav:focus { border: 2px solid $focus; }
 QPushButton#nav:checked:focus { border: 2px solid $ink; }
-QPushButton:disabled, QPushButton#primary:disabled, QPushButton#stop:disabled { color: $disabled_ink; background: $disabled_surface; border-color: $divider; }
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#stop:disabled, QPushButton#segment:disabled { color: $disabled_ink; background: $disabled_surface; border-color: $divider; }
 QLineEdit, QSpinBox, QComboBox { min-height: 21px; padding: 7px; border: 1px solid $border; border-radius: 5px; background: $surface; placeholder-text-color: $muted; }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus { border: 2px solid $focus; }
 QPlainTextEdit { padding: 9px; border: 1px solid $border; border-radius: 6px; background: $surface; placeholder-text-color: $muted; }
@@ -175,5 +177,5 @@ def apply_theme(app, mode='light'):
         palette.setColor(role,QColor(COLORS[key]))
     palette.setColor(QPalette.PlaceholderText, QColor(COLORS['muted']))
     palette.setColor(QPalette.Highlight, QColor(COLORS['accent']))
-    palette.setColor(QPalette.HighlightedText, QColor(LIGHT_COLORS['ink']))
+    palette.setColor(QPalette.HighlightedText, QColor(COLORS['accent_ink']))
     app.setPalette(palette)

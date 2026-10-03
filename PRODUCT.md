@@ -1,5 +1,20 @@
 # AbleSci Helper
 
+## Warm control contrast candidate (2026-10-03, build58)
+
+The Mac and Windows renderers now use the same semantic ink roles for warm
+controls. Amber-filled primary and selected-destination buttons use dark ink;
+unselected and pale task actions use readable dark ink in light mode and light
+ink in dark mode. Disabled buttons use separate disabled ink and surface, not
+the active accent. The local/Zotero destination selector is two explicit
+segments on both platforms. Source checks enforce at least 4.5:1 text contrast
+for declared light and dark state pairs. This is a UI-only candidate; it does
+not change provider requests, upload authorization, or saved preferences.
+
+Local Mac packaged/offscreen and macOS-hosted Qt preview checks are not a
+Windows-native installed-app acceptance. The previously deferred long-run and
+Zotero checks remain untested. The installed v0.5.0 Mac app is untouched.
+
 ## Online invitation candidate (2026-10-02, build57)
 
 Mac and Windows share one invitation protocol. A single-use code activates one

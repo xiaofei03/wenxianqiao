@@ -11,7 +11,7 @@ from PySide6.QtGui import QPalette, QImage
 from PySide6.QtCore import QProcess, Qt, QRect
 from app import Window, Records, VERSION, ENGINE_VERSION, label
 from product_contract import CONTRACT, DEFAULTS, STATE_LABELS
-from theme import COLORS, PALETTE, apply_theme, theme_colors
+from theme import COLORS, PALETTE, STYLE_TEMPLATE, apply_theme, theme_colors
 
 QT = QApplication.instance() or QApplication([])
 apply_theme(QT)
@@ -152,6 +152,17 @@ class UITests(unittest.TestCase):
             self.assertTrue(all(request_report(self.window).values()),str(request_report(self.window)))
             self.window.toggle_policy()
 
+    def test_destination_segments_match_mac_width_and_selection(self):
+        self.window.navigate(1)
+        QT.processEvents()
+        local,zotero=self.window.destination_buttons
+        self.assertEqual(local.parentWidget().width(),300)
+        self.assertTrue(local.isChecked())
+        zotero.click()
+        QT.processEvents()
+        self.assertTrue(zotero.isChecked())
+        self.assertFalse(local.isChecked())
+
     def test_all_sidebar_controls_fully_visible_without_scrolling(self):
         from layout_audit import sidebar_report
         minimum=tuple(CONTRACT['minimum_client_size'])
@@ -285,6 +296,18 @@ class UITests(unittest.TestCase):
         for border,surface in [('focus','surface'),('focus','canvas'),('focus','side'),('border','surface')]:
             with self.subTest(border=border,surface=surface):
                 self.assertGreaterEqual(contrast(COLORS[border],COLORS[surface]),3)
+
+    def test_warm_action_text_uses_shared_ink_in_both_themes(self):
+        for mode in ('light','dark'):
+            colors=theme_colors(mode)
+            stylesheet=STYLE_TEMPLATE.substitute(colors)
+            for ink,surface in (('accent_ink','accent'),('accent_ink','accent_hover'),
+                                ('accent_ink','accent_pressed'),('active_ink','active_surface'),
+                                ('disabled_ink','disabled_surface')):
+                with self.subTest(mode=mode,ink=ink,surface=surface):
+                    self.assertGreaterEqual(contrast(colors[ink],colors[surface]),4.5)
+            self.assertIn(f'background: {colors["accent"]}; color: {colors["accent_ink"]}',stylesheet)
+            self.assertIn(f'color: {colors["active_ink"]}; background: {colors["active_surface"]}',stylesheet)
 
     def test_placeholder_color_is_opaque_and_readable_after_qss(self):
         # Qt's default placeholder is translucent; application palette alone is insufficient.

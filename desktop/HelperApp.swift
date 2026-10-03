@@ -34,6 +34,15 @@ enum Theme {
                      blue: gamma(-0.0041960863*x-0.7034186147*y+1.707614701*z))
     }
     static let accent = ProductContract.color("accent")
+    // Warm fill and interactive text are distinct roles: orange is never text on a pale control.
+    static let accentInk = ProductContract.color("accent_ink")
+    static let actionInk = ProductContract.color("active_ink")
+    static let accentHover = ProductContract.color("accent_hover")
+    static let accentPressed = ProductContract.color("accent_pressed")
+    static let disabledInk = ProductContract.color("disabled_ink")
+    static let disabledSurface = ProductContract.color("disabled_surface")
+    static let divider = ProductContract.color("divider")
+    static let subtle = ProductContract.color("subtle")
     static let canvas = ProductContract.color("canvas")
     static let sidebar = ProductContract.color("side")
     static let sideInk = ProductContract.color("side_ink")
@@ -41,6 +50,42 @@ enum Theme {
     static let sideSelection = ProductContract.color("side_selection")
     static let sideSelectedInk = ProductContract.color("side_selected_ink")
     static let muted = Color.primary.opacity(0.72)
+}
+
+struct WarmPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fontWeight(.semibold)
+            .foregroundStyle(isEnabled ? Theme.accentInk : Theme.disabledInk)
+            .padding(.horizontal,14)
+            .frame(minHeight:30)
+            .background(RoundedRectangle(cornerRadius:6).fill(
+                isEnabled ? (configuration.isPressed ? Theme.accentPressed : hovering ? Theme.accentHover : Theme.accent)
+                          : Theme.disabledSurface))
+            .overlay(RoundedRectangle(cornerRadius:6).stroke(isEnabled ? Theme.accent : Theme.divider,lineWidth:1))
+            .contentShape(RoundedRectangle(cornerRadius:6))
+            .onHover { hovering = $0 }
+    }
+}
+
+struct WarmSegmentButtonStyle: ButtonStyle {
+    let selected: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fontWeight(selected ? .semibold : .regular)
+            .foregroundStyle(isEnabled ? (selected ? Theme.accentInk : Theme.actionInk) : Theme.disabledInk)
+            .padding(.horizontal,12)
+            .frame(maxWidth:.infinity,minHeight:30)
+            .background(RoundedRectangle(cornerRadius:6).fill(
+                isEnabled ? (selected ? Theme.accent : Theme.subtle) : Theme.disabledSurface))
+            .overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.divider,lineWidth:1))
+            .contentShape(RoundedRectangle(cornerRadius:6))
+    }
 }
 
 enum BrandArtwork {
@@ -1163,7 +1208,7 @@ struct ContentView: View {
         }
         }
         .frame(minWidth:ProductContract.minimum[0],minHeight:ProductContract.minimum[1])
-        .background(Theme.canvas).tint(Theme.accent)
+        .background(Theme.canvas).tint(Theme.actionInk)
         .onChange(of:[model.minutesText,model.uploadLimitText,String(model.autoCheckin)]) { _,_ in model.savePreferences() }
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
@@ -1214,7 +1259,8 @@ struct ContentView: View {
                         Button(action:model.login) {
                             HStack { if model.state == "signing_in" { ProgressView().controlSize(.small) }; Text("登录科研通") }
                                 .frame(maxWidth:.infinity)
-                        }.buttonStyle(.borderedProminent).disabled(!model.canLogin).accessibilityIdentifier("login-button")
+                        }.buttonStyle(WarmPrimaryButtonStyle())
+                            .disabled(!model.canLogin).accessibilityIdentifier("login-button")
                     }
                     HStack {
                         if model.loggedIn { Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy) }
@@ -1262,7 +1308,8 @@ struct ContentView: View {
                             .buttonStyle(.bordered).disabled(model.state == "stopping").accessibilityIdentifier("stop-button")
                     } else {
                         Button(action:model.start) { Label("启动应助",systemImage:"play.fill").frame(maxWidth:.infinity) }
-                            .buttonStyle(.borderedProminent).disabled(!model.canStart).accessibilityIdentifier("start-button")
+                            .buttonStyle(WarmPrimaryButtonStyle())
+                            .disabled(!model.canStart).accessibilityIdentifier("start-button")
                             .help("点击即授权按填写的时长和次数自动上传；结果不明也占次数。")
                     }
                 }
@@ -1286,7 +1333,7 @@ struct ContentView: View {
                     }.tint(.primary).disabled(!model.canConfigure)
                         .accessibilityIdentifier("configure-button")
                     Button(model.invitationActive ? "已激活" : "邀请码") { model.showInvitation=true }
-                        .tint(model.invitationActive ? .primary : Theme.accent)
+                        .tint(Theme.actionInk)
                         .accessibilityIdentifier("invitation-button")
                 }
                 Picker("外观",selection:$appearanceMode) {
@@ -1377,7 +1424,7 @@ struct ContentView: View {
                 .padding(.horizontal,12).padding(.vertical,8)
                 .background(model.showingRequest == request ? Theme.accent.opacity(0.12) : Color.clear)
                 .cornerRadius(6)
-        }.buttonStyle(.plain).foregroundStyle(model.showingRequest == request ? Theme.accent : Color.primary)
+        }.buttonStyle(.plain).foregroundStyle(model.showingRequest == request ? Theme.actionInk : Color.primary)
             .accessibilityValue(model.showingRequest == request ? "当前工作台" : "")
             .accessibilityIdentifier(request ? "workspace-request" : "workspace-help")
             .keyboardShortcut(request ? "2" : "1",modifiers:.command)
@@ -1427,7 +1474,8 @@ struct ProviderSettingsView: View {
                     model.coreAPI=coreAPI
                     model.semanticScholarAPI=semanticScholarAPI
                     model.configure()
-                }.buttonStyle(.borderedProminent).disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
+                }.buttonStyle(WarmPrimaryButtonStyle())
+                    .disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
         }.padding(28).frame(width:480)
         .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; coreAPI=model.coreAPI; semanticScholarAPI=model.semanticScholarAPI; remember=model.rememberProviders }
     }
@@ -1450,7 +1498,7 @@ struct InvitationView: View {
                 TextField("输入同学发给你的邀请码",text:$model.invitationCode)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation-code")
                 Button("激活本机") { model.activateInvitation() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(WarmPrimaryButtonStyle())
             }
             Button("立即重新核验") { model.send(["action":"invitation_status"]) }
                 .font(.caption)
@@ -1465,7 +1513,7 @@ struct InvitationView: View {
                     .textFieldStyle(.roundedBorder)
                 TextField("有效天数",text:$model.invitationDays)
                     .textFieldStyle(.roundedBorder).frame(width:90)
-                Button("生成邀请码") { model.createInvitation() }.buttonStyle(.borderedProminent)
+                Button("生成邀请码") { model.createInvitation() }.buttonStyle(WarmPrimaryButtonStyle())
             }
             if !model.generatedInvitation.isEmpty {
                 HStack {
@@ -1583,7 +1631,8 @@ struct PersonalDownloadView: View {
                         if model.enableRequest { accountModel.send(["action":"stop_request"]) } else { model.stop() }
                     }.disabled(active.state != "downloading")
                 } else {
-                    Button(model.librarySubmitting ? "正在加入…" : "加入检索队列",action:begin).buttonStyle(.borderedProminent)
+                    Button(model.librarySubmitting ? "正在加入…" : "加入检索队列",action:begin)
+                        .buttonStyle(WarmPrimaryButtonStyle())
                         .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
                 }
             }
@@ -1601,7 +1650,7 @@ struct PersonalDownloadView: View {
             }
         }.padding(20)
         }
-        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.accent)
+        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.actionInk)
         .onChange(of:[model.requestReward,model.requestCap,model.batchCap,model.requestWait,
                       String(model.enableRequest),String(model.requestFast),String(model.requestAutoReward)]) { _,_ in
             model.savePreferences()
@@ -1656,10 +1705,16 @@ struct PersonalDownloadView: View {
     var destination: some View {
             VStack(alignment:.leading,spacing:8) {
                 Text("文献去向").font(.headline)
-                Picker("文献去向",selection:$model.destinationMode) {
-                    Text("保存到本地").tag("local")
-                    Text("导入 Zotero").tag("zotero")
-                }.pickerStyle(.segmented).labelsHidden().disabled(active.busy || model.zoteroConnecting)
+                HStack(spacing:4) {
+                    Button("保存到本地") { model.destinationMode="local" }
+                        .buttonStyle(WarmSegmentButtonStyle(selected:model.destinationMode == "local"))
+                        .accessibilityIdentifier("destination-local")
+                        .accessibilityValue(model.destinationMode == "local" ? "已选择" : "未选择")
+                    Button("导入 Zotero") { model.destinationMode="zotero" }
+                        .buttonStyle(WarmSegmentButtonStyle(selected:model.destinationMode == "zotero"))
+                        .accessibilityIdentifier("destination-zotero")
+                        .accessibilityValue(model.destinationMode == "zotero" ? "已选择" : "未选择")
+                }.frame(width:300).disabled(active.busy || model.zoteroConnecting)
                     .accessibilityIdentifier("destination-mode")
                     .onChange(of:model.destinationMode) { _, mode in if mode == "zotero" { model.connectZotero() } }
                 if model.destinationMode == "local" {

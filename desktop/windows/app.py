@@ -592,7 +592,10 @@ class Window(QMainWindow):
             self.destination_group.addButton(segment,index)
             self.destination_buttons.append(segment)
         self.destination_buttons[0].setChecked(True)
-        target_box.addWidget(row(*self.destination_buttons))
+        destination_segments = row(*self.destination_buttons)
+        destination_segments.setFixedWidth(300)
+        destination_segments.layout().setSpacing(4)
+        target_box.addWidget(destination_segments, 0, Qt.AlignLeft)
         self.destination = QLineEdit(str(Path.home()/'Downloads'))
         self.folder_button = button('选择文件夹',self.choose_folder)
         self.local_target = row(self.destination,self.folder_button)
@@ -1359,6 +1362,12 @@ def main():
                     app.processEvents()
                     window.grab().save(str(args.preview_dir/f'sidebar-{mode}-{size_name}.png'))
                     surface_checks[f'sidebar_{mode}_{size_name}']=sidebar_report(window)['checks']
+                window.navigate(1)
+                window.resize(*CONTRACT['standard_client_size'])
+                app.processEvents()
+                window.grab().save(str(args.preview_dir/f'request-{mode}.png'))
+                surface_checks[f'request_{mode}']=request_report(window)
+                window.navigate(0)
                 # Deterministic synthetic animation sample; never emits a worker
                 # command. Normal UI/OS reduced-motion behavior remains unchanged.
                 window.reduce_motion.setChecked(False)
