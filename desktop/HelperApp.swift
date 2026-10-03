@@ -841,7 +841,14 @@ final class AppModel: ObservableObject {
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
         state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
-        send(["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":allowUnverifiedSharing])
+        var command:[String:Any] = ["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":allowUnverifiedSharing]
+        if rememberLogin, let credentials=rememberedCredentials,
+           let user=credentials["username"], let pass=credentials["password"], !user.isEmpty, !pass.isEmpty {
+            // Private engine pipe only; the worker removes both fields before logging.
+            command["recovery_username"]=user
+            command["recovery_password"]=pass
+        }
+        send(command)
     }
     func requestSharingChange(_ enabled: Bool) {
         guard !busy else { return }

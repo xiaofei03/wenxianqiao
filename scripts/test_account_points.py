@@ -26,6 +26,34 @@ class PointsTests(unittest.TestCase):
             self.assertEqual(worker.state,'signed_out')
             self.assertTrue(any(e['type']=='session_expired' for e in events))
 
+    def test_busy_expiry_is_handed_to_run_without_forcing_stop(self):
+        from desktop_worker import DesktopWorker
+        from assist_bot import Halt, STOP
+        with tempfile.TemporaryDirectory() as root:
+            events=[]; worker=DesktopWorker(root,events.append)
+            worker.invitation.active=True
+            worker.site=Mock(); worker.owner='ME'; worker.busy.set()
+            worker.points=Mock(); worker.points.tick.side_effect=Halt('login_required')
+            with self.assertRaisesRegex(Halt,'login_required'):
+                worker.maintenance_tick()
+            self.assertFalse(worker.requested_stop.is_set())
+            self.assertFalse(STOP.is_set())
+            self.assertIsNotNone(worker.site)
+            self.assertFalse(any(e['type']=='session_expired' for e in events))
+
+    def test_account_refresh_other_failure_does_not_log_out_or_crash_idle(self):
+        from desktop_worker import DesktopWorker
+        from assist_bot import Halt
+        with tempfile.TemporaryDirectory() as root:
+            events=[]; worker=DesktopWorker(root,events.append)
+            worker.invitation.active=True
+            worker.site=Mock(); worker.owner='ME'
+            worker.points=Mock(); worker.points.tick.side_effect=Halt('site_http_503')
+            worker.maintenance_tick()
+            self.assertIsNotNone(worker.site)
+            self.assertFalse(any(e['type']=='session_expired' for e in events))
+            self.assertTrue(any(e['type']=='points' and e.get('ok') is False for e in events))
+
     def test_worker_email_gate(self):
         from desktop_worker import DesktopWorker
         from assist_bot import Halt

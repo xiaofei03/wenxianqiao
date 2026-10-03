@@ -38,6 +38,7 @@ from tls_runtime import configure_tls, tls_diagnostics
 from invitation_client import InvitationClient, InvitationError
 
 PROTOCOL = 1
+LOGIN_EXPIRED = frozenset(('login_required', 'browser_login_required'))
 
 
 class DesktopWorker:
@@ -70,6 +71,10 @@ class DesktopWorker:
         self.checkin_immediate = threading.Event()
         self.points = AccountPoints()
         self.session_expired = False
+        # Credentials never enter the ledger/log. Kept only for this process's
+        # authenticated session so an explicitly authorized run can reconnect.
+        self.login_credentials = None
+        self.remember_login = False
         self.pending_request = queue.Queue(maxsize=1)
         self.request_stop = threading.Event()
         self.request_scope = False
@@ -351,6 +356,8 @@ class DesktopWorker:
         self.mcp_request_settings = None
         self.emit('mcp_configured', enabled=False)
         self.session_expired = False
+        self.login_credentials = None
+        self.remember_login = False
         self.points = AccountPoints()
         self.checkin = None
         self.checkin_immediate.clear()
@@ -381,6 +388,7 @@ class DesktopWorker:
             raise bot.Halt('credentials_required')
         if len(username) > 320 or len(password) > 1024:
             raise bot.Halt('invalid_credentials_length')
+        credentials = (username.strip(), password) if saved is None else None
         site = self.site_factory()
         try:
             if saved is None:
@@ -396,20 +404,7 @@ class DesktopWorker:
                         site.jar.set_cookie(cookie)
         finally:
             password = None
-        root = bot.Page(site.call('/my/home')).root
-        ids = set()
-        for a in root.all('a'):
-            p = urlsplit(urljoin(bot.BASE, a.attrs.get('href', '')))
-            if p.netloc == 'www.ablesci.com' and p.path == '/user/home':
-                ids.update(parse_qs(p.query).get('id', []))
-        if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
-            # Only an explicit login form establishes expiry; unknown/challenge pages
-            # remain review states and must not trigger repeated credential login.
-            if saved is not None and any(root.all('form')) and any(
-                    node.attrs.get('type') == 'password' for node in root.all('input')):
-                raise bot.Halt('saved_login_expired')
-            raise bot.Halt('logged_in_account_id_not_confirmed')
-        owner = next(iter(ids))
+        owner = self.confirm_account(site, saved is not None)
         folder = self.root / 'accounts' / owner
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock = (folder / 'run.lock').open('a')
@@ -423,6 +418,8 @@ class DesktopWorker:
         self.ledger.compact_records = True
         site.defer_wrong_detail = True
         self.site, self.owner = site, owner
+        self.login_credentials = credentials
+        self.remember_login = command.get('remember_login') is True
         self.checkin = DailyCheckin(folder)
         self.checkin_immediate.set()
         if self.requested_stop.is_set():
@@ -442,6 +439,23 @@ class DesktopWorker:
 
         if command.get('remember_login') is True:
             self.export_session()
+
+    @staticmethod
+    def confirm_account(site, saved=False):
+        root = bot.Page(site.call('/my/home')).root
+        ids = set()
+        for a in root.all('a'):
+            p = urlsplit(urljoin(bot.BASE, a.attrs.get('href', '')))
+            if p.netloc == 'www.ablesci.com' and p.path == '/user/home':
+                ids.update(parse_qs(p.query).get('id', []))
+        if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
+            # Only an explicit login form establishes expiry; unknown/challenge pages
+            # remain review states and must not trigger repeated credential login.
+            if saved and any(root.all('form')) and any(
+                    node.attrs.get('type') == 'password' for node in root.all('input')):
+                raise bot.Halt('saved_login_expired')
+            raise bot.Halt('logged_in_account_id_not_confirmed')
+        return next(iter(ids))
 
     def export_session(self):
         if not self.site or not self.owner:
@@ -487,15 +501,19 @@ class DesktopWorker:
         if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
             try:
                 self.points.tick(self.site, self.emit, busy=self.busy.is_set() or bool(self.library and self.library.futures))
-            except bot.Halt:
+            except bot.Halt as exc:
+                if str(exc) not in LOGIN_EXPIRED:
+                    self.emit('points', field='current', ok=False)
+                    self.log(dict(stage='account_refresh_failed', reason=str(exc)))
+                    return
+                if self.busy.is_set():
+                    # The run owns recovery. Do not turn a read-side expiry into
+                    # an explicit stop, which would discard its original deadline.
+                    raise
                 self.session_expired = True
                 self.emit('session_expired')
-                if self.busy.is_set():
-                    self.requested_stop.set()
-                    bot.STOP.set()
-                else:
-                    self.close_account()
-                    self.status('signed_out', 'login_required')
+                self.close_account()
+                self.status('signed_out', 'login_required')
         if not should_yield():
             self.checkin_tick()
 
@@ -526,8 +544,82 @@ class DesktopWorker:
             raise bot.Halt('invalid_upload_authorization')
         return hours, cap, live
 
+    def recover_session(self, credentials, scheduler, end, attempted):
+        """Reauthenticate at most twice per expiry, without reopening the run.
+
+        A fresh Site replaces only the cookie jar. The ledger, queue, owner and
+        original run budget stay put. No upload POST is repeated here.
+        """
+        if not credentials or attempted >= 6:
+            raise bot.Halt('login_recovery_credentials_required' if not credentials else 'login_recovery_limit_reached')
+        username, password = credentials
+        if (not isinstance(username, str) or not isinstance(password, str)
+                or not username.strip() or not password or len(username) > 320 or len(password) > 1024):
+            raise bot.Halt('login_recovery_credentials_required')
+        if self.requested_stop.is_set() or self.closing.is_set():
+            raise bot.StopRequested('stopped')
+        bot.STOP.clear()
+        if self.requested_stop.is_set() or self.closing.is_set():
+            bot.STOP.set()
+            raise bot.StopRequested('stopped')
+        for episode_attempt in range(2):
+            if self.closing.is_set() or self.requested_stop.is_set() or time.monotonic() >= end:
+                raise bot.StopRequested('stopped')
+            if episode_attempt:
+                delay = min(15, max(0, end-time.monotonic()))
+                self.log(dict(stage='login_recovery_wait', delay_seconds=delay))
+                if bot.STOP.wait(delay) or self.requested_stop.is_set() or self.closing.is_set():
+                    raise bot.StopRequested('stopped')
+                if time.monotonic() >= end:
+                    raise bot.StopRequested('stopped')
+            attempted += 1
+            self.status('recovering', 'login_recovery_in_progress')
+            self.log(dict(stage='login_recovery_attempt', attempt=attempted))
+            # process_candidates marks STOP while draining its children. That
+            # internal stop is clearable only when no user/revocation stop exists.
+            if self.requested_stop.is_set() or self.closing.is_set():
+                raise bot.StopRequested('stopped')
+            bot.STOP.clear()
+            if self.requested_stop.is_set() or self.closing.is_set():
+                bot.STOP.set()
+                raise bot.StopRequested('stopped')
+            candidate = self.site_factory()
+            candidate.last = getattr(self.site, 'last', 0.0)
+            try:
+                candidate.login(username.strip(), password)
+                owner = self.confirm_account(candidate)
+                if owner != self.owner:
+                    raise bot.Halt('login_recovery_account_mismatch')
+            except bot.Halt as exc:
+                self.log(dict(stage='login_recovery_failed', reason=str(exc), attempt=attempted))
+                if str(exc) not in ('login_required', 'site_http_502', 'site_http_503',
+                                    'site_http_504', 'site_timeout', 'site_transport_error'):
+                    raise
+                if episode_attempt == 1 or attempted >= 6:
+                    raise bot.Halt('login_recovery_failed') from None
+                # Keep the request interval even when authentication failed.
+                self.site.last = max(getattr(self.site, 'last', 0.0), getattr(candidate, 'last', 0.0))
+                bot.STOP.clear()
+                continue
+            candidate.defer_wrong_detail = True
+            self.site = candidate
+            scheduler.site = candidate
+            self.points = AccountPoints()
+            self.status('running')
+            self.log(dict(stage='login_recovery_succeeded', attempt=attempted))
+            if self.remember_login:
+                self.export_session()
+            return attempted
+        raise bot.Halt('login_recovery_failed')
+
     def run(self, command):
         hours, cap, live = self.options(command)
+        recovery_user = command.pop('recovery_username', None)
+        recovery_password = command.pop('recovery_password', None)
+        credentials = self.login_credentials
+        if recovery_user is not None or recovery_password is not None:
+            credentials = (recovery_user, recovery_password)
+        recovery_user = recovery_password = None
         if not self.site or not self.ledger:
             raise bot.Halt('login_required')
         bot.require_pdf_runtime()
@@ -568,17 +660,18 @@ class DesktopWorker:
             args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
         args.maintenance = maintenance
         failures = 0
+        login_attempts = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
-            self.service_request()
-            if scheduler.next_fast_delay() is None:
-                self.maintenance_tick()
-            remaining = cap - (self.attempts() - initial)
-            if live and remaining <= 0:
-                reason = 'upload_cap_reached'
-                break
-            args.max_daily_uploads = self.ledger.attempted_today() + remaining
             try:
+                self.service_request()
+                if scheduler.next_fast_delay() is None:
+                    self.maintenance_tick()
+                remaining = cap - (self.attempts() - initial)
+                if live and remaining <= 0:
+                    reason = 'upload_cap_reached'
+                    break
+                args.max_daily_uploads = self.ledger.attempted_today() + remaining
                 if live and scheduler.next_fast_delay() is None:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
                 scheduler.tick(history=True)
@@ -598,6 +691,21 @@ class DesktopWorker:
                     delay=min(delay,fast_delay)
                 bot.STOP.wait(min(delay, max(0, end - time.monotonic())))
             except bot.Halt as exc:
+                if str(exc) in LOGIN_EXPIRED and not self.requested_stop.is_set() and not self.closing.is_set():
+                    try:
+                        login_attempts = self.recover_session(credentials, scheduler, end, login_attempts)
+                    except bot.StopRequested:
+                        if time.monotonic() >= end and not self.requested_stop.is_set() and not self.closing.is_set():
+                            bot.STOP.clear()
+                            reason = 'duration_complete'
+                            break
+                        raise
+                    except bot.Halt:
+                        self.session_expired = True
+                        self.emit('session_expired')
+                        raise
+                    failures = 0
+                    continue
                 # A queue failure sets STOP to drain child lookups. Recovery is
                 # allowed for read failures with no unisolated in-flight write.
                 transient = str(exc) in ('site_http_502', 'site_http_503', 'site_http_504', 'site_timeout', 'site_transport_error')

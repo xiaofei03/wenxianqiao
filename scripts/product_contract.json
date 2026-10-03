@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "release": {
-    "product_version": "0.5.1",
-    "engine_version": "0.3.0",
+    "product_version": "0.5.2",
+    "engine_version": "0.3.1",
     "protocol_version": 1,
-    "build": 58
+    "build": 59
   },
   "invitation": {
     "required": true,
@@ -161,7 +161,7 @@
     "signing_in": "正在登录",
     "ready": "已就绪",
     "running": "正在应助",
-    "recovering": "网络恢复中",
+    "recovering": "正在恢复任务",
     "checking_uploads": "正在核实上传",
     "stopping": "正在安全停止",
     "stopped": "已停止",
@@ -296,6 +296,11 @@
     "duration_complete": "已达到本轮运行时长。",
     "upload_cap_reached": "已达到本轮上传次数上限。",
     "login_required": "登录已失效，请重新登录。",
+    "login_recovery_in_progress": "会话失效，正在原定时长内重新登录并续跑。",
+    "login_recovery_credentials_required": "会话已失效，但本轮没有可用的登录凭据；请手动登录后再启动。",
+    "login_recovery_limit_reached": "本轮自动登录次数已达安全上限，请手动核查网站。",
+    "login_recovery_account_mismatch": "重登后的账号与本轮账号不一致，已停止以保护任务数据。",
+    "login_recovery_failed": "有限次数重登仍未恢复，请核查网站或稍后手动登录。",
     "credentials_required": "请填写账号和密码。",
     "login_credentials_rejected": "网站未接受账号密码，请在网页核实。",
     "login_verification_required": "网站要求验证，请在网页手动完成。",
@@ -426,6 +431,11 @@
     "site_access_rejected": "网站访问被拒",
     "site_redirect_blocked": "网站跳转被阻止",
     "login_rejected": "登录未通过",
+    "login_recovery_attempt": "会话失效，尝试重新登录",
+    "login_recovery_wait": "等待下次安全重登",
+    "login_recovery_failed": "重登未恢复",
+    "login_recovery_succeeded": "重新登录成功，继续本轮",
+    "account_refresh_failed": "余额检查暂未完成",
     "storage_upload": "上传文件",
     "network_backoff": "等待网络恢复",
     "read_server_retry": "重试网站读取",

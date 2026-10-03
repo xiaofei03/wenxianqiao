@@ -1136,8 +1136,13 @@ class Window(QMainWindow):
             self.unverified.setChecked(False)
 
     def start_help(self):
-        self.send(dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
-                       allow_upload=True,unverified_sharing=self.unverified.isChecked()),normal=True)
+        command=dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
+                     allow_upload=True,unverified_sharing=self.unverified.isChecked())
+        user=self.username.text().strip()
+        password=self.password.text()
+        if user and password:
+            command.update(recovery_username=user,recovery_password=password)
+        self.send(command,normal=True)
 
     def choose_folder(self):
         path = QFileDialog.getExistingDirectory(self,'选择 PDF 保存位置',self.destination.text())

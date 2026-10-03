@@ -73,6 +73,126 @@ class DesktopTests(unittest.TestCase):
             self.assertNotIn('password', command)
             worker.close_account()
 
+    def test_login_expiry_recovers_inside_same_run_without_resetting_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events=[]
+            first, second=MagicMock(), MagicMock()
+            for site in (first,second):
+                site.call.return_value='<a href="/user/home?id=ME">Account</a>'
+                site.last=0.0
+            sites=iter((first,second))
+            worker=DesktopWorker(folder,events.append,lambda:next(sites))
+            worker.login(dict(username='user',password='private-password'))
+            ledger=worker.ledger
+            seen=[]
+            def scan(*_):
+                seen.append((worker.run_started,worker.run_initial_attempts,worker.ledger))
+                if len(seen)==1:
+                    raise bot.Halt('login_required')
+                bot.STOP.set()
+                return []
+            with patch('assist_bot.scan_filtered',side_effect=scan):
+                worker.run(dict(hours=0.01,max_uploads=2))
+            self.assertEqual(len(seen),2)
+            self.assertEqual(seen[0],seen[1])
+            self.assertIs(worker.ledger,ledger)
+            self.assertIs(worker.site,second)
+            second.login.assert_called_once_with('user','private-password')
+            self.assertFalse(worker.session_expired)
+            self.assertTrue(any(e.get('event',{}).get('stage')=='login_recovery_succeeded' for e in events))
+            self.assertNotIn('private-password',json.dumps(events))
+            self.assertNotIn('private-password',worker.log_path.read_text())
+            worker.close_account()
+
+    def test_expiry_after_uncertain_post_never_reposts_or_resets_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, second=MagicMock(), MagicMock()
+            for site in (first,second):
+                site.call.return_value='<a href="/user/home?id=ME">Account</a>'
+                site.last=0.0
+            sites=iter((first,second))
+            worker=DesktopWorker(folder,lambda _:None,lambda:next(sites))
+            worker.login(dict(username='user',password='private-password'))
+            def interrupted(*_):
+                worker.ledger.save('ID1','posting_uncertain',{})
+                bot.STOP.set()  # child-drain signal, not a user stop
+                raise bot.Halt('login_required')
+            with patch('assist_bot.scan_filtered',return_value=[]), \
+                 patch('assist_bot.process_candidates',side_effect=interrupted) as process:
+                worker.run(dict(hours=0.01,max_uploads=1,allow_upload=True))
+            process.assert_called_once()
+            self.assertEqual(worker.attempts(),1)
+            self.assertEqual(worker.ledger.state('ID1')[0],'posting_uncertain')
+            second.login.assert_called_once()
+            worker.close_account()
+
+    def test_balance_poll_expiry_recovers_without_ending_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, second=MagicMock(), MagicMock()
+            for site in (first,second):
+                site.call.return_value='<a href="/user/home?id=ME">Account</a>'
+                site.last=0.0
+            sites=iter((first,second))
+            worker=DesktopWorker(folder,lambda _:None,lambda:next(sites))
+            worker.login(dict(username='user',password='private-password'))
+            worker.invitation.active=True
+            worker.busy.set()
+            points=MagicMock()
+            points.tick.side_effect=bot.Halt('login_required')
+            worker.points=points
+            def scan(*_):
+                bot.STOP.set()
+                return []
+            with patch('assist_bot.scan_filtered',side_effect=scan):
+                worker.run(dict(hours=0.01))
+            self.assertIs(worker.site,second)
+            self.assertFalse(worker.requested_stop.is_set())
+            second.login.assert_called_once()
+            worker.close_account()
+
+    def test_relogin_never_bypasses_manual_stop_or_challenge(self):
+        for stopped, failure in ((True,None),(False,'login_verification_required'),
+                                 (False,'login_rate_limited')):
+            with tempfile.TemporaryDirectory() as folder:
+                worker=DesktopWorker(folder,lambda _:None)
+                worker.site=MagicMock(last=0.0)
+                worker.owner='ME'
+                scheduler=MagicMock()
+                candidate=MagicMock(last=0.0)
+                if failure:
+                    candidate.login.side_effect=bot.Halt(failure)
+                worker.site_factory=lambda:candidate
+                if stopped:
+                    worker.accept({'action':'stop'})
+                    with self.assertRaises(bot.StopRequested):
+                        worker.recover_session(('user','secret'),scheduler,time.monotonic()+60,0)
+                    candidate.login.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(bot.Halt,failure):
+                        worker.recover_session(('user','secret'),scheduler,time.monotonic()+60,0)
+                    candidate.login.assert_called_once()
+
+    def test_relogin_rejects_different_account_and_missing_credentials(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.site=MagicMock(last=0.0)
+            worker.owner='ME'
+            candidate=MagicMock(last=0.0)
+            candidate.call.return_value='<a href="/user/home?id=OTHER">Other</a>'
+            worker.site_factory=lambda:candidate
+            scheduler=MagicMock()
+            scheduler.site=worker.site
+            with self.assertRaisesRegex(bot.Halt,'credentials_required'):
+                worker.recover_session(None,scheduler,time.monotonic()+60,0)
+            with self.assertRaisesRegex(bot.Halt,'account_mismatch'):
+                worker.recover_session(('user','secret'),scheduler,time.monotonic()+60,0)
+            self.assertIsNot(worker.site,candidate)
+            self.assertIs(scheduler.site,worker.site)
+            candidate.login.assert_called_once()
+            with self.assertRaises(bot.StopRequested):
+                worker.recover_session(('user','secret'),scheduler,time.monotonic()-1,0)
+            candidate.login.assert_called_once()
+
     def test_library_filter_is_read_only_queued_control(self):
         with tempfile.TemporaryDirectory() as folder:
             worker=DesktopWorker(folder,lambda _:None)
