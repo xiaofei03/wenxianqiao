@@ -27,6 +27,13 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(reused); network.assert_not_called()
             self.assertEqual(actual,dict(meta,title='AI washing'))
 
+    def test_entity_encoded_cached_title_is_clean_on_first_read_and_idempotent(self):
+        for value in ('&lt;p&gt;Signals &amp; smoke?&lt;/p&gt;',
+                      '&amp;lt;p&amp;gt;Signals &amp;amp; smoke?&amp;lt;/p&amp;gt;'):
+            self.assertEqual(plain_title(value), 'Signals & smoke?')
+            self.assertEqual(plain_title(plain_title(value)), 'Signals & smoke?')
+        self.assertEqual(plain_title('AI &lt; 5% &amp; costs &gt; 0'), 'AI < 5% & costs > 0')
+
     def test_doi_hyperlink_keeps_identity_when_glyph_text_is_split(self):
         meta = {'doi':'10.1234/test', 'title':'Example Study', 'authors':['Smith']}
         with tempfile.TemporaryDirectory() as root:

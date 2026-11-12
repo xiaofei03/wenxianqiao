@@ -1,6 +1,7 @@
 """Read-only metadata and PDF validation; no Zotero or requester code."""
 import hashlib,json,re,unicodedata,urllib.parse,urllib.request
 from html.parser import HTMLParser
+from html import unescape
 import os,time,uuid
 from pathlib import Path
 from pypdf import PdfReader
@@ -10,6 +11,13 @@ def plain_title(value):
     """Crossref titles may contain inline JATS/HTML, never show/post its markup."""
     if not isinstance(value, str):
         raise ValueError('Invalid title')
+    # Crossref/cached titles can encode the markup itself, sometimes twice.
+    # Decode a bounded number of layers before parsing the inline elements.
+    for _ in range(4):
+        decoded = unescape(value)
+        if decoded == value:
+            break
+        value = decoded
     class Title(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
