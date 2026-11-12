@@ -73,7 +73,8 @@ for index in range(10):
 
 for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','invitation','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
               'theme-light','theme-dark','theme-login-compact','theme-pending-compact','theme-tall-light','theme-tall-dark','theme-celebration-light','theme-celebration-dark',
-              'help-details-unknown-compact','help-details-uploaded-compact','help-details-pending-compact','help-details-accepted-compact'):
+              'help-details-unknown-compact','help-details-uploaded-compact','help-details-pending-compact','help-details-accepted-compact',
+              'help-details-updated-compact'):
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()

@@ -1996,8 +1996,10 @@ struct HelpTaskDetails: View {
     let job:Job
     @ObservedObject var model:AppModel
     @Environment(\.dismiss) private var dismiss
+    var latestJob:Job { model.jobs.first(where:{$0.id==job.id}) ?? job }
     var body:some View {
-        VStack(alignment:.leading,spacing:16) {
+        let job=latestJob
+        return VStack(alignment:.leading,spacing:16) {
             HStack { Text(workspaceLabel("task_details","查看详情")).font(.title2.bold()); Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
             Text(job.title.isEmpty ? job.id : job.title).font(.headline).textSelection(.enabled)
             LabeledContent("当前状态",value:stateLabel(job.state))
@@ -2407,6 +2409,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 && uploadCheckCommands[1]["request_id"] == nil
             uploadCheckModel.state="ready"; uploadCheckModel.reconcile(requestID:"invalid/request")
             checks["help_invalid_target_does_not_expand_to_global"] = uploadCheckCommands.count==2
+            let detailUpdateModel=AppModel(launch:false)
+            let originalDetailJob=Job(id:"DETAIL123",title:"原题名",doi:"10.1234/detail",state:"upload_quarantined",acceptance:"not_verified")
+            let openedDetail=HelpTaskDetails(job:originalDetailJob,model:detailUpdateModel)
+            checks["help_open_details_initial_unknown"] = openedDetail.latestJob.state == "upload_quarantined"
+            detailUpdateModel.receive(["type":"snapshot","jobs":[["id":"OTHER123","state":"uploaded"]]])
+            checks["help_open_details_does_not_use_other_request"] = openedDetail.latestJob.state == "upload_quarantined"
+            detailUpdateModel.receive(["type":"snapshot","jobs":[["id":"DETAIL123","title":"已回读的题名","doi":"10.1234/detail","state":"uploaded","acceptance":"pending"]]])
+            checks["help_open_details_follows_new_snapshot"] = openedDetail.latestJob.state == "uploaded"
+                && openedDetail.latestJob.title == "已回读的题名" && originalDetailJob.state == "upload_quarantined"
+                && HelpUploadPresentation.requesterReview(state:openedDetail.latestJob.state,acceptance:openedDetail.latestJob.acceptance) == workspaceLabel("help_review_pending","等待求助者审核")
             var wakeCommands:[[String:Any]]=[]
             model.testCommandObserver={ wakeCommands.append($0) }
             let helpSettingsBeforeWake=[model.minutesText,model.uploadLimitText]
@@ -2894,15 +2906,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 window.setContentSize(NSSize(width:size[0],height:size[1]))
             }
             if scene.hasPrefix("help-details-") {
-                let unknown=scene == "help-details-unknown-compact"
+                let updating=scene == "help-details-updated-compact"
+                let unknown=scene == "help-details-unknown-compact" || updating
                 let acceptance=scene == "help-details-pending-compact" ? "pending" : scene == "help-details-accepted-compact" ? "accepted" : "not_verified"
                 let detailJob=Job(id:"DEMO1",title:"示例：已核验的开放获取论文",doi:"10.1234/verified-example",
                                   state:unknown ? "upload_quarantined" : "uploaded",acceptance:acceptance)
                 model.loggedIn=true; model.state="ready"
-                window.contentView=NSHostingView(rootView:HelpTaskDetails(job:detailJob,model:model)
+                model.jobs=[detailJob]
+                let openDetail=HelpTaskDetails(job:detailJob,model:model)
+                window.contentView=NSHostingView(rootView:openDetail
                     .background(Color(nsColor:.windowBackgroundColor)).preferredColorScheme(.light))
                 window.setContentSize(NSSize(width:ProductContract.minimum[0],height:ProductContract.minimum[1]))
                 checks["help_details_review_section_matches_upload_fact"] = (HelpUploadPresentation.requesterReview(state:detailJob.state,acceptance:detailJob.acceptance) != nil) == !unknown
+                if updating {
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.25) { [self] in
+                        model.receive(["type":"snapshot","jobs":[["id":"DEMO1","title":"示例：已核验的开放获取论文","doi":"10.1234/verified-example","state":"uploaded","acceptance":"pending"]]])
+                        checks["help_open_sheet_updates_without_reopening"] = openDetail.latestJob.state == "uploaded"
+                            && HelpUploadPresentation.requesterReview(state:openDetail.latestJob.state,acceptance:openDetail.latestJob.acceptance) == workspaceLabel("help_review_pending","等待求助者审核")
+                    }
+                }
             }
             window.contentView?.layoutSubtreeIfNeeded()
             let stress = scene == "library-stress"
