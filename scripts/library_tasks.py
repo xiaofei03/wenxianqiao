@@ -278,6 +278,8 @@ class LibraryTasks:
     def _observe(self, task, site, owner, stop, observe_only):
         """Observe file and website facts. Never call poll_once/ensure/attach."""
         now=self.clock()
+        was_complete=task['state']=='complete'
+        if was_complete:task['delivery_missing']=True
         meta=task.get('metadata')
         if not meta:
             meta=compact_meta(pd.metadata_lookup(self.stage(task),task['doi'],stop),task['doi'])
@@ -295,7 +297,10 @@ class LibraryTasks:
                 if task['collection'] not in item.get('data',{}).get('collections',[]):
                     raise pd.DownloadError('zotero_item_changed')
                 found=self.bridge.client.verified_attachment(item,meta,task.get('source_sha256'))
-                if found:evidence=verified_candidate(found['path'],meta)
+                if found:
+                    evidence=verified_candidate(found['path'],meta)
+                    if evidence:
+                        task.update(path=found['path'],attachment_key=found['zotero_attachment'])
         pending_files=False
         if not evidence:
             folders=[self.stage(task)]
@@ -313,6 +318,14 @@ class LibraryTasks:
             if task.get('source_sha256') and evidence['sha256']!=task['source_sha256']:
                 raise pd.DownloadError('download_identity_failed')
             task['observed_pdf']=evidence
+        if was_complete and evidence:
+            if task['mode']=='local':
+                if Path(evidence['path']).parent==Path(task['destination']).resolve():
+                    task.pop('delivery_missing',None)
+            else:
+                self._binding(task)
+                if self.bridge.verify_receipt(task)==evidence['sha256']:
+                    task.pop('delivery_missing',None)
         request=None
         request_html=None
         requests=None
@@ -405,12 +418,14 @@ class LibraryTasks:
             if requests:requests.close()
         task.update(last_checked_at=now,reconcile_next_check=now+RECONCILE_SECONDS)
         task.pop('pending_action',None)
+        if task.get('delivery_missing'):
+            task['pending_action']='download_filesystem_error'
         recoverable_acceptance=(RETRYABLE|LOGIN_ERRORS|{'zotero_import_pending',
             'request_acceptance_file_changed','invalid_download_directory'})
         if (task.get('acceptance')=='review' and task.get('acceptance_reason') in recoverable_acceptance
                 and evidence and task.get('source_file_id') and task.get('source_sha256')==evidence['sha256']
                 and not task.get('write_uncertain') and request):
-            if task['mode']=='zotero':
+            if task['mode']=='zotero' and not (was_complete and not task.get('delivery_missing')):
                 self._binding(task);self.bridge.verify_receipt(task)
             task.update(acceptance='pending',acceptance_reason='',acceptance_next_check=now)
         if evidence and task['mode']=='local' and Path(evidence['path']).parent==Path(task['destination']).resolve():
@@ -485,6 +500,7 @@ class LibraryTasks:
     @staticmethod
     def needs_acceptance(task):
         return (task['state'] == 'complete'
+                and not task.get('delivery_missing')
                 and task.get('request_id')
                 and (task.get('mode')=='local' and task.get('source_file_id')
                      or task.get('mode')=='zotero' and task.get('attachment_key'))
@@ -575,6 +591,8 @@ class LibraryTasks:
     def category(cls, task):
         state = task['state']
         if state == 'complete':
+            if task.get('delivery_missing'):
+                return 'review'
             if task.get('acceptance_reason') == 'request_acceptance_stopped':
                 return 'stopped'
             if task.get('acceptance') == 'review':
@@ -626,7 +644,7 @@ class LibraryTasks:
         from app_presentation import library_task_label
         keys=('id','doi','state','reason','title','item_key','request_id','next_check','reserved',
               'site_status','site_badge','acceptance','acceptance_reason','metadata_reason','failure_stage',
-              'path','mode','collection','destination','pending_action','last_checked_at','last_activity_at',
+              'path','mode','collection','destination','delivery_missing','pending_action','last_checked_at','last_activity_at',
               'last_attempt_at','attempt_version','last_error','archived_at','automation_paused','history')
         result={k:row[k] for k in keys if k in row}
         reason=row.get('pending_action') or row.get('acceptance_reason') or row.get('reason','')

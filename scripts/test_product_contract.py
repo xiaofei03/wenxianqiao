@@ -113,6 +113,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(library_task_label(dict(state='waiting',site_status='answered')),'已有应助，等待下载链接')
         self.assertEqual(library_task_label(dict(state='complete',mode='local',acceptance='pending')),'已保存，待采纳')
         self.assertEqual(library_task_label(dict(state='review',pending_action='checking')),'正在核对')
+        self.assertEqual(library_task_label(dict(state='complete',delivery_missing=True)),'全文需恢复')
 
 
 if __name__ == '__main__':

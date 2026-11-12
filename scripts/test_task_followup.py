@@ -212,6 +212,41 @@ class FollowupTests(unittest.TestCase):
         self.assertFalse(self.q.needs_acceptance(self.job()))
         self.assertFalse(any(fields for _,fields in self.site.calls))
 
+    def test_missing_completed_local_delivery_returns_to_current_without_reposting(self):
+        task=self.seed('complete');task.update(mode='local',paid=False,destination=str(self.root/'missing'),
+                                             path=str(self.root/'missing'/'saved.pdf'))
+        self.q.store.save(task);self.observe(task,True)
+        result=self.job()
+        self.assertEqual(result['state'],'complete')
+        self.assertEqual(self.q.category(result),'review');self.assertTrue(self.q.current(result))
+        self.assertFalse(self.q.needs_acceptance(result))
+        self.assertEqual(result['pending_action'],'download_filesystem_error')
+        self.assertTrue(self.q.list_tasks('owner1','current')[0]['delivery_missing'])
+        self.assertEqual(self.site.calls,[])
+
+    def test_exact_local_delivery_restoration_clears_missing_marker(self):
+        destination=self.root/'saved';destination.mkdir()
+        path=destination/'paper.pdf'
+        task=self.seed('complete');task.update(mode='local',paid=False,destination=str(destination),
+                                             path=str(path),delivery_missing=True)
+        make_pdf(path);task['source_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+        self.q.store.save(task);self.observe(task,True)
+        self.assertNotIn('delivery_missing',self.job())
+        self.assertEqual(self.q.category(self.job()),'complete')
+        self.assertFalse(self.q.current(self.job()))
+        self.assertEqual(self.site.calls,[])
+
+    def test_closed_original_with_missing_delivery_is_visible_without_new_post(self):
+        task=self.seed('complete');task.update(mode='local',destination=str(self.root/'missing'),
+                         path=str(self.root/'missing'/'paper.pdf'),request_id='REQ123',acceptance='confirmed')
+        self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting')
+        self.site.html=detail(files=False,waiting=False).replace('>status<','>已关闭<')
+        self.observe(task,True)
+        for _ in range(3):self.tick(600)
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertTrue(self.q.current(self.job()));self.assertTrue(self.job()['delivery_missing'])
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
 
 class IndexTests(unittest.TestCase):
     def test_signed_in_wrong_page_is_not_empty_history(self):

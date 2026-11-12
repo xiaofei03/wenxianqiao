@@ -10,6 +10,8 @@ DETAIL_ONLY = {'site_request','site_response'}
 
 def library_task_label(task):
     """Specific progress is not the broad filter category (e.g. complete)."""
+    if task.get('delivery_missing'):
+        return '全文需恢复'
     if task.get('pending_action') == 'checking':
         return '正在核对'
     if task.get('state') == 'complete':
