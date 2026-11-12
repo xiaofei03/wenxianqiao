@@ -156,12 +156,14 @@ class DesktopWorker:
                 library_mcp.validate_tool(name, args)
                 if name == 'status':
                     result = dict(logged_in=bool(self.site), account=self.owner,
-                                  request_settings=self.mcp_request_settings, budget_scope='per_submission_batch')
+                                  request_settings=self.mcp_request_settings, budget_scope='per_submission_batch',
+                                  supported_destinations=['local','zotero'], zotero_requires_extension=True)
                 elif name == 'list_collections':
                     info = zotero_bridge.Client().probe()
                     result = dict(collections=info['targets'], version=info['version'])
                 elif name == 'list_tasks':
-                    result = dict(tasks=[{k:r[k] for k in ('id','doi','state','reason','title','item_key','request_id','next_check','reserved') if k in r}
+                    result = dict(tasks=[{k:r[k] for k in ('id','doi','state','reason','title','item_key','request_id','next_check','reserved',
+                                                        'mode','destination','collection','path') if k in r}
                                         for r in self.library_engine().store.rows(self.owner or 'local')][-1000:])
                 elif name == 'cancel_task':
                     self.library_engine().cancel(args['task_id'], self.owner)
@@ -222,6 +224,15 @@ class DesktopWorker:
     def mcp_submission(self, args):
         if not self.mcp_request_settings:
             raise personal_download.DownloadError('request_settings_required')
+        try:
+            destination = library_mcp.submission_destination(args)
+        except ValueError as exc:
+            raise personal_download.DownloadError(str(exc)) from None
+        if destination['destination_mode'] == 'local':
+            folder = Path(destination['destination'])
+            if not folder.is_absolute() or not folder.is_dir() or not os.access(folder, os.W_OK):
+                raise personal_download.DownloadError('invalid_download_directory')
+            destination['destination'] = str(folder.resolve())
         settings=dict(self.mcp_request_settings)
         paid=args.get('enable_request',settings['enable_request'])
         if paid and not settings['enable_request']:
@@ -232,8 +243,7 @@ class DesktopWorker:
                 if args[key] > settings[key]:
                     raise personal_download.DownloadError('request_settings_exceeded')
                 settings[key]=args[key]
-        settings.update(dois=args['dois'], enable_request=paid, destination_mode='zotero',
-                        zotero_collection=args['collection'])
+        settings.update(dois=args['dois'], enable_request=paid, **destination)
         request_download.options(settings)
         return settings
 

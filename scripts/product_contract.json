@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "release": {
-    "product_version": "0.5.4",
-    "engine_version": "0.3.3",
+    "product_version": "0.5.5",
+    "engine_version": "0.3.4",
     "protocol_version": 1,
-    "build": 61
+    "build": 62
   },
   "invitation": {
     "required": true,
@@ -330,6 +330,8 @@
     "upload_host_not_approved": "上传地址未获准，未发送文件。",
     "invalid_doi": "请输入有效 DOI 或 doi.org 链接。",
     "invalid_download_directory": "保存目录不可用，请重新选择文件夹。",
+    "invalid_destination_mode": "请选择保存到本地文件夹或 Zotero 分类，只填写对应的目标信息。",
+    "request_browser_download_required": "该文件要求通过科研通官网在浏览器中下载，请打开原求助页面处理。",
     "request_form_changed": "求助表单无法核实，尚未发帖。",
     "request_metadata_failed": "论文身份无法核实，尚未发帖。",
     "request_insufficient_points": "积分不足，尚未发帖。",

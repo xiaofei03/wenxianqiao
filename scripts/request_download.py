@@ -10,6 +10,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from urllib import request, error
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode, urlunsplit
 
@@ -109,6 +110,30 @@ def config_from_page(html, file_id):
         return config
     except (AttributeError, KeyError, ValueError, TypeError):
         raise pd.DownloadError('request_download_schema_changed') from None
+
+
+def download_page_text(html):
+    """Read the displayed contract, excluding script/style fallback strings."""
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', bot.Page(html).root.text()))
+
+
+def browser_only_download_page(html):
+    text = download_page_text(html)
+    return ('所有文件均已加密' in text and '必须通过科研通官网下载' in text)
+
+
+def known_fast_download_price(html):
+    """Accept only the two observed 2-point contracts, never infer free use."""
+    text = download_page_text(html)
+    charges = re.findall(r'高速下载扣([0-9]+)积分', text)
+    if not charges or any(int(value) != 2 for value in charges):
+        return False
+    legacy = ('单个文件高速下载扣2积分' in text
+              and '同一文件后续高速下载不重复扣分' in text)
+    current = re.search(
+        r'用户积分<500,高速下载扣2积分,同一文件不重复扣分;'
+        r'用户积分(?:≥|>=)500,免积分', text)
+    return bool(legacy or current)
 
 
 def download_url(data, config, channel):
@@ -436,13 +461,17 @@ class Requests:
             raise pd.DownloadError('request_download_schema_changed')
         file_id = ids[0]
         html = self.site.call(path)
+        if browser_only_download_page(html):
+            # Do not request a potentially paid token for a contract that now
+            # explicitly requires the official browser download path.
+            raise pd.DownloadError('request_browser_download_required')
         config = config_from_page(html, file_id)
         channel = 'highspeed' if settings['fast'] else 'normal'
         old = job['files'].get(file_id, {})
         # Reserve the maximum possible 2 points, including free >=500 accounts.
         # Preserve across resume; do not report the reservation as actual spending.
         if channel == 'highspeed' and not old.get('fast_reserved'):
-            if '单个文件高速下载扣 2 积分' not in html or '同一文件后续高速下载不重复扣分' not in html:
+            if not known_fast_download_price(html):
                 raise pd.DownloadError('request_fast_price_changed')
             if job['reserved'] + 2 > settings['cap']:
                 raise pd.DownloadError('request_budget_exceeded')

@@ -11,6 +11,102 @@ from personal_download import DownloadError
 
 
 class MCPTests(unittest.TestCase):
+    def test_destination_contract_accepts_both_modes_and_legacy_collection(self):
+        for args in (
+                dict(dois=['10.1234/a'],collection='KEY'),
+                dict(dois=['10.1234/a'],destination_mode='zotero',collection='KEY'),
+                dict(dois=['10.1234/a'],destination_mode='local',destination='/chosen/folder')):
+            mcp.validate_tool('submit_dois',args)
+        tool=next(t for t in mcp.TOOLS if t['name']=='submit_dois')
+        self.assertEqual(tool['inputSchema']['properties']['destination_mode']['enum'],['local','zotero'])
+
+    def test_destination_contract_rejects_missing_or_mixed_targets_before_dispatch(self):
+        base=dict(dois=['10.1234/a'])
+        callback=Mock()
+        for updates in ({}, {'destination':'/folder'},
+                        {'destination_mode':'cloud','destination':'/folder'},
+                        {'destination_mode':'local'},
+                        {'destination_mode':'local','destination':''},
+                        {'destination_mode':'local','destination':'/folder','collection':''},
+                        {'destination_mode':'zotero'},
+                        {'destination_mode':'zotero','collection':'   '},
+                        {'collection':'KEY','destination':'/folder'},
+                        {'destination_mode':'zotero','collection':'KEY','destination':'/folder'}):
+            with self.subTest(updates=updates):
+                reply=mcp.rpc(dict(jsonrpc='2.0',id=1,method='tools/call',
+                                   params=dict(name='submit_dois',arguments=dict(base,**updates))),callback)
+                self.assertTrue(reply['result']['isError'])
+        callback.assert_not_called()
+
+    def test_worker_preserves_selected_destination_and_rejects_invalid_local_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=120,batch_cap=200,
+                                        wait_minutes=5,fast=False,auto_reward=True)
+            folder=Path(tmp)/'papers space \u6587\u732e'; folder.mkdir()
+            args=dict(dois=['10.1234/a'],destination_mode='local',destination=str(folder),enable_request=False)
+            actual=w.mcp_submission(args)
+            self.assertEqual(actual['destination'],str(folder.resolve()))
+            self.assertEqual(actual['destination_mode'],'local')
+            self.assertNotIn('zotero_collection',actual)
+            self.assertFalse(actual['enable_request'])
+            self.assertEqual(actual['batch_cap'],200)
+            for path in ('relative/folder',str(folder/'missing'),str(folder/'paper.pdf')):
+                if path.endswith('paper.pdf'): Path(path).write_text('not a directory')
+                with self.subTest(path=path), self.assertRaisesRegex(DownloadError,'invalid_download_directory'):
+                    w.mcp_submission(dict(args,destination=path))
+            with patch('desktop_worker.os.access',return_value=False):
+                with self.assertRaisesRegex(DownloadError,'invalid_download_directory'):
+                    w.mcp_submission(args)
+            self.assertFalse((folder/'missing').exists())
+            for updates in ({'point_cap':121},{'batch_cap':201},{'reward':11}):
+                with self.assertRaisesRegex(DownloadError,'request_settings_exceeded'):
+                    w.mcp_submission(dict(args,**updates))
+            w.mcp_request_settings['enable_request']=False
+            with self.assertRaisesRegex(DownloadError,'request_paid_disabled'):
+                w.mcp_submission(dict(args,enable_request=True))
+
+    def test_explicit_and_legacy_zotero_commands_are_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.mcp_request_settings=dict(enable_request=True,reward=10,point_cap=120,batch_cap=200,
+                                        wait_minutes=5,fast=False,auto_reward=True)
+            args=dict(dois=['10.1234/a'],collection='KEY')
+            self.assertEqual(w.mcp_submission(args),w.mcp_submission(dict(args,destination_mode='zotero')))
+            self.assertEqual(w.mcp_submission(args)['zotero_collection'],'KEY')
+            self.assertNotIn('destination',w.mcp_submission(args))
+
+    def test_status_reports_available_modes_without_claiming_extension_ready(self):
+        import queue
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.invitation_check=Mock(return_value=True); w.mcp_enabled=True
+            response=queue.Queue()
+            w.controls.put(dict(action='mcp_call',command=dict(name='status',arguments={}),response=response))
+            w.service_controls()
+            actual=response.get()
+            self.assertEqual(actual['supported_destinations'],['local','zotero'])
+            self.assertTrue(actual['zotero_requires_extension'])
+            self.assertNotIn('zotero_ready',actual)
+
+    def test_list_tasks_reads_back_destination_and_actual_saved_path(self):
+        import queue
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.invitation_check=Mock(return_value=True); w.mcp_enabled=True; w.owner='owner'
+            row=dict(id='TASK',doi='10.1234/a',state='complete',mode='local',destination=tmp,
+                     collection='',path=str(Path(tmp)/'verified.pdf'),private_receipt='not exposed')
+            w.library_engine=Mock()
+            w.library_engine.return_value.store.rows.return_value=[row]
+            response=queue.Queue()
+            w.controls.put(dict(action='mcp_call',command=dict(name='list_tasks',arguments={}),response=response))
+            w.service_controls()
+            actual=response.get()['tasks'][0]
+            self.assertEqual(actual['mode'],'local')
+            self.assertEqual(actual['destination'],tmp)
+            self.assertEqual(actual['path'],row['path'])
+            self.assertNotIn('private_receipt',actual)
+
     def test_paper_hard_cap_applies_to_mcp_and_preserves_batch_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             w=DesktopWorker(tmp,emit=lambda _:None)

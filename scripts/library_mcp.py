@@ -21,14 +21,17 @@ def schema(properties=None, required=None):
 
 
 TOOLS = [
-    dict(name='status', description='Read app connection/login state and shared request-workbench settings. Budget applies to each submitted batch, not an AI currency. Does not expose credentials.', inputSchema=schema()),
+    dict(name='status', description='Read app connection/login state, shared request-workbench settings and supported save destinations. Budget applies to each submitted batch, not an AI currency. Does not expose credentials.', inputSchema=schema()),
     dict(name='list_collections', description='List personal Zotero collections with unique keys and hierarchical names.', inputSchema=schema()),
     dict(name='list_tasks', description='Read pending and recent literature tasks for the current account.', inputSchema=schema()),
-    dict(name='submit_dois', description='Queue 1–30 DOIs to a Zotero collection (app queue limit, not website bulk posting). Uses the current request-workbench reward, per-paper/batch caps, waiting, fast-download and minimum-reward options. Free lookup first. Optional budget arguments may only lower GUI settings. Omitted enable_request follows the GUI; false forces free-only. Caps apply to each submitted batch, including manual submissions, not a lifetime allowance. Metadata after five minutes, late PDF attached to the same item. Returns task IDs, not completed downloads. Batch paid requests require >1000 current points.',
+    dict(name='submit_dois', description='Queue 1–30 DOIs to a chosen destination (app queue limit, not website bulk posting). Set destination_mode=local with destination as an existing writable absolute folder, or destination_mode=zotero with collection as a Zotero collection key. Do not combine destination and collection. Legacy collection-only calls still select Zotero. Local saving does not need Zotero or its extension; Zotero saving requires its dedicated extension. Uses the current request-workbench reward, per-paper/batch caps, waiting, fast-download and minimum-reward options. Free lookup first. Optional budget arguments may only lower GUI settings. Omitted enable_request follows the GUI; false forces free-only. Caps apply to each submitted batch, not a lifetime allowance. Returns task IDs, not completed downloads. Batch paid requests require >1000 current points.',
          inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=30),
-            collection=dict(type='string'), enable_request=dict(type='boolean'),
+            destination_mode=dict(type='string', enum=['local','zotero']),
+            destination=dict(type='string', description='Existing writable absolute folder; local mode only.'),
+            collection=dict(type='string', description='Zotero collection key; zotero mode only. Requires the dedicated extension.'),
+            enable_request=dict(type='boolean'),
             reward=dict(type='integer', minimum=10, maximum=10000), point_cap=dict(type='integer', minimum=10, maximum=10000),
-            batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois','collection'])),
+            batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois'])),
     dict(name='cancel_task', description='Stop local follow-up for a task. Does NOT remove Zotero items, withdraw website posts, or refund points.',
          inputSchema=schema(dict(task_id=dict(type='string')), ['task_id']))
 ]
@@ -36,6 +39,32 @@ for tool in TOOLS:
     readonly = tool['name'] in ('status', 'list_tasks', 'list_collections')
     tool['annotations'] = dict(readOnlyHint=readonly, destructiveHint=False,
                                idempotentHint=True, openWorldHint=True)
+
+
+def submission_destination(arguments):
+    """Resolve only an explicit target, with legacy collection calls retained.
+
+    This checks the argument contract, not the filesystem or Zotero. The worker
+    validates the selected destination before admitting a job.
+    """
+    mode = arguments.get('destination_mode')
+    if 'destination_mode' not in arguments and 'collection' in arguments:
+        mode = 'zotero'
+    if mode not in ('local', 'zotero'):
+        raise ValueError('invalid_destination_mode')
+    if mode == 'local':
+        if 'collection' in arguments:
+            raise ValueError('invalid_destination_mode')
+        folder = arguments.get('destination')
+        if not isinstance(folder, str) or not folder.strip():
+            raise ValueError('invalid_download_directory')
+        return dict(destination_mode='local', destination=folder)
+    if 'destination' in arguments:
+        raise ValueError('invalid_destination_mode')
+    collection = arguments.get('collection')
+    if not isinstance(collection, str) or not collection.strip():
+        raise ValueError('zotero_collection_required')
+    return dict(destination_mode='zotero', zotero_collection=collection)
 
 
 def validate_tool(name, arguments):
@@ -50,12 +79,16 @@ def validate_tool(name, arguments):
         types = {'string':str, 'integer':int, 'boolean':bool, 'array':list}
         if type(value) is not types[field['type']]:
             raise ValueError('invalid_arguments')
+        if 'enum' in field and value not in field['enum']:
+            raise ValueError('invalid_arguments')
         if isinstance(value, str) and len(value) > 2048:
             raise ValueError('invalid_arguments')
         if type(value) is int and not field['minimum'] <= value <= field['maximum']:
             raise ValueError('invalid_arguments')
         if isinstance(value, list) and (not 1 <= len(value) <= field['maxItems'] or any(type(v) is not str or len(v) > 512 for v in value)):
             raise ValueError('invalid_arguments')
+    if name == 'submit_dois':
+        submission_destination(arguments)
 
 
 class LocalServer:

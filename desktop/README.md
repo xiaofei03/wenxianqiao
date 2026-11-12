@@ -5,6 +5,47 @@
 
 ## 使用方法
 
+### 后台选择保存位置（0.5.5，构建62）
+
+本机 MCP 的 `submit_dois` 可明确选择保存到已有的本地文件夹，或导入指定 Zotero 分类。
+两端共用相同后台和参数，不需要模拟鼠标点击提交。应用须保持运行并开启 AI 连接；
+收费求助还须保持登录，沿用求助工作台的科研通开关、悬赏、单篇及整批预算。
+软件先检索免费全文，后台调用不能自行提高上限或打开已关闭的收费求助。
+
+以下 JSON 是工具参数，`<真实DOI>` 和路径/分类 key 须替换为用户实际选择的值：
+
+```json
+{
+  "dois": ["<真实DOI>"],
+  "destination_mode": "local",
+  "destination": "/Users/you/Documents/Papers",
+  "enable_request": false
+}
+```
+
+本地模式必须提供已存在且可写的绝对目录；不得同时传 `collection`。
+`enable_request: false` 只检索免费全文；省略该字段才跟随界面的科研通求助开关。
+不会自动创建任意目录、覆盖已有文件或因为缺少 Zotero 扩展而改写目标。
+
+```json
+{
+  "dois": ["<真实DOI>"],
+  "destination_mode": "zotero",
+  "collection": "<Zotero分类key>",
+  "enable_request": false
+}
+```
+
+Zotero 模式必须提供通过 `list_collections` 确认的个人分类 key；不得同时传本地路径。
+此模式仍需文献桥专用 Zotero 扩展，不能把“能列出分类”当作附件导入已就绪。
+旧客户端仅传 `collection`、不传 `destination_mode` 的调用继续按 Zotero 模式处理；
+新调用若没有完整目标或同时填写两种目标，会在入队前拒绝。
+
+提交返回任务 ID，并不代表 PDF 已下载。用 `list_tasks` 核对结果；同 DOI 复用原任务，
+不同目的地冲突时不自动移动文件、不重置原预算，也不静默重新启动历史失败任务。
+遇到登录验证、验证码或明确要求官方浏览器处理的下载页，后台会停止并提示人工处理；
+支持两种保存目标不等于已支持绕过这些限制。该版本为本机候选，不是双端原生正式发布。
+
 ### 请求复用、限流恢复与清晰日志（0.2.26，构建51）
 
 - 保留现有流式并行渠道、每篇两路下载、最快合格文件优先返回。不盲目扩大并发，
@@ -785,7 +826,7 @@ This threshold is an admission gate, not a hard byte quota. User downloads and Z
 managed files are never cleanup targets. Settings are per-session; no auto-import on launch.
 # 0.2.0 待安装测试版：持久任务、批量补缺与本地 MCP
 
-本节优先于后面的旧版本说明。本版只生成独立安装包，不自动替换运行中的旧版本。
+本节保留0.2.0历史说明；当前接口、默认设置和安装情况以前文更新及对应验收记录为准。
 
 ## 求助任务
 
@@ -819,9 +860,9 @@ Zotero 数据库文件。通过本机端口、0600 配对 token 和严格操作�
 
 ## AI 连接
 
-应用“AI 连接（MCP）”默认关闭，只能在 GUI 中开启并设置本次运行的积分授权，
-0 分仅允许免费渠道。付费任务按整批预算保守预占 AI 授权；重试不会自动释放额度。
-退出/换账号撤销新任务授权，已经批准的持久任务仍按原预算恢复。
+应用“AI 连接（MCP）”默认开启，登录后恢复；手动关闭会记住偏好。后台提交沿用
+求助工作台当前授权，不能从接口提高预算。退出/换账号撤销新任务授权，已经批准的
+持久任务仍按原预算恢复。关闭科研通求助或在提交中明确指定免费检索，不会发布收费求助。
 
 仅本机 Unix socket，权限 0600，不开放 TCP、公网、账号/密码或任意命令执行。
 工具：status、list_collections、submit_dois、list_tasks、cancel_task。
@@ -833,8 +874,8 @@ command = "/Users/xiaofei/Applications/文献桥.app/Contents/Resources/engine/h
 args = ["mcp"]
 ```
 
-路径须对应安装后的新版。应用保持运行并开启 AI 连接，选择分类以 key 为准。
-MCP 返回任务 ID 不代表 PDF 已导入，应调用 list_tasks 核对状态。
+路径须对应安装后的新版。应用保持运行并开启 AI 连接；Zotero 分类以 key 为准，
+本地目标使用用户选择的绝对目录。MCP 返回任务 ID 不代表 PDF 已交付，应调用 list_tasks 核对状态。
 **ChatGPT 网页端的公网/OAuth或安全隧道部署不在此包中自动配置**，需另行接入与授权；
 不能把本地 MCP 自检称作 ChatGPT 实际联通测试。
 

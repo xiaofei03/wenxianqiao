@@ -29,6 +29,8 @@ CONFIG = dict(tokenUrl='/file/request-download-token', hashid='FILE12', csrfPara
               csrfToken='PRIVATE', expectedSize=10000, defaultServerId='3',
               allowedNodeHosts=['filehub3.ablesci.com', 'filehub11vip.ablesci.com'])
 DOWNLOAD = '<script>const config = ' + json.dumps(CONFIG) + ';</script>单个文件高速下载扣 2 积分，同一文件后续高速下载不重复扣分'
+CURRENT_PRICE = ('高速通道积分：用户积分＜500，高速下载扣 <b>2</b> 积分，同一文件不重复扣分；'
+                 '用户积分≥500，免积分。')
 CREATE = AUTH + '''<input id="action-url" value="/assist/create"><span id="point-has">671</span>
 <form id="assist-create-form"><input type="hidden" name="_csrf" value="PRIVATE"></form>
 <script>$('#Assist-close_at').val('2026-09-15 10:00:00');</script>'''
@@ -154,6 +156,56 @@ class RequestTests(unittest.TestCase):
         self.acquire()
         self.assertFalse(any(path == '/assist/create' for path, _ in self.site.calls))
         self.assertEqual(self.store.load(DOI)['reserved'], 2)
+
+    def with_download_page(self, html):
+        original = self.site.call
+        self.site.call = Mock(side_effect=lambda path, fields=None:
+                              html if path == '/assist/download?id=FILE12'
+                              else original(path, fields))
+
+    def test_current_price_contract_still_reserves_two_and_reuses_reservation(self):
+        html = '<script>const config = ' + json.dumps(CONFIG) + ';</script>' + CURRENT_PRICE
+        self.with_download_page(html)
+        job = dict(doi=DOI, request_id='REQ123', reserved=10, files={})
+        self.store.receive(self.cache, '/assist/download?id=FILE12', job, META, SETTINGS)
+        self.assertEqual(job['reserved'], 12)  # Free account tiers do not erase the reserve.
+        self.assertEqual(job['files']['FILE12']['fast_reserved'], 2)
+        self.store.receive(self.cache, '/assist/download?id=FILE12', job, META, SETTINGS)
+        self.assertEqual(job['reserved'], 12)
+
+    def test_unknown_or_raised_fast_price_never_reserves_or_requests_token(self):
+        config = '<script>const config = ' + json.dumps(CONFIG) + ';</script>'
+        for price in (CURRENT_PRICE.replace('<b>2</b>', '<b>5</b>'),
+                      CURRENT_PRICE.replace('500', '600'),
+                      '高速通道免费，费用以实际扣除为准',
+                      '单个文件高速下载扣 2 积分，同一文件后续高速下载不重复扣分；高速下载扣5积分'):
+            with self.subTest(price=price):
+                self.site = FakeSite()
+                self.store.site = self.site
+                self.with_download_page(config + price)
+                job = dict(doi=DOI, request_id='REQ123', reserved=10, files={})
+                with self.assertRaisesRegex(pd.DownloadError, 'request_fast_price_changed'):
+                    self.store.receive(self.cache, '/assist/download?id=FILE12', job, META, SETTINGS)
+                self.assertEqual(job['reserved'], 10)
+                self.assertFalse(job['files'])
+                self.assertFalse(any(path == '/file/request-download-token' for path, _ in self.site.calls))
+
+    def test_official_browser_encrypted_page_stops_before_token_or_fast_reserve(self):
+        self.with_download_page(DOWNLOAD + '<p>本站所有文件均已加密，必须通过科研通官网下载，请勿使用迅雷等下载工具。</p>')
+        for fast in (True, False):
+            job = dict(doi=DOI, request_id='REQ123', reserved=10, files={})
+            with self.assertRaisesRegex(pd.DownloadError, 'request_browser_download_required'):
+                self.store.receive(self.cache, '/assist/download?id=FILE12', job, META, dict(SETTINGS, fast=fast))
+            self.assertEqual(job['reserved'], 10)
+            self.assertFalse(job['files'])
+        self.assertFalse(any(path == '/file/request-download-token' for path, _ in self.site.calls))
+        self.fetch.assert_not_called()
+
+    def test_browser_marker_is_specific_and_cannot_be_supplied_only_by_script(self):
+        self.assertFalse(rd.browser_only_download_page('<p>Encryption research files</p>'))
+        self.assertFalse(rd.browser_only_download_page('<p>所有文件均已加密</p>'))
+        self.assertFalse(rd.browser_only_download_page('<script>所有文件均已加密，必须通过科研通官网下载</script>'))
+        self.assertFalse(rd.known_fast_download_price('<script>'+CURRENT_PRICE+'</script>'))
 
     def test_post_timeout_reserves_and_never_reposts_after_restart(self):
         self.site.post_error = True
