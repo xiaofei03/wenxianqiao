@@ -1123,6 +1123,58 @@ struct SidebarColumn: Layout {
     }
 }
 
+// One measured four-column grid is shared by both workbenches. A missing
+// primary action still owns its cell, so later columns never drift sideways.
+struct TaskColumnsLayout: Layout {
+    let identifier:String
+    var header=false
+    static var testFrames:[String:[CGRect]]=[:]
+    static var specification:[String:Any] {
+        (ProductContract.data["layout"] as! [String:Any])["task_columns"] as! [String:Any]
+    }
+    static func number(_ key:String)->CGFloat { CGFloat((specification[key] as! NSNumber).doubleValue) }
+    static func label(_ key:String)->String { specification[key] as! String }
+    static var gap:CGFloat { number("gap") }
+    static var lineLimit:Int { specification["title_line_limit"] as! Int }
+    static func widths(_ total:CGFloat)->[CGFloat] {
+        let fixed=[number("status_width"),number("action_width"),number("details_width")]
+        return [max(0,total-fixed.reduce(0,+)-3*gap)]+fixed
+    }
+    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ())->CGSize {
+        let width=proposal.width ?? 700
+        let sizes=zip(subviews,Self.widths(width)).map { view,cell in
+            view.sizeThatFits(ProposedViewSize(width:cell,height:nil))
+        }
+        return CGSize(width:width,height:max(header ? 28 : Self.number("row_min_height"),
+            (sizes.map(\.height).max() ?? 0)+(header ? 4 : 16)))
+    }
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
+        var x=bounds.minX
+        var frames:[CGRect]=[]
+        for (view,width) in zip(subviews,Self.widths(bounds.width)) {
+            let size=view.sizeThatFits(ProposedViewSize(width:width,height:nil))
+            let frame=CGRect(x:x,y:bounds.midY-size.height/2,width:width,height:size.height)
+            view.place(at:frame.origin,anchor:.topLeading,proposal:ProposedViewSize(width:width,height:size.height))
+            frames.append(frame)
+            x += width+Self.gap
+        }
+        if CommandLine.arguments.contains("--self-test") { Self.testFrames[identifier]=frames }
+    }
+}
+
+struct TaskColumnsHeader:View {
+    let identifier:String
+    var body:some View {
+        TaskColumnsLayout(identifier:identifier,header:true) {
+            Text(TaskColumnsLayout.label("title_label")).frame(maxWidth:.infinity,alignment:.leading)
+            Text(TaskColumnsLayout.label("status_label")).frame(maxWidth:.infinity,alignment:.leading)
+            Text(TaskColumnsLayout.label("action_label")).frame(maxWidth:.infinity,alignment:.leading)
+            Text(TaskColumnsLayout.label("details_label")).frame(maxWidth:.infinity,alignment:.leading)
+        }.font(.system(size:12,weight:.medium)).foregroundStyle(Theme.muted)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var personalModel: AppModel
@@ -1197,20 +1249,28 @@ struct ContentView: View {
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment:.leading,spacing:10) {
+                        LazyVStack(alignment:.leading,spacing:0) {
+                            TaskColumnsHeader(identifier:"help-columns-header")
+                            Divider()
                             ForEach(filteredJobs) { job in
-                                HStack(spacing:14) {
+                                TaskColumnsLayout(identifier:"help-columns-"+job.id) {
                                     Text(job.title.isEmpty ? job.id : job.title).font(.callout.weight(.semibold))
-                                        .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading).help(job.title)
+                                        .lineLimit(TaskColumnsLayout.lineLimit).frame(maxWidth:.infinity,alignment:.leading).help(job.title)
                                     Text(job.state == "ready" ? "待上传" : stateLabel(job.state)).font(.callout)
-                                        .frame(maxWidth:150,alignment:.trailing)
-                                    if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
-                                        Button(workspaceLabel("upload_reconcile","核对上传结果")) { model.reconcile(requestID:job.id) }.disabled(!model.canReconcile)
-                                    } else if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") {
-                                        Link("查看求助",destination:url)
+                                        .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading)
+                                    Group {
+                                        if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
+                                            Button { model.reconcile(requestID:job.id) } label: {
+                                                Text(workspaceLabel("upload_reconcile","核对上传结果")).frame(maxWidth:.infinity)
+                                            }.disabled(!model.canReconcile)
+                                        } else if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") {
+                                            Link("查看求助",destination:url)
+                                        } else { Color.clear.frame(height:1) }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                    Button { selectedHelpJob=job } label: {
+                                        Text(workspaceLabel("task_details","查看详情")).frame(maxWidth:.infinity)
                                     }
-                                    Button(workspaceLabel("task_details","查看详情")) { selectedHelpJob=job }
-                                }.padding(.vertical,8)
+                                }.accessibilityIdentifier("help-columns-"+job.id)
                                 Divider()
                             }
                         }.padding(.horizontal,24)
@@ -2210,18 +2270,26 @@ struct LibraryQueueView: View {
             if model.libraryJobs.isEmpty { Text(model.libraryFilter == "history" ? "暂无历史记录" : "当前没有待办").foregroundStyle(Theme.muted) }
             else {
                 ScrollView {
-                    VStack(alignment:.leading,spacing:10) {
+                    VStack(alignment:.leading,spacing:0) {
+                        TaskColumnsHeader(identifier:"library-columns-header")
+                        Divider()
                         ForEach(model.libraryJobs.map{LibraryRowIdentity(data:$0)}) { row in
                             let job=row.data
-                            HStack(alignment:.center,spacing:14) {
+                            TaskColumnsLayout(identifier:"library-columns-"+row.id) {
                                 Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.weight(.semibold))
-                                    .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading).help(job["title"] as? String ?? "")
-                                Text(TaskCardPresentation.status(job)).font(.callout).frame(maxWidth:150,alignment:.trailing)
-                                if !["none","details"].contains(job["next_action"] as? String ?? "reconcile") {
-                                    Button(job["action_label"] as? String ?? workspaceLabel("reconcile_now","立即核对")) { primary(job) }
-                                }
-                                Button(workspaceLabel("task_details","查看详情")) { selectedTask=row }.accessibilityIdentifier("task-details-"+row.id)
-                            }.padding(.vertical,8)
+                                    .lineLimit(TaskColumnsLayout.lineLimit).frame(maxWidth:.infinity,alignment:.leading).help(job["title"] as? String ?? "")
+                                Text(TaskCardPresentation.status(job)).font(.callout).lineLimit(2).frame(maxWidth:.infinity,alignment:.leading)
+                                Group {
+                                    if !["none","details"].contains(job["next_action"] as? String ?? "reconcile") {
+                                        Button { primary(job) } label: {
+                                            Text(job["action_label"] as? String ?? workspaceLabel("reconcile_now","立即核对")).frame(maxWidth:.infinity)
+                                        }
+                                    } else { Color.clear.frame(height:1) }
+                                }.frame(maxWidth:.infinity,alignment:.leading)
+                                Button { selectedTask=row } label: {
+                                    Text(workspaceLabel("task_details","查看详情")).frame(maxWidth:.infinity)
+                                }.accessibilityIdentifier("task-details-"+row.id)
+                            }.accessibilityIdentifier("library-columns-"+row.id)
                             Divider()
                         }
                     }
@@ -2905,6 +2973,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let size=scene == "parity-request-compact" ? ProductContract.minimum : ProductContract.standard
                 window.setContentSize(NSSize(width:size[0],height:size[1]))
             }
+            if scene.hasPrefix("columns-") {
+                TaskColumnsLayout.testFrames=[:]
+                model.loggedIn=true; model.account="DEMO"; model.state="ready"; model.currentPoints=1200
+                let size=scene.hasSuffix("compact") ? ProductContract.minimum : ProductContract.standard
+                window.setContentSize(NSSize(width:size[0],height:size[1]))
+                model.showingRequest=scene.contains("library")
+                if model.showingRequest {
+                    personalModel.enableRequest=false; personalModel.destinationMode="local"; personalModel.downloadDOI=""
+                    personalModel.receive(["type":"library_tasks","tasks":[
+                        ["id":"COL1","doi":"10.1234/one","title":"A long research title checking consistent column starts across different states and actions — 长标题检查","state":"review","display_state":"需你处理","next_action":"reconcile","action_label":"立即核对"],
+                        ["id":"COL2","doi":"10.1234/two","title":"Short title","state":"complete","display_state":"已保存，待确认","next_action":"none"],
+                        ["id":"COL3","doi":"10.1234/three","title":"Third research article with a longer title spanning two lines and retaining the same action columns","state":"waiting","display_state":"等待全文","next_action":"open_request","action_label":"打开原帖","request_id":"DEMO3"]]])
+                } else {
+                    model.receive(["type":"snapshot","counts":["uploaded":1],"jobs":[
+                        ["id":"COL1","doi":"10.1234/one","title":"A long research title checking consistent column starts across different states and actions — 长标题检查","state":"upload_quarantined"],
+                        ["id":"COL2","doi":"10.1234/two","title":"Short title","state":"no_verified_pdf"],
+                        ["id":"COL3","doi":"10.1234/three","title":"Third research article with a longer title spanning two lines and retaining the same action columns","state":"uploaded"]]])
+                }
+            }
             if scene.hasPrefix("help-details-") {
                 let updating=scene == "help-details-updated-compact"
                 let unknown=scene == "help-details-unknown-compact" || updating
@@ -2945,6 +3032,28 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             DispatchQueue.main.asyncAfter(deadline:.now()+(stress ? 4 : 1)) { [self] in
+                if scene.hasPrefix("columns-") {
+                    let prefix=scene.contains("library") ? "library-columns-" : "help-columns-"
+                    let expected=[prefix+"header",prefix+"COL1",prefix+"COL2",prefix+"COL3"]
+                    let measured=expected.compactMap { TaskColumnsLayout.testFrames[$0] }
+                    let header=TaskColumnsLayout.testFrames[prefix+"header"] ?? []
+                    checks["task_columns_all_cells_measured"] = measured.count == 4 && measured.allSatisfy { $0.count == 4 }
+                    checks["task_columns_header_and_rows_align"] = header.count == 4 && measured.allSatisfy { row in
+                        row.count == 4 && zip(row,header).allSatisfy { abs($0.minX-$1.minX)<0.5 && abs($0.width-$1.width)<0.5 }
+                    }
+                    checks["task_columns_no_horizontal_overlap"] = measured.count == 4 && measured.allSatisfy { row in
+                        zip(row,row.dropFirst()).allSatisfy { $0.maxX+TaskColumnsLayout.gap <= $1.minX+0.5 }
+                    }
+                    checks["task_columns_title_keeps_usable_width"] = measured.count == 4 && measured.allSatisfy { ($0.first?.width ?? 0)>=150 }
+                    checks["task_columns_fixed_status_actions_details"] = measured.count == 4 && measured.allSatisfy { row in
+                        row.count == 4 && abs(row[1].width-TaskColumnsLayout.number("status_width"))<0.5
+                            && abs(row[2].width-TaskColumnsLayout.number("action_width"))<0.5
+                            && abs(row[3].width-TaskColumnsLayout.number("details_width"))<0.5
+                    }
+                    if scene.contains("library") {
+                        checks["task_columns_missing_primary_keeps_cell"] = TaskColumnsLayout.testFrames["library-columns-COL2"]?.count == 4
+                    }
+                }
                 if scene.hasPrefix("theme-") {
                     let frames=SidebarColumn.testFrames, bounds=SidebarColumn.testBounds
                     checks["sidebar_all_groups_inside"] = frames.count == 10 && frames.allSatisfy { bounds.insetBy(dx:-0.5,dy:-0.5).contains($0) }

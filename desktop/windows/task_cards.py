@@ -1,9 +1,64 @@
 """Bounded, keyed task cards; presentation only, no network or persistence."""
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSize, QRectF
+from PySide6.QtGui import QPainter, QTextLayout, QTextOption
 from PySide6.QtWidgets import (QWidget, QScrollArea, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSizePolicy, QFrame, QApplication)
 from app_presentation import library_task_label, reason_label
-from product_contract import RELEASE, LABELS
+from product_contract import RELEASE, LABELS, CONTRACT
+
+
+COLUMNS = CONTRACT['layout']['task_columns']
+
+
+class TaskTitle(QLabel):
+    """Two visible lines, with the original title kept for access and tooltips."""
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QSize(200, self.fontMetrics().lineSpacing() * COLUMNS['title_line_limit'])
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(self.palette().windowText().color())
+        text_layout = QTextLayout(self.text(), self.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        text_layout.setTextOption(option)
+        text_layout.beginLayout()
+        lines = []
+        for _ in range(COLUMNS['title_line_limit']):
+            line = text_layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(self.width())
+            lines.append(line)
+        text_layout.endLayout()
+        line_height = self.fontMetrics().lineSpacing()
+        top = max(0, (self.height() - line_height * len(lines)) / 2)
+        for index, line in enumerate(lines):
+            text = self.text()[line.textStart():line.textStart()+line.textLength()].rstrip()
+            if index == len(lines)-1:
+                text = self.fontMetrics().elidedText(self.text()[line.textStart():], Qt.ElideRight, self.width())
+            painter.drawText(QRectF(0, top + index*line_height, self.width(), line_height),
+                             Qt.AlignLeft | Qt.AlignVCenter, text)
+
+
+def task_columns_row(title, state, action, details, parent=None):
+    row = QWidget(parent)
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(COLUMNS['gap'])
+    layout.addWidget(title, 1)
+    for widget, key in ((state,'status_width'), (action,'action_width'), (details,'details_width')):
+        widget.setFixedWidth(COLUMNS[key])
+        widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        layout.addWidget(widget, 0, Qt.AlignVCenter)
+    return row
 
 
 def plain_label(text='', muted=False):
@@ -23,24 +78,17 @@ class TaskCard(QFrame):
     def __init__(self, parent=None, mode='request'):
         super().__init__(parent)
         self.setObjectName('taskCard')
+        self.setMinimumHeight(COLUMNS['row_min_height'])
         self.record = None
         self.mode = mode
         self.primary_action = ''
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 12, 0, 12)
         layout.setSpacing(6)
-        header = QHBoxLayout()
-        header.setSpacing(16)
-        self.title = plain_label()
+        self.title = TaskTitle()
         self.title.setObjectName('taskTitle')
         self.state = plain_label()
-        self.state.setAlignment(Qt.AlignRight | Qt.AlignTop)
-        self.state.setMaximumWidth(230)
-        header.addWidget(self.title, 3)
-        header.addWidget(self.state, 1)
-        layout.addLayout(header)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        self.state.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.primary = QPushButton('立即核对')
         self.primary.setObjectName('taskAction')
         self.primary.clicked.connect(lambda:self.action.emit(self.primary_action,str(self.record.get('id',''))))
@@ -48,10 +96,13 @@ class TaskCard(QFrame):
         self.details_toggle.setObjectName('taskLink')
         self.details_toggle.setCheckable(True)
         self.details_toggle.toggled.connect(self.toggle_details)
-        actions.addWidget(self.primary)
-        actions.addWidget(self.details_toggle)
-        actions.addStretch()
-        layout.addLayout(actions)
+        self.action_cell = QWidget()
+        action_layout = QVBoxLayout(self.action_cell)
+        action_layout.setContentsMargins(0, 0, 0, 0)
+        action_layout.addWidget(self.primary)
+        self.summary = task_columns_row(self.title, self.state, self.action_cell, self.details_toggle)
+        self.summary.setMinimumHeight(max(0, COLUMNS['row_min_height']-24))
+        layout.addWidget(self.summary)
         self.details = QWidget()
         details_layout = QVBoxLayout(self.details)
         details_layout.setContentsMargins(0,4,0,0)
@@ -102,7 +153,9 @@ class TaskCard(QFrame):
         title = str(record.get('title') or record.get('doi') or '')
         self.title.setText(title)
         self.title.setToolTip(title)
+        self.title.setAccessibleName(title)
         self.state.setText(record.get('display_state') or library_task_label(record))
+        self.state.setToolTip(self.state.text())
         self.doi.setText(str(record.get('doi') or ''))
         notes = []
         acceptance = record.get('acceptance')
@@ -187,6 +240,12 @@ class TaskCards(QScrollArea):
         self.column = QVBoxLayout(self.content)
         self.column.setContentsMargins(0, 0, 4, 0)
         self.column.setSpacing(0)
+        self.header_labels = [plain_label(COLUMNS[key], muted=True)
+                              for key in ('title_label','status_label','action_label','details_label')]
+        self.header = task_columns_row(*self.header_labels)
+        self.header.setContentsMargins(0, 6, 0, 8)
+        self.column.addWidget(self.header)
+        self.header.hide()
         self.empty = plain_label('当前没有待办', muted=True)
         self.column.addWidget(self.empty)
         self.column.addStretch()
@@ -215,11 +274,12 @@ class TaskCards(QScrollArea):
                     card = self.cards[key] = TaskCard(mode=self.mode)
                     card.action.connect(self.action)
                 card = self.cards[key]
-                if self.column.indexOf(card) != index + 1:
-                    self.column.insertWidget(index + 1, card)
+                if self.column.indexOf(card) != index + 2:
+                    self.column.insertWidget(index + 2, card)
                 card.update_record(record)
             self.empty.setText('没有符合条件的记录' if self.filtered else '当前没有待办')
             self.empty.setVisible(not rows)
+            self.header.setVisible(bool(rows))
         finally:
             self.setUpdatesEnabled(True)
 

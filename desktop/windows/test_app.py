@@ -794,6 +794,46 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.window.task_list.horizontalScrollBar().maximum(),0)
         self.assertEqual(card.title.toolTip(),card.record['title'])
 
+    def test_task_lists_keep_four_columns_aligned_for_mixed_actions_and_long_titles(self):
+        columns=CONTRACT['layout']['task_columns']
+        rows=[dict(id='long', title='A long paper title with 中文 and versions ' * 25,
+                   state='upload_quarantined', next_action='reconcile', action_label='核对上传结果'),
+              dict(id='none', title='Short title', state='complete',next_action='details'),
+              dict(id='request', title='Another title',state='skip_closed',request_id='REQ123',
+                   next_action='open_request', action_label='查看求助')]
+        for page, table in ((0,self.window.help_table),(1,self.window.task_list)):
+            self.window.navigate(page)
+            table.replace(rows)
+            for size in (CONTRACT['minimum_client_size'],CONTRACT['standard_client_size']):
+                self.window.resize(*size)
+                QT.processEvents()
+                self.assertTrue(table.header.isVisible())
+                self.assertEqual([label.text() for label in table.header_labels],
+                                 [columns[key] for key in ('title_label','status_label','action_label','details_label')])
+                expected=[label.mapTo(table.content,label.rect().topLeft()).x() for label in table.header_labels]
+                for card in table.cards.values():
+                    cells=(card.title,card.state,card.action_cell,card.details_toggle)
+                    actual=[cell.mapTo(table.content,cell.rect().topLeft()).x() for cell in cells]
+                    self.assertEqual(actual,expected)
+                    self.assertEqual([cell.width() for cell in cells[1:]],
+                                     [columns[key] for key in ('status_width','action_width','details_width')])
+                    for cell in cells:
+                        rect=QRect(cell.mapTo(card,cell.rect().topLeft()),cell.size())
+                        self.assertTrue(card.rect().contains(rect), (page,size,rect,card.rect()))
+                    self.assertLessEqual(card.title.height(),card.title.fontMetrics().lineSpacing()*columns['title_line_limit'])
+                self.assertEqual(table.horizontalScrollBar().maximum(),0)
+                card=table.cards['none']
+                if page == 1:
+                    self.assertTrue(card.primary.isHidden())
+                card.details_toggle.click()
+                QT.processEvents()
+                self.assertTrue(card.details.isVisible())
+                header_x=table.header_labels[-1].mapTo(table.content,table.header_labels[-1].rect().topLeft()).x()
+                self.assertEqual(card.details_toggle.mapTo(table.content,card.details_toggle.rect().topLeft()).x(),header_x)
+                card.details_toggle.setFocus()
+                self.assertTrue(card.details_toggle.hasFocus())
+                card.details_toggle.click()
+
     def test_current_history_pause_archive_and_restore_use_shared_actions(self):
         self.assertEqual(self.window.filters.currentData(),'current')
         self.window.select_task_view('history')

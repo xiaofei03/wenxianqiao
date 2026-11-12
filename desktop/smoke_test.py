@@ -10,11 +10,22 @@ import subprocess
 import threading
 import time
 
+DEFAULT_SCENES = ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','invitation','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
+                  'theme-light','theme-dark','theme-login-compact','theme-pending-compact','theme-tall-light','theme-tall-dark','theme-celebration-light','theme-celebration-dark',
+                  'help-details-unknown-compact','help-details-uploaded-compact','help-details-pending-compact','help-details-accepted-compact',
+                  'help-details-updated-compact')
+COLUMN_SCENES = ('columns-help','columns-help-compact','columns-library','columns-library-compact')
+
 parser=argparse.ArgumentParser()
 parser.add_argument('app',type=Path)
 parser.add_argument('--output',required=True,type=Path)
 parser.add_argument('--offscreen-window',action='store_true')
+parser.add_argument('--scenes',help='Comma-separated focused UI scenes; omitted runs the full existing scene matrix')
 args=parser.parse_args()
+scenes = DEFAULT_SCENES if args.scenes is None else tuple(dict.fromkeys(value.strip() for value in args.scenes.split(',') if value.strip()))
+unknown = set(scenes) - set(DEFAULT_SCENES + COLUMN_SCENES)
+if not scenes or unknown:
+    parser.error('Select known scenes: '+', '.join(DEFAULT_SCENES + COLUMN_SCENES))
 args.output.mkdir(parents=True,exist_ok=True)
 engine=args.app/'Contents/Resources/engine/helper-engine'
 ui=args.app/'Contents/MacOS/AbleSciHelper'
@@ -22,7 +33,8 @@ ui=args.app/'Contents/MacOS/AbleSciHelper'
 env={key:os.environ[key] for key in ('HOME','TMPDIR','USER','LOGNAME') if key in os.environ}
 env['PATH']='/usr/bin:/bin:/usr/sbin:/sbin'
 env['LANG']='en_US.UTF-8'
-report={'engine':[],'ui':[],'live_uploads':0,'browser_used':False}
+report={'engine':[],'ui':[],'live_uploads':0,'browser_used':False,
+        'ui_matrix':'full' if args.scenes is None else 'focused','selected_scenes':list(scenes)}
 
 # Packaged protocol checks must stay unlicensed and offline. Authorized PDF
 # acquisition is exercised separately with an activated test installation.
@@ -71,10 +83,7 @@ for index in range(10):
             p.terminate();p.wait(timeout=8)
         thread.join(timeout=2)
 
-for scene in ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','invitation','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
-              'theme-light','theme-dark','theme-login-compact','theme-pending-compact','theme-tall-light','theme-tall-dark','theme-celebration-light','theme-celebration-dark',
-              'help-details-unknown-compact','help-details-uploaded-compact','help-details-pending-compact','help-details-accepted-compact',
-              'help-details-updated-compact'):
+for scene in scenes:
     folder=args.output/scene
     folder.mkdir(exist_ok=True)
     started=time.monotonic()

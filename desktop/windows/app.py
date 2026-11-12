@@ -666,7 +666,7 @@ class Window(QMainWindow):
         search = QLineEdit()
         search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
         layout.addWidget(search)
-        self.help_model = Records([('title','论文'),('state','处理状态'),('action','主要操作')])
+        self.help_model = Records([('title','文献标题'),('state','当前状态'),('action','主要操作'),('details','详情')])
         self.help_table = TaskCards(mode='help')
         self.help_search = search
         search.textChanged.connect(self.refresh_help_cards)

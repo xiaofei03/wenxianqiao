@@ -42,7 +42,7 @@ class ContractTests(unittest.TestCase):
     def test_sidebar_modes_and_help_columns_match_shared_spec(self):
         self.assertEqual(CONTRACT['layout']['appearance_modes'],['system','light','dark'])
         self.assertEqual(CONTRACT['layout']['sidebar_spacing'],'distribute_surplus_between_groups')
-        self.assertEqual(CONTRACT['layout']['help_table_columns'],['title','state','action'])
+        self.assertEqual(CONTRACT['layout']['help_table_columns'],['title','state','action','details'])
         self.assertEqual(CONTRACT['layout']['task_view_default'],'current')
         self.assertEqual(CONTRACT['layout']['task_details'],'disclosure')
         self.assertTrue(DEFAULTS['background_on_close'])
@@ -55,6 +55,17 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn('.environment(\\.colorScheme,.dark)',mac)
         # Personal import/acceptance is a separate feature, deliberately retained.
         self.assertIn('tracking_acceptance',mac)
+
+    def test_task_columns_fit_compact_workbench_without_losing_title(self):
+        columns=CONTRACT['layout']['task_columns']
+        self.assertEqual([columns[key+'_label'] for key in ('title','status','action','details')],
+                         ['文献标题','当前状态','主要操作','详情'])
+        fixed=sum(columns[key+'_width'] for key in ('status','action','details'))+3*columns['gap']
+        # Minimum window minus the default sidebar, resize handle and page padding.
+        title_width=CONTRACT['minimum_client_size'][0]-268-6-48-fixed
+        self.assertGreaterEqual(title_width,300)
+        self.assertGreaterEqual(columns['action_width'],13*7+32)
+        self.assertGreaterEqual(columns['row_min_height'],columns['title_line_limit']*18+16)
 
     def test_action_text_is_readable_on_warm_surfaces_in_both_themes(self):
         def luminance(hex_color):

@@ -30,8 +30,21 @@
     "help_table_columns": [
       "title",
       "state",
-      "action"
+      "action",
+      "details"
     ],
+    "task_columns": {
+      "title_label": "文献标题",
+      "status_label": "当前状态",
+      "action_label": "主要操作",
+      "details_label": "详情",
+      "status_width": 108,
+      "action_width": 132,
+      "details_width": 96,
+      "gap": 12,
+      "row_min_height": 64,
+      "title_line_limit": 2
+    },
     "task_view_default": "current",
     "task_card_content": "title_status_action",
     "task_details": "disclosure",
