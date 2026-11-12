@@ -158,6 +158,31 @@ class DestinationIntegrationTests(unittest.TestCase):
         self.lookup.assert_not_called()
         self.network.assert_not_called()
 
+    def test_existing_local_task_ignores_unused_legacy_zotero_selection(self):
+        result = self.dispatch(self.local_args())
+        task = self.tasks.store.get(result['task_ids'][0])
+        task.update(collection='PREVIOUS_ZOTERO_SELECTION', state='review',
+                    reserved=17, request_id='RECEIPT_TO_PRESERVE')
+        self.tasks.store.save(task)
+        reused = self.dispatch(self.local_args())
+        self.assertEqual(reused['task_ids'], result['task_ids'])
+        self.assertEqual(self.tasks.store.get(task['id']), task)
+        other = self.root/'other local folder'
+        other.mkdir()
+        self.assertEqual(self.dispatch(self.local_args(destination=str(other)))['error'],
+                         'task_destination_conflict')
+        self.bridge.probe.assert_not_called()
+        self.lookup.assert_not_called()
+        self.network.assert_not_called()
+
+    def test_gui_local_submission_does_not_persist_inactive_zotero_selection(self):
+        command = self.worker.mcp_submission(self.local_args())
+        command['zotero_collection'] = 'INACTIVE_GUI_SELECTION'
+        ids = self.tasks.submit(command, self.worker.owner)
+        self.assertEqual(self.tasks.store.get(ids[0])['collection'], '')
+        self.bridge.probe.assert_not_called()
+        self.lookup.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

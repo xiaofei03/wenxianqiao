@@ -291,7 +291,7 @@ class LibraryTasks:
         if type(total) is not int or not 10 <= total <= 10000:
             raise pd.DownloadError('batch_budget_invalid')
         mode = command.get('destination_mode', 'local')
-        collection = command.get('zotero_collection', '')
+        collection = command.get('zotero_collection', '') if mode == 'zotero' else ''
         if mode == 'zotero':
             binding = self.bridge.probe(collection)
         elif mode == 'local':
@@ -309,7 +309,8 @@ class LibraryTasks:
         # Reject conflicting destinations for active/recovered records. Never silently move an existing job.
         for doi in dois:
             old = existing.get(doi)
-            if old and (old['mode'] != mode or old.get('collection') != collection
+            if old and (old['mode'] != mode
+                        or (mode == 'zotero' and old.get('collection') != collection)
                         or (mode == 'local' and old['destination'] != str(folder.resolve()))):
                 raise pd.DownloadError('task_destination_conflict')
         batch = uuid.uuid4().hex
