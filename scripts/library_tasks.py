@@ -182,7 +182,9 @@ class LibraryTasks:
 
     @classmethod
     def can_archive(cls, task):
-        return not cls.critical(task) and cls.category(task) in ('complete','stopped','closed')
+        # An explicitly archived completed job may have a missing/moved file or
+        # unavailable connector. Unknown writes and acceptance remain protected.
+        return not cls.critical(task) and task.get('state') in ('complete','cancelled','closed')
 
     def _owned(self, task_ids, owner):
         rows = self.store.rows(owner or 'local')

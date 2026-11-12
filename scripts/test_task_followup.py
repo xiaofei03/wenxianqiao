@@ -158,6 +158,19 @@ class FollowupTests(unittest.TestCase):
         task.update(state='cancelled',write_uncertain=True);self.q.store.save(task)
         self.assertFalse(self.q.can_archive(task));self.assertTrue(self.q.current(task))
 
+    def test_explicit_archive_can_end_completed_delivery_review_without_restarting(self):
+        task=self.seed('complete');task.update(delivery_missing=True,
+            pending_action='download_filesystem_error',reserved=32)
+        self.q.store.save(task)
+        self.assertTrue(self.q.current(task))
+        self.assertEqual(self.q.archive([task['id']],'owner1')['changed'],[task['id']])
+        self.assertFalse(self.q.current(self.job()))
+        self.assertEqual(self.q.restore([task['id']],'owner1')['changed'],[task['id']])
+        self.assertTrue(self.q.current(self.job()))
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['reserved'],32)
+        self.assertEqual(self.site.calls,[])
+
     def test_poll_does_not_move_activity_sort_or_invent_legacy_error_time(self):
         task=self.seed('review');task.update(reason='old_failure',last_error={'reason':'old_failure'})
         self.q.store.save(task);before=self.job()['last_activity_at']
