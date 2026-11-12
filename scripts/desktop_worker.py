@@ -29,7 +29,7 @@ import library_tasks
 import library_mcp
 from worker_protocol import read_commands, diagnostic_event
 from product_contract import RELEASE
-from app_presentation import format_log
+from app_presentation import format_log, reason_label
 from platform_runtime import lock_file, protect_path, installer_guard
 from help_scheduler import Scheduler
 from checkin import DailyCheckin
@@ -402,10 +402,14 @@ class DesktopWorker:
                 reason = str(record.get('upload_followup_reason') or record.get('quarantine_reason') or
                              ('upload_result_uncertain' if diagnostic else '') or reason or
                              ('upload_attribution_unconfirmed' if observation else 'upload_result_uncertain'))
+            # Snapshot job reasons are display copy. Keep their machine identity
+            # separately while both native clients receive the common Chinese text.
+            reason_code=reason if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined') else ''
+            if reason_code:reason=reason_label(reason_code)
             display_state = 'stopped' if state == 'run_deadline' and artifact.get('reason') == 'stopped' else state
             jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else display_state, title=str(item.get('title', ''))[:180],
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
-                             reason=reason[:1200],last_checked_at=record.get('upload_checked_at'),
+                             reason=reason[:1200],reason_code=reason_code,last_checked_at=record.get('upload_checked_at'),
                              next_check=record.get('reconcile_next_at')))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),

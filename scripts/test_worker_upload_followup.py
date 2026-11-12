@@ -82,7 +82,8 @@ class UploadFollowupTests(unittest.TestCase):
         DesktopWorker.snapshot(self.w)
         shown=self.w.emit.call_args.kwargs['jobs'][0]
         self.assertEqual(shown['state'],'upload_quarantined')
-        self.assertEqual(shown['reason'],'upload_attribution_unconfirmed')
+        self.assertEqual(shown['reason_code'],'upload_attribution_unconfirmed')
+        self.assertEqual(shown['reason'],'尚未找到与本人和准确文件名对应的上传记录。')
         self.assertEqual(ledger.state('ID49')[0],'upload_quarantined')
 
 
