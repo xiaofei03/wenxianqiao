@@ -656,6 +656,7 @@ class LibraryTasks:
               'last_attempt_at','attempt_version','last_error','archived_at','automation_paused','history')
         result={k:row[k] for k in keys if k in row}
         reason=row.get('pending_action') or row.get('acceptance_reason') or row.get('reason','')
+        result['reason']=reason
         if row.get('automation_paused'):
             action,label='resume','继续自动跟进'
         elif reason in ('invalid_download_directory','download_filesystem_error'):
@@ -664,6 +665,8 @@ class LibraryTasks:
             action,label='connect_zotero','检查 Zotero 连接'
         elif reason in ('request_browser_download_required','browser_verification_required','verification_required','confirm_request'):
             action,label=('open_request','打开原帖') if row.get('request_id') else ('details','查看详情')
+        elif row.get('delivery_missing'):
+            action,label=('connect_zotero','检查 Zotero 连接') if row.get('mode')=='zotero' else ('choose_destination','检查保存目录')
         elif row.get('state')=='complete' and row.get('path') and not self.critical(row):
             action,label='open_file','打开文件'
         elif row.get('state') in ('cancelled','closed'):

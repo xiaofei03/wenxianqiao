@@ -171,6 +171,18 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(self.job()['reserved'],32)
         self.assertEqual(self.site.calls,[])
 
+    def test_presentation_uses_current_blocker_and_keeps_old_error_in_details(self):
+        task=self.seed('review');task.update(reason='request_form_changed:csrf',
+            last_error={'reason':'request_form_changed:csrf'},pending_action='request_history_incomplete')
+        self.q.store.save(task)
+        shown=self.q.list_tasks('owner1')[0]
+        self.assertEqual(shown['reason'],'request_history_incomplete')
+        self.assertEqual(shown['last_error'],{'reason':'request_form_changed:csrf'})
+        self.assertEqual(self.job()['reason'],'request_form_changed:csrf')
+        task.update(state='complete',mode='local',delivery_missing=True,path='/missing.pdf',pending_action='')
+        self.q.store.save(task)
+        self.assertEqual(self.q.list_tasks('owner1')[0]['next_action'],'choose_destination')
+
     def test_poll_does_not_move_activity_sort_or_invent_legacy_error_time(self):
         task=self.seed('review');task.update(reason='old_failure',last_error={'reason':'old_failure'})
         self.q.store.save(task);before=self.job()['last_activity_at']
