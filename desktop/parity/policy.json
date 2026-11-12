@@ -138,7 +138,11 @@
     "followup_start",
     "followup_running",
     "number_decrease",
-    "number_increase"
+    "number_increase",
+    "upload_reconcile",
+    "help_review_label",
+    "help_review_pending",
+    "help_review_unknown"
   ],
   "tokens": [
     "accent",

@@ -849,6 +849,74 @@ class UITests(unittest.TestCase):
         self.window.help_search.setText('unmatched')
         self.assertFalse(self.window.help_table.cards)
 
+    def test_uncertain_help_uploads_use_readback_action_without_personal_import_copy(self):
+        states=('posting_uncertain','submitted_unconfirmed','upload_quarantined',
+                'storage_response_uncertain','upload_uncertain')
+        for state in states:
+            self.window.handle_event(dict(type='snapshot',jobs=[dict(id='UNCERTAIN',title='Paper',
+                state=state,acceptance='not_verified')]))
+            QT.processEvents()
+            card=self.window.help_table.cards['UNCERTAIN']
+            self.assertEqual(card.primary.text(),LABELS['upload_reconcile'])
+            self.assertEqual(card.primary_action,'help_reconcile')
+            self.assertEqual(card.notes.text(),'')
+            self.window.send.reset_mock()
+            card.primary.click()
+            self.window.send.assert_called_once_with(dict(action='reconcile',request_id='UNCERTAIN'),normal=True)
+            self.assertEqual(card.record['state'],state)
+            self.assertEqual(card.record['acceptance'],'not_verified')
+            self.assertNotIn('已导入',card.state.text())
+        self.assertEqual(self.window.help_reconcile_button.text(),LABELS['upload_reconcile'])
+        self.window.send.reset_mock()
+        self.window.help_reconcile_button.click()
+        self.window.send.assert_called_once_with(dict(action='reconcile'),normal=True)
+        self.window.handle_event(dict(type='snapshot',jobs=[dict(id='UNCERTAIN',title='Paper',
+            state='upload_quarantined',acceptance='not_verified',reason='upload_identity_missing')]))
+        QT.processEvents()
+        card=self.window.help_table.cards['UNCERTAIN']
+        self.assertEqual(card.notes.text(),__import__('presentation').reason_label('upload_identity_missing'))
+        self.assertFalse(card.notes.isVisible())
+        card.details_toggle.click()
+        QT.processEvents()
+        self.assertTrue(card.notes.isVisible())
+        self.assertEqual(card.record['acceptance'],'not_verified')
+        self.window.send.reset_mock()
+        card.primary.click()
+        self.window.send.assert_called_once_with(dict(action='reconcile',request_id='UNCERTAIN'),normal=True)
+
+    def test_help_upload_readback_uses_exact_request_id_and_rejects_bad_ids(self):
+        self.window.handle_event(dict(type='snapshot',jobs=[dict(id='ROW1',request_id='REQUEST98',
+            title='Paper',state='upload_quarantined',acceptance='not_verified')]))
+        self.window.send.reset_mock()
+        self.window.help_task_action('help_reconcile','ROW1')
+        self.window.send.assert_called_once_with(dict(action='reconcile',request_id='REQUEST98'),normal=True)
+        self.window.send.reset_mock()
+        self.window.help_task_action('help_reconcile','MISSING')
+        self.window.send.assert_not_called()
+        self.window.handle_event(dict(type='snapshot',jobs=[dict(id='ROW1',request_id='../other',
+            title='Paper',state='upload_quarantined')]))
+        self.window.help_task_action('help_reconcile','ROW1')
+        self.window.send.assert_not_called()
+
+    def test_help_upload_approval_is_details_only_and_unknown_stays_unknown(self):
+        for approval,expected in (('pending','等待求助者审核'),('not_verified','尚未核实'),
+                                 ('unknown','尚未核实')):
+            self.window.handle_event(dict(type='snapshot',jobs=[dict(id='UPLOADED',title='Paper',
+                state='uploaded',acceptance=approval)]))
+            QT.processEvents()
+            card=self.window.help_table.cards['UPLOADED']
+            card.details_toggle.setChecked(False)
+            self.assertFalse(card.notes.isVisible())
+            self.assertEqual(card.notes.text(),'对方审核：'+expected)
+            self.assertNotIn('已导入',card.notes.text())
+            card.details_toggle.click()
+            QT.processEvents()
+            self.assertTrue(card.notes.isVisible())
+            self.assertEqual(card.record['state'],'uploaded')
+            self.assertEqual(card.record['acceptance'],approval)
+            if approval != 'pending':
+                self.assertNotIn('已采纳',card.notes.text())
+
     def test_close_to_tray_reopens_same_background_and_keeps_round_limits(self):
         self.window.isolated_mode=False
         self.window.tray=Mock()

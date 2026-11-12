@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -115,6 +116,94 @@ class UploadRecoveryTests(unittest.TestCase):
                 self.assertEqual(json.loads(data)['upload_diagnostic']['response_code'],4)
                 self.assertEqual(ledger.attempted_today(),1)
                 ledger.db.close()
+
+    def test_incomplete_old_records_rotate_instead_of_starving_provable_upload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            for i in range(3):
+                ledger.save('BAD'+str(i),'upload_quarantined',dict(artifact={'doi':'10.1000/test'},uploader_id='ME'))
+            record=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf')
+            ledger.save('GOOD','posting_uncertain',record)
+            site=MagicMock();site.detail.return_value=dict(doi='10.1000/test',state='closed_or_uploaded',
+                                                           upload_observation=self.observation('ME','a.pdf'))
+            first=bot.reconcile(site,ledger,limit=3,own_id='ME',uncertain_only=True)
+            self.assertEqual({row['id'] for row in first},{'BAD0','BAD1','BAD2'})
+            second=bot.reconcile(site,ledger,limit=3,own_id='ME',uncertain_only=True)
+            self.assertEqual(second[0]['id'],'GOOD')
+            self.assertEqual(ledger.state('GOOD')[0],'uploaded');self.assertEqual(site.detail.call_count,1)
+            self.assertEqual(ledger.attempted_today(),1);site.call.assert_not_called()
+            self.assertTrue(all(json.loads(row[0]).get('upload_checked_at')
+                for row in ledger.db.execute('SELECT data FROM jobs')))
+            ledger.db.close()
+
+    def test_six_old_wrong_page_reads_can_recover_after_persisted_cooldown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            record=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf',
+                        detail_readback_attempts=6,reconcile_next_at=1600)
+            ledger.save('ID','posting_uncertain',record);ledger.db.close();ledger=bot.Ledger(folder)
+            site=MagicMock();site.detail.return_value=dict(doi='10.1000/test',state='closed_or_uploaded',
+                                                           upload_observation=self.observation('ME','a.pdf'))
+            with patch('assist_bot.time.time',return_value=1599):
+                self.assertEqual(bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True),[])
+            with patch('assist_bot.time.time',return_value=1600):
+                bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True)
+            self.assertEqual(site.detail.call_count,1);self.assertEqual(ledger.state('ID')[0],'uploaded')
+            site.call.assert_not_called();self.assertEqual(ledger.attempted_today(),1)
+            ledger.db.close()
+
+    def test_background_readback_checks_one_and_schedules_from_completion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            for ident in ('FIRST','SECOND'):
+                ledger.save(ident,'upload_quarantined',dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf'))
+            site=MagicMock();site.detail.return_value=dict(doi='10.1000/test',state='closed_or_uploaded',
+                                                           upload_observation=self.observation('ME','a.pdf'))
+            with patch('assist_bot.time.monotonic',side_effect=[1000,1040]),patch('assist_bot.time.time',return_value=1000):
+                next_at=bot.reconcile_background(site,ledger,'ME',0)
+            self.assertEqual(next_at,1640);self.assertEqual(site.detail.call_count,1)
+            self.assertEqual(ledger.summary(),{'uploaded':1,'upload_quarantined':1})
+            with patch('assist_bot.time.monotonic',return_value=1640),patch('assist_bot.time.time',return_value=1640):
+                bot.reconcile_background(site,ledger,'ME',next_at)
+            self.assertEqual(ledger.summary(),{'uploaded':2})
+            site.call.assert_not_called();ledger.db.close()
+
+    def test_explicit_stop_does_not_restart_uploads_or_clear_stop_for_background_readback(self):
+        site=MagicMock();ledger=MagicMock();bot.STOP.set()
+        with patch('assist_bot.time.monotonic',return_value=1000),patch.object(bot,'upload') as upload:
+            self.assertEqual(bot.reconcile_background(site,ledger,'ME',0),1600)
+        self.assertTrue(bot.STOP.is_set());site.detail.assert_not_called();upload.assert_not_called()
+        ledger.db.execute.assert_not_called()
+
+    def test_targeted_card_checks_forty_ninth_upload_and_leaves_others_untouched(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            record=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf')
+            for index in range(49):ledger.save('ID'+str(index),'posting_uncertain',record)
+            before=ledger.db.execute("SELECT id,state,updated,data FROM jobs WHERE id!='ID48' ORDER BY id").fetchall()
+            site=MagicMock();site.detail.return_value=dict(doi='10.1000/test',state='closed_or_uploaded',
+                                                           upload_observation=self.observation('ME','a.pdf'))
+            result=bot.reconcile(site,ledger,3,own_id='ME',uncertain_only=True,request_ids=['ID48'])
+            self.assertEqual([row['id'] for row in result],['ID48'])
+            site.detail.assert_called_once_with('ID48',owner='ME',filename='a.pdf')
+            self.assertEqual(ledger.state('ID48')[0],'uploaded');self.assertEqual(ledger.attempted_today(),49)
+            after=ledger.db.execute("SELECT id,state,updated,data FROM jobs WHERE id!='ID48' ORDER BY id").fetchall()
+            self.assertEqual(before,after);site.call.assert_not_called();ledger.db.close()
+
+    def test_target_ids_are_validated_and_unproven_attribution_has_actionable_reason(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            record=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf')
+            ledger.save('ID','posting_uncertain',record);site=MagicMock()
+            for invalid in ([],['ID']*31,'ID',["ID'); DROP TABLE jobs; --"],[None]):
+                with self.assertRaisesRegex(bot.Halt,'invalid_command'):
+                    bot.reconcile(site,ledger,request_ids=invalid)
+            site.detail.assert_not_called()
+            site.detail.return_value=dict(doi='10.1000/test',state='waiting',upload_observation={})
+            bot.reconcile(site,ledger,own_id='ME',request_ids=['ID'])
+            saved=json.loads(ledger.db.execute('SELECT data FROM jobs').fetchone()[0])
+            self.assertEqual(saved['upload_followup_reason'],'upload_attribution_unconfirmed')
+            self.assertEqual(ledger.state('ID')[0],'posting_uncertain');site.call.assert_not_called();ledger.db.close()
 
 
 if __name__ == '__main__':

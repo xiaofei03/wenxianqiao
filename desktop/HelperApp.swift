@@ -279,7 +279,7 @@ func reasonLabel(_ value: String) -> String {
     case "unexpected_redirect": return "网站返回未识别的跳转，已停止跟随。不是密码错误的判定，请查看日志中的请求阶段。"
     case "browser_verification_required", "challenge_or_oversize_response": return "网站要求验证或响应异常。已停止，不会绕过验证。"
     case "uncertain_upload_requires_manual_review", "upload_interrupted_needs_review", "upload_result_uncertain":
-        return "上传结果仍待确认。请点击“核实待确认上传”查询网站，程序不会重传文件。"
+        return "上传结果仍待确认。请点击“\(workspaceLabel("upload_reconcile","核对上传结果"))”查询网站，程序不会重传文件。"
     case "upload_checks_complete": return "上传状态核对完成。没有重传文件，也没有启动新的应助任务。"
     case "upload_host_not_approved", "upload_destination_host_not_approved": return "网站返回的上传域名尚未获准，未发送 PDF。请查看日志中的域名，确认适配后再继续；不是密码错误。"
     case "upload_destination_https_required": return "上传地址不是 HTTPS，未发送 PDF；不会降级到明文上传。"
@@ -1060,10 +1060,16 @@ final class AppModel: ObservableObject {
         panel.directoryURL=URL(fileURLWithPath:downloadDirectory)
         if panel.runModal() == .OK, let url=panel.url { downloadDirectory=url.path }
     }
-    func reconcile() {
+    func reconcile() { reconcile(requestID:nil) }
+    func reconcile(requestID:String?) {
         guard canReconcile else { return }
+        if let requestID, requestID.range(of:"^[A-Za-z0-9]{1,40}$",options:.regularExpression) == nil {
+            message="无法核对：求助编号无效。"; return
+        }
         state="checking_uploads"; message="只查询网站记录，不上传文件。"
-        send(["action":"reconcile"])
+        var command:[String:Any]=["action":"reconcile"]
+        if let requestID { command["request_id"]=requestID }
+        send(command)
     }
     func requireEmail() -> Bool {
         if emailValid { return true }
@@ -1199,7 +1205,7 @@ struct ContentView: View {
                                     Text(job.state == "ready" ? "待上传" : stateLabel(job.state)).font(.callout)
                                         .frame(maxWidth:150,alignment:.trailing)
                                     if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
-                                        Button("核实未明",action:model.reconcile).disabled(!model.canReconcile)
+                                        Button(workspaceLabel("upload_reconcile","核对上传结果")) { model.reconcile(requestID:job.id) }.disabled(!model.canReconcile)
                                     } else if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") {
                                         Link("查看求助",destination:url)
                                     }
@@ -1363,7 +1369,7 @@ struct ContentView: View {
                 Divider()
                 VStack(alignment:.leading,spacing:rowGap) {
                 if model.loggedIn {
-                    Button("核实待确认上传",action:model.reconcile).tint(.primary)
+                    Button(workspaceLabel("upload_reconcile","核对上传结果"),action:model.reconcile).tint(.primary)
                         .disabled(model.busy).accessibilityIdentifier("reconcile-button")
                 }
                 navigationButton("应助工作台",icon:"arrow.up.doc",request:false)
@@ -1972,6 +1978,20 @@ struct LibraryRowIdentity: Identifiable {
     var id: String { data["id"] as? String ?? "" }
 }
 
+enum HelpUploadPresentation {
+    static func requesterReview(state:String,acceptance:String)->String? {
+        // Upload acknowledgement and the requester's review are separate facts.
+        // Unknown uploads have no review section; only explicit accepted evidence
+        // can be shown as accepted. This changes no worker state or write policy.
+        guard state == "uploaded" else { return nil }
+        switch acceptance {
+        case "pending": return workspaceLabel("help_review_pending","等待求助者审核")
+        case "accepted","not_accepted","rejected": return stateLabel(acceptance)
+        default: return workspaceLabel("help_review_unknown","尚未核实")
+        }
+    }
+}
+
 struct HelpTaskDetails: View {
     let job:Job
     @ObservedObject var model:AppModel
@@ -1988,10 +2008,12 @@ struct HelpTaskDetails: View {
                 }
             }
             if !job.reason.isEmpty { Text(licenseReasonLabel(job.reason)).textSelection(.enabled) }
-            if !job.acceptance.isEmpty { LabeledContent("确认状态",value:stateLabel(job.acceptance)) }
+            if let review=HelpUploadPresentation.requesterReview(state:job.state,acceptance:job.acceptance) {
+                LabeledContent(workspaceLabel("help_review_label","对方审核"),value:review)
+            }
             if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") { Link("查看原求助",destination:url) }
             if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
-                Button("核实未明",action:model.reconcile).disabled(!model.canReconcile)
+                Button(workspaceLabel("upload_reconcile","核对上传结果")) { model.reconcile(requestID:job.id) }.disabled(!model.canReconcile)
             }
             Spacer()
         }.padding(24).frame(width:600,height:420).accessibilityIdentifier("help-task-details")
@@ -2361,6 +2383,30 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["archived_record_is_history"] = TaskCardPresentation.archived(["archived_at":1000.0])
             checks["archive_uses_backend_evidence"] = !TaskCardPresentation.archiveable(["state":"complete"])
                 && TaskCardPresentation.archiveable(["can_archive":true])
+            checks["help_unknown_upload_hides_requester_review"] = ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].allSatisfy {
+                HelpUploadPresentation.requesterReview(state:$0,acceptance:"not_verified") == nil
+                    && HelpUploadPresentation.requesterReview(state:$0,acceptance:"pending") == nil
+            }
+            checks["help_uploaded_review_does_not_replace_upload_success"] = stateLabel("uploaded") == "已上传"
+                && HelpUploadPresentation.requesterReview(state:"uploaded",acceptance:"not_verified") == workspaceLabel("help_review_unknown","尚未核实")
+            checks["help_pending_review_is_not_adoption"] = HelpUploadPresentation.requesterReview(state:"uploaded",acceptance:"pending") == workspaceLabel("help_review_pending","等待求助者审核")
+                && HelpUploadPresentation.requesterReview(state:"uploaded",acceptance:"pending") != stateLabel("accepted")
+            checks["help_adoption_requires_explicit_accepted"] = HelpUploadPresentation.requesterReview(state:"uploaded",acceptance:"accepted") == stateLabel("accepted")
+                && HelpUploadPresentation.requesterReview(state:"uploaded",acceptance:"confirmed") != stateLabel("accepted")
+            let uploadCheckModel=AppModel(launch:false)
+            var uploadCheckCommands:[[String:Any]]=[]
+            uploadCheckModel.loggedIn=true; uploadCheckModel.state="ready"
+            uploadCheckModel.testCommandObserver={ uploadCheckCommands.append($0) }
+            uploadCheckModel.reconcile(requestID:"TARGET123")
+            checks["help_row_reconciles_selected_request"] = uploadCheckCommands.count==1
+                && uploadCheckCommands[0]["action"] as? String == "reconcile"
+                && uploadCheckCommands[0]["request_id"] as? String == "TARGET123"
+                && uploadCheckCommands[0]["allow_upload"] == nil
+            uploadCheckModel.state="ready"; uploadCheckModel.reconcile()
+            checks["help_toolbar_reconcile_remains_global"] = uploadCheckCommands.count==2
+                && uploadCheckCommands[1]["request_id"] == nil
+            uploadCheckModel.state="ready"; uploadCheckModel.reconcile(requestID:"invalid/request")
+            checks["help_invalid_target_does_not_expand_to_global"] = uploadCheckCommands.count==2
             var wakeCommands:[[String:Any]]=[]
             model.testCommandObserver={ wakeCommands.append($0) }
             let helpSettingsBeforeWake=[model.minutesText,model.uploadLimitText]
@@ -2846,6 +2892,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 checks["shared_ui_task_count"] = personalModel.libraryJobs.count == 3 && personalModel.libraryFilteredTotal == 3
                 let size=scene == "parity-request-compact" ? ProductContract.minimum : ProductContract.standard
                 window.setContentSize(NSSize(width:size[0],height:size[1]))
+            }
+            if scene.hasPrefix("help-details-") {
+                let unknown=scene == "help-details-unknown-compact"
+                let acceptance=scene == "help-details-pending-compact" ? "pending" : scene == "help-details-accepted-compact" ? "accepted" : "not_verified"
+                let detailJob=Job(id:"DEMO1",title:"示例：已核验的开放获取论文",doi:"10.1234/verified-example",
+                                  state:unknown ? "upload_quarantined" : "uploaded",acceptance:acceptance)
+                model.loggedIn=true; model.state="ready"
+                window.contentView=NSHostingView(rootView:HelpTaskDetails(job:detailJob,model:model)
+                    .background(Color(nsColor:.windowBackgroundColor)).preferredColorScheme(.light))
+                window.setContentSize(NSSize(width:ProductContract.minimum[0],height:ProductContract.minimum[1]))
+                checks["help_details_review_section_matches_upload_fact"] = (HelpUploadPresentation.requesterReview(state:detailJob.state,acceptance:detailJob.acceptance) != nil) == !unknown
             }
             window.contentView?.layoutSubtreeIfNeeded()
             let stress = scene == "library-stress"

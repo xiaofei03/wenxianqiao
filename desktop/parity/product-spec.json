@@ -100,7 +100,11 @@
     "followup_start": "开始自动跟进",
     "followup_running": "自动跟进中",
     "number_decrease": "减少",
-    "number_increase": "增加"
+    "number_increase": "增加",
+    "upload_reconcile": "核对上传结果",
+    "help_review_label": "对方审核",
+    "help_review_pending": "等待求助者审核",
+    "help_review_unknown": "尚未核实"
   },
   "tokens": {
     "accent": "#fca443",

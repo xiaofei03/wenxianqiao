@@ -1049,11 +1049,13 @@ def lookup_child(root, doi, deadline, lookup_seconds=180, unverified_sharing=Fal
 
 def reconcile_record(site, ledger, ident, state, record, own_id=None):
     owner = record.get('uploader_id') or own_id
+    expected = record.get('artifact', {}).get('doi')
     # Incomplete legacy records or a different logged-in account cannot be cleared.
-    if not owner or (own_id and owner != own_id) or not record.get('filename'):
+    if not owner or (own_id and owner != own_id) or not record.get('filename') or not expected:
+        record['upload_followup_reason']='upload_identity_missing'
+        ledger.save(ident,state,record)
         return {'id': ident, 'local_state': state, 'reason': 'upload_identity_missing'}
     current = site.detail(ident, owner=owner, filename=record['filename'])
-    expected = record.get('artifact', {}).get('doi')
     observation = dict(current.get('upload_observation') or {})
     observation.update(checked_at=time.time(), request_state=current['state'],
                        doi_matches=bool(expected and current['doi'] == expected))
@@ -1067,42 +1069,68 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
               observation.get('other_upload_blocks_request') is True):
             state = 'superseded_unconfirmed'
     record['remote_observation'] = observation
+    if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined'):
+        record['upload_followup_reason']='upload_attribution_unconfirmed'
+    else:
+        record.pop('upload_followup_reason',None)
     ledger.save(ident, state, record)
     progress('upload_readback', request_id=ident, result=state)
     return {'id': ident, 'local_state': state, **observation}
 
 
-def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False):
+def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False, request_ids=None):
     """Observe existing writes only. A closed request does not prove our acceptance."""
     states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
-    due = (" AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?"
-           " AND COALESCE(json_extract(data,'$.detail_readback_attempts'),0)<6") if due_only else ""
-    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due +
-                             " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,updated LIMIT ?",
-                             (time.time(),limit) if due_only else (limit,)).fetchall()
+    due = " AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?" if due_only else ""
+    values=[time.time()] if due_only else []
+    selected=''
+    if request_ids is not None:
+        if (not isinstance(request_ids,list) or not 1<=len(request_ids)<=30
+                or any(not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z0-9-]{1,64}',ident)
+                       for ident in request_ids)):
+            raise Halt('invalid_command')
+        ids=list(dict.fromkeys(request_ids))
+        selected=' AND id IN ('+','.join('?' for _ in ids)+')'
+        values.extend(ids)
+    values.append(limit)
+    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due + selected +
+                             " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,"
+                             " COALESCE(json_extract(data,'$.upload_checked_at'),0),updated,id LIMIT ?",
+                             values).fetchall()
     result = []
     for ident, state, payload in rows:
         if STOP.is_set():
             break
         record = json.loads(payload)
-        if due_only:
-            # Persistent cooldown survives restart. Keep all upload evidence and
-            # the non-runnable state; manual checking explicitly bypasses cooldown.
-            attempts = record.get('reconcile_attempts',0)+1
-            record.update(reconcile_attempts=attempts,
-                          reconcile_next_at=time.time()+(300 if attempts < 3 else 1800))
-            ledger.save(ident,state,record)
+        # Every observation rotates the queue, including incomplete legacy
+        # evidence. Persist before IO so restart cannot replay a missed round.
+        record.update(reconcile_attempts=record.get('reconcile_attempts',0)+1,
+                      upload_checked_at=time.time(),reconcile_next_at=time.time()+600)
+        ledger.save(ident,state,record)
         try:
-            result.append(reconcile_record(site, ledger, ident, state, record, own_id))
+            observation=reconcile_record(site, ledger, ident, state, record, own_id)
+            record.update(upload_read_failures=0,reconcile_next_at=time.time()+600)
+            ledger.save(ident,observation['local_state'],record)
+            result.append(observation)
         except WrongDetailPage:
+            failures=record.get('upload_read_failures',0)+1
+            record.update(upload_read_failures=failures,
+                          upload_followup_reason='site_wrong_detail_page',
+                          reconcile_next_at=time.time()+min(3600,600*2**min(failures-1,3)),
+                          detail_readback_attempts=record.get('detail_readback_attempts',0)+1)
+            ledger.save(ident,state,record)
             if not getattr(site, 'defer_wrong_detail', False):
                 raise
             # A read failure cannot clear or replay a reserved/acknowledged write.
-            record['reconcile_next_at'] = time.time()+300
-            record['detail_readback_attempts'] = min(6, record.get('detail_readback_attempts',0)+1)
-            ledger.save(ident, state, record)
             progress('detail_readback_deferred', request_id=ident, result=state)
             result.append({'id':ident, 'local_state':state, 'reason':'site_wrong_detail_page'})
+        except Exception as exc:
+            failures=record.get('upload_read_failures',0)+1
+            record.update(upload_read_failures=failures,
+                          upload_followup_reason=str(exc) if isinstance(exc,Halt) else type(exc).__name__,
+                          reconcile_next_at=time.time()+min(3600,600*2**min(failures-1,3)))
+            ledger.save(ident,state,record)
+            raise
     return result
 
 
@@ -1132,6 +1160,13 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
     progress('reconcile_finished', inspected=len(rows))
     # Schedule from completion, so a slow observation cannot trigger a tight loop.
     return time.monotonic() + interval
+
+
+def reconcile_background(site, ledger, own_id, next_at, interval=600):
+    """One GET-only readback after a round ends; never start or resume uploads."""
+    if STOP.is_set():
+        return time.monotonic()+interval
+    return reconcile_due(site,ledger,1,own_id,next_at,interval)
 
 
 def resolve(root, doi, lookup_seconds=180, unverified_sharing=False):

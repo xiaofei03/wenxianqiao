@@ -249,7 +249,11 @@ class IsolationTests(unittest.TestCase):
             self.ledger.save('BAD001','posting_uncertain',data)
         count=self.site.detail.call_count
         bot.reconcile(self.site,self.ledger,own_id='ME',due_only=True)
-        self.assertEqual(self.site.detail.call_count,count)
+        self.assertEqual(self.site.detail.call_count,count+1)
+        self.assertEqual(self.record('BAD001')['detail_readback_attempts'],7)
+        self.assertGreaterEqual(self.record('BAD001')['reconcile_next_at'],time.time()+3500)
+        bot.reconcile(self.site,self.ledger,own_id='ME',due_only=True)
+        self.assertEqual(self.site.detail.call_count,count+1)
         self.assertIn('remote_observation',self.record('GOOD01'))
         self.assertFalse(bot.STOP.is_set())
 

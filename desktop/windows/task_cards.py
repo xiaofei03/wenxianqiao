@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QWidget, QScrollArea, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSizePolicy, QFrame, QApplication)
 from app_presentation import library_task_label, reason_label
-from product_contract import RELEASE
+from product_contract import RELEASE, LABELS
 
 
 def plain_label(text='', muted=False):
@@ -106,10 +106,15 @@ class TaskCard(QFrame):
         self.doi.setText(str(record.get('doi') or ''))
         notes = []
         acceptance = record.get('acceptance')
-        if acceptance:
+        if self.mode == 'help':
+            if record.get('state') == 'uploaded':
+                approval = {'pending':LABELS['help_review_pending'],'accepted':'已采纳','confirmed':'已采纳',
+                            'rejected':'未采纳'}.get(acceptance,LABELS['help_review_unknown'])
+                notes.append(LABELS['help_review_label']+'：'+approval)
+        elif acceptance:
             notes.append({'confirmed': '已导入，网站已确认', 'pending': '已导入，等待网站确认'}
                          .get(acceptance, '已导入，网站确认需核对'))
-        for field in ('acceptance_reason', 'reason', 'metadata_reason'):
+        for field in (('reason','metadata_reason') if self.mode=='help' else ('acceptance_reason','reason','metadata_reason')):
             if record.get(field):
                 notes.append(('资料补全：' if field == 'metadata_reason' else '') + reason_label(record[field]))
         error = record.get('last_error')
@@ -136,8 +141,9 @@ class TaskCard(QFrame):
         facts.append(f"当前版本：{RELEASE['product_version']} · build {RELEASE['build']} · 引擎 {RELEASE['engine_version']}")
         self.facts.setText('\n'.join(facts))
         if self.mode == 'help':
-            self.primary_action = 'help_reconcile' if record.get('state') in ('posting_uncertain','storage_response_uncertain','upload_uncertain') else 'request'
-            self.primary.setText('核实待确认上传' if self.primary_action == 'help_reconcile' else '查看求助')
+            self.primary_action = 'help_reconcile' if record.get('state') in ('posting_uncertain','submitted_unconfirmed',
+                'upload_quarantined','storage_response_uncertain','upload_uncertain') else 'request'
+            self.primary.setText(LABELS['upload_reconcile'] if self.primary_action == 'help_reconcile' else '查看求助')
         else:
             self.primary_action = 'library_reconcile'
             self.primary.setText(str(record.get('action_label') or '立即核对'))

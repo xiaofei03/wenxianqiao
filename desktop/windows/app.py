@@ -679,7 +679,8 @@ class Window(QMainWindow):
         self.help_empty.setWordWrap(True)
         layout.addWidget(self.help_empty)
         self.help_log = self.log_panel(layout,self.help_table,0)
-        layout.addWidget(button('核实待确认上传',lambda:self.send({'action':'reconcile'},normal=True)))
+        self.help_reconcile_button=button(LABELS['upload_reconcile'],lambda:self.send({'action':'reconcile'},normal=True))
+        layout.addWidget(self.help_reconcile_button)
 
     def build_request(self, layout):
         body_layout=layout
@@ -1482,7 +1483,9 @@ class Window(QMainWindow):
         if not task:
             return
         if action == 'help_reconcile':
-            self.send(dict(action='reconcile'),normal=True)
+            request_id = str(task.get('request_id') or task_id)
+            if re.fullmatch(r'[A-Za-z0-9]{1,40}',request_id):
+                self.send(dict(action='reconcile',request_id=request_id),normal=True)
         elif action == 'request':
             request_id = str(task.get('request_id') or task_id)
             if re.fullmatch(r'[A-Za-z0-9]{1,40}',request_id):

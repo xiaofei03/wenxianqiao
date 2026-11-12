@@ -85,6 +85,7 @@ class DesktopWorker:
         self.mcp_enabled = False
         self.mcp_request_settings = None
         self.library_retry_at = 0
+        self.upload_reconcile_next = 0
         self.title_lock = threading.Lock()
         self.title_next = 0
         self.title_thread = None
@@ -397,10 +398,15 @@ class DesktopWorker:
                        diagnostic.get('phase') == 'storage_destination' and
                        diagnostic.get('storage_sent') is False and diagnostic.get('response_code') == 0)
             reason = ('upload_destination_' + diagnostic.get('reason', 'invalid_url')) if blocked else str(artifact.get('reason', ''))
+            if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined') and not blocked:
+                reason = str(record.get('upload_followup_reason') or record.get('quarantine_reason') or
+                             ('upload_result_uncertain' if diagnostic else '') or reason or
+                             ('upload_attribution_unconfirmed' if observation else 'upload_result_uncertain'))
             display_state = 'stopped' if state == 'run_deadline' and artifact.get('reason') == 'stopped' else state
             jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else display_state, title=str(item.get('title', ''))[:180],
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
-                             reason=reason[:1200]))
+                             reason=reason[:1200],last_checked_at=record.get('upload_checked_at'),
+                             next_check=record.get('reconcile_next_at')))
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
@@ -420,6 +426,7 @@ class DesktopWorker:
         self.owner = None
         self.run_started = None
         self.run_initial_attempts = None
+        self.upload_reconcile_next = 0
         if self.ledger:
             self.ledger.db.close()
             self.ledger = None
@@ -553,6 +560,9 @@ class DesktopWorker:
                     self.request_scope = prior_scope
         if should_yield():
             return
+        self.upload_followup_tick()
+        if should_yield():
+            return
         if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
             try:
                 self.points.tick(self.site, self.emit, busy=self.busy.is_set() or bool(self.library and self.library.futures))
@@ -571,6 +581,31 @@ class DesktopWorker:
                 self.status('signed_out', 'login_required')
         if not should_yield():
             self.checkin_tick()
+
+    def upload_followup_tick(self):
+        """Read back old assistance writes while idle; never start a help round."""
+        if (not self.invitation.active or not self.site or not self.ledger or not self.owner
+                or self.busy.is_set() or self.closing.is_set() or self.requested_stop.is_set()
+                or bot.STOP.is_set()):
+            return
+        if self.library is not None:
+            followup=self.library.cached_summary(self.owner)
+            if followup is not None and followup.get('paused'):
+                return
+        if time.monotonic()<self.upload_reconcile_next:
+            return
+        try:
+            self.upload_reconcile_next=bot.reconcile_background(
+                self.site,self.ledger,self.owner,self.upload_reconcile_next,600)
+            self.snapshot()
+        except Exception as exc:
+            self.upload_reconcile_next=time.monotonic()+600
+            reason=str(exc) if isinstance(exc,bot.Halt) else type(exc).__name__
+            self.log(dict(stage='upload_readback_failed',reason=reason))
+            if reason in LOGIN_EXPIRED:
+                self.emit('session_expired')
+                self.close_account()
+                self.status('signed_out','login_required')
 
     def checkin_tick(self):
         if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
@@ -810,12 +845,22 @@ class DesktopWorker:
                 bot.STOP.set()
             self.emit('request_handoff', paused=False)
 
-    def check_pending(self):
+    def check_pending(self, request_id=None):
         if not self.site or not self.ledger:
             raise bot.Halt('login_required')
+        if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch(r'[A-Za-z0-9-]{1,64}',request_id)):
+            raise bot.Halt('invalid_command')
+        if self.closing.is_set():
+            raise bot.StopRequested('stopped')
+        # An explicit new readback authorizes reads again, not a new upload run.
+        self.requested_stop.clear()
+        bot.STOP.clear()
         self.status('checking_uploads')
         # One bounded readback pass per user action, with uncertainty prioritized.
-        bot.reconcile(self.site, self.ledger, limit=3, own_id=self.owner, uncertain_only=True)
+        if request_id is None:
+            bot.reconcile(self.site, self.ledger, limit=3, own_id=self.owner, uncertain_only=True)
+        else:
+            bot.reconcile(self.site, self.ledger, limit=1, own_id=self.owner, uncertain_only=True,request_ids=[request_id])
         if bot.STOP.is_set():
             raise bot.StopRequested('stopped')
         self.snapshot()
@@ -873,7 +918,7 @@ class DesktopWorker:
                     scheduler.close()
                     self.run_scheduler = None
         elif action == 'reconcile':
-            self.check_pending()
+            self.check_pending(command.get('request_id'))
         elif action == 'zotero_probe':
             try:
                 info = zotero_bridge.Client().probe()

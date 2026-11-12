@@ -114,7 +114,11 @@
     "followup_start": "开始自动跟进",
     "followup_running": "自动跟进中",
     "number_decrease": "减少",
-    "number_increase": "增加"
+    "number_increase": "增加",
+    "upload_reconcile": "核对上传结果",
+    "help_review_label": "对方审核",
+    "help_review_pending": "等待求助者审核",
+    "help_review_unknown": "尚未核实"
   },
   "design_tokens": {
     "accent": "#fca443",
@@ -472,7 +476,9 @@
     "task_archive_blocked": "仍有待采纳或待核实操作，请先处理。",
     "request_authorization_required": "原授权无法核实，请检查任务详情。",
     "checking": "正在核对文件与原帖。",
-    "confirm_request": "请打开原帖核对准确的应助文件。"
+    "confirm_request": "请打开原帖核对准确的应助文件。",
+    "upload_identity_missing": "原上传记录缺少文件名或账号标识，请核对原帖。",
+    "upload_attribution_unconfirmed": "尚未找到与本人和准确文件名对应的上传记录。"
   },
   "stage_labels": {
     "engine_started": "后台已启动",
