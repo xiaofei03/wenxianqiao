@@ -279,16 +279,24 @@ class LibraryTasks:
         """Observe file and website facts. Never call poll_once/ensure/attach."""
         now=self.clock()
         was_complete=task['state']=='complete'
-        if was_complete:task['delivery_missing']=True
+        # Older builds conflated an unavailable connector with missing PDFs.
+        # Missing delivery is asserted only after completed file/target reads.
+        if was_complete and task.get('mode')=='zotero':task.pop('delivery_missing',None)
         meta=task.get('metadata')
         if not meta:
             meta=compact_meta(pd.metadata_lookup(self.stage(task),task['doi'],stop),task['doi'])
             task['metadata']=meta; task['title']=meta['title']
         evidence=None
-        if task.get('path') and Path(task['path']).is_file():
-            evidence=verified_candidate(task['path'],meta)
-            if evidence and task.get('source_sha256') and evidence['sha256']!=task['source_sha256']:
-                raise pd.DownloadError('download_identity_failed')
+        folders=[self.stage(task)]
+        if task.get('mode')=='local':folders.insert(0,Path(task['destination']))
+        verified,pending_files=self.file_index.candidates(folders,task['doi'],metadata=meta,
+                                                         files=(task.get('path'),))
+        distinct={v['sha256'] for v in verified}
+        if len(distinct)>1:raise pd.DownloadError('download_identity_failed')
+        if verified:evidence=verified[0]
+        if pending_files and not evidence:
+            task.update(reconcile_next_check=now+1,pending_action='checking')
+            self.store.save(task);return False
         if not evidence and task.get('mode')=='zotero' and task.get('item_key'):
             # Observation is restricted to this task's original target item.
             self._binding(task)
@@ -301,27 +309,17 @@ class LibraryTasks:
                     evidence=verified_candidate(found['path'],meta)
                     if evidence:
                         task.update(path=found['path'],attachment_key=found['zotero_attachment'])
-        pending_files=False
-        if not evidence:
-            folders=[self.stage(task)]
-            if task.get('mode')=='local': folders.insert(0,Path(task['destination']))
-            candidates,pending_files=self.file_index.candidates(folders,task['doi'])
-            verified=[v for path in candidates if (v:=verified_candidate(path,meta))]
-            distinct={v['sha256'] for v in verified}
-            if len(distinct)>1:
-                raise pd.DownloadError('download_identity_failed')
-            if verified: evidence=verified[0]
-        if pending_files and not evidence:
-            task.update(reconcile_next_check=now+1,pending_action='checking')
-            self.store.save(task);return False
         if evidence:
             if task.get('source_sha256') and evidence['sha256']!=task['source_sha256']:
                 raise pd.DownloadError('download_identity_failed')
             task['observed_pdf']=evidence
+        if was_complete and not evidence:
+            task['delivery_missing']=True
         if was_complete and evidence:
             if task['mode']=='local':
-                if Path(evidence['path']).parent==Path(task['destination']).resolve():
+                if evidence.get('bound_directory')==task['destination']:
                     task.pop('delivery_missing',None)
+                else:task['delivery_missing']=True
             else:
                 self._binding(task)
                 if self.bridge.verify_receipt(task)==evidence['sha256']:
@@ -428,7 +426,7 @@ class LibraryTasks:
             if task['mode']=='zotero' and not (was_complete and not task.get('delivery_missing')):
                 self._binding(task);self.bridge.verify_receipt(task)
             task.update(acceptance='pending',acceptance_reason='',acceptance_next_check=now)
-        if evidence and task['mode']=='local' and Path(evidence['path']).parent==Path(task['destination']).resolve():
+        if evidence and task['mode']=='local' and evidence.get('bound_directory')==task['destination']:
             task.update(path=evidence['path'],pages=evidence['pages'],state='complete',reason='',
                         observed_delivery=True)
             task.setdefault('source_sha256',evidence['sha256'])
@@ -491,8 +489,11 @@ class LibraryTasks:
                 atomic_json(self.followup_path,self.followup_policy)
             return
         task=min(due,key=lambda t:(t.get('last_checked_at',0),t.get('created',0)))
+        explicitly_requested=task['id'] in self.reconcile_requests
         observe_only=self.reconcile_requests.pop(task['id'],False) or policy.get('observation_pending',False)
-        try:self._observe(task,site,owner,stop,observe_only)
+        try:
+            complete=self._observe(task,site,owner,stop,observe_only)
+            if complete is False and explicitly_requested:self.reconcile_requests[task['id']]=observe_only
         except Exception as exc:
             reason=str(exc) if isinstance(exc,(pd.DownloadError,bot.Halt)) else 'request_status_unconfirmed'
             self._observation_error(task,reason)
@@ -593,6 +594,8 @@ class LibraryTasks:
         if state == 'complete':
             if task.get('delivery_missing'):
                 return 'review'
+            if task.get('pending_action'):
+                return 'review'
             if task.get('acceptance_reason') == 'request_acceptance_stopped':
                 return 'stopped'
             if task.get('acceptance') == 'review':
@@ -626,9 +629,12 @@ class LibraryTasks:
 
     @staticmethod
     def missing_pdf(task):
+        # Filesystem evidence is refreshed by the bounded daemon index, never
+        # by presentation or input/control threads.
+        if task.get('delivery_missing'):return True
         if task.get('mode') == 'zotero':
-            return not task.get('attachment_key') or not Path(task.get('path','')).is_file()
-        return task.get('state') != 'complete' or not Path(task.get('path','')).is_file()
+            return not task.get('attachment_key') or not task.get('path')
+        return task.get('state') != 'complete' or not task.get('path')
 
     def snapshot(self, owner):
         rows = self.store.rows(owner)
@@ -675,6 +681,20 @@ class LibraryTasks:
         rows=self.store.rows(owner or 'local')
         return [self._presentation(r) for r in sorted(rows,key=lambda r:(-r['created'],r['id']))
                 if view=='all' or (self.current(r) if view=='current' else not self.current(r))]
+
+    def cached_tasks(self,owner,view='all'):
+        if view not in ('current','history','all'):raise pd.DownloadError('invalid_command')
+        with self.view_lock:
+            if self.view_cache is None or self.view_cache[0]!=(owner or 'local'):return None
+            rows=self.view_cache[1]
+            return [self._presentation(r) for r in sorted(rows,key=lambda r:(-r['created'],r['id']))
+                    if view=='all' or (self.current(r) if view=='current' else not self.current(r))]
+
+    def cached_summary(self,owner):
+        with self.view_lock:
+            if self.view_cache is None or self.view_cache[0]!=(owner or 'local'):return None
+            policy=self.followup_policy.get(owner or 'local')
+            return self._summary(self.view_cache[1],policy) if policy is not None else None
 
     def _emit_view(self, owner, rows):
         from app_presentation import library_task_label
@@ -1117,6 +1137,7 @@ class LibraryTasks:
     def request_close(self):
         # No DB access or joins here: safe on the command reader thread.
         self.repair_stop.set()
+        self.file_index.close()
         for _, event in list(self.futures.values()):
             event.set()
 

@@ -170,6 +170,22 @@ class MCPTests(unittest.TestCase):
             engine.list_tasks.assert_called_once_with('owner','history')
             engine.set_view.assert_not_called()
 
+    def test_read_status_and_cached_tasks_do_not_wait_for_busy_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.mcp_enabled=True;w.owner='owner';w.site=object();w.busy.set()
+            w.library=Mock()
+            w.library.cached_summary.return_value={'current':1,'paused':True}
+            w.library.cached_tasks.return_value=[{'id':'x','state':'review'}]
+            status=w.mcp_call({'name':'status','arguments':{}})
+            self.assertEqual(status['followup']['current'],1)
+            tasks=w.mcp_call({'name':'list_tasks','arguments':{'view':'history'}})
+            self.assertEqual(tasks,{'tasks':[{'id':'x','state':'review'}]})
+            w.library.cached_tasks.assert_called_once_with('owner','history')
+            self.assertTrue(w.controls.empty())
+            w.library.store.rows.assert_not_called()
+            self.assertEqual(w.mcp_call({'name':'list_tasks','arguments':{'view':'bad'}}),{'error':'invalid_arguments'})
+
     def test_gui_and_mcp_use_identical_followup_controls(self):
         with tempfile.TemporaryDirectory() as tmp:
             w=DesktopWorker(tmp,emit=lambda _:None)

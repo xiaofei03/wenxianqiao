@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 from unittest.mock import Mock,patch
 
@@ -31,7 +32,11 @@ class FollowupTests(unittest.TestCase):
         return job
 
     def observe(self,task,only=False):
-        return self.q._observe(task,self.site,'owner1',threading.Event(),only)
+        for _ in range(20):
+            result=self.q._observe(task,self.site,'owner1',threading.Event(),only)
+            if result is not False:return result
+            self.q.file_index.thread.join(timeout=1)
+        self.fail('bounded fixture scan did not finish')
 
     def test_legacy_observes_before_enabling_original_authorization(self):
         task=self.seed('review');task.pop('authorization_version')
@@ -42,7 +47,7 @@ class FollowupTests(unittest.TestCase):
         self.assertTrue(self.q.status_summary('owner1')['paused'])
         self.assertTrue(self.q.status_summary('owner1')['observation_pending'])
         self.tick();self.assertEqual(self.job()['state'],'review')
-        self.tick();self.assertFalse(self.q.status_summary('owner1')['observation_pending'])
+        self.tick();self.tick();self.assertFalse(self.q.status_summary('owner1')['observation_pending'])
         self.assertTrue(self.q.status_summary('owner1')['paused'])
         self.assertFalse(any(fields is not None for _,fields in self.site.calls))
         self.q.pause('owner1',False)
@@ -181,7 +186,7 @@ class FollowupTests(unittest.TestCase):
         self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting')
         result=self.q.reconcile([task['id']],'owner1',True)
         self.assertEqual(result['scheduled'],[task['id']])
-        self.tick();self.assertIn('last_checked_at',self.job())
+        self.tick();self.tick();self.assertIn('last_checked_at',self.job())
         self.assertEqual(self.job()['state'],'review')
         self.assertFalse(any(fields for _,fields in self.site.calls))
 
@@ -247,8 +252,68 @@ class FollowupTests(unittest.TestCase):
         self.assertTrue(self.q.current(self.job()));self.assertTrue(self.job()['delivery_missing'])
         self.assertFalse(any(fields for _,fields in self.site.calls))
 
+    def test_connector_unavailable_is_actionable_without_claiming_pdf_missing(self):
+        task=self.seed('complete');task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',
+                                              path='/fixture/missing.pdf',delivery_missing=True)
+        self.q.store.save(task)
+        self.bridge.probe=Mock(side_effect=pd.DownloadError('zotero_extension_required'))
+        self.tick();self.tick();self.tick()
+        self.assertNotIn('delivery_missing',self.job())
+        self.assertEqual(self.job()['pending_action'],'zotero_extension_required')
+        self.assertTrue(self.q.current(self.job()))
+
+    def test_cached_mcp_reads_never_touch_database_filesystem_or_filter(self):
+        self.seed('review');self.q.snapshot('owner1');before=self.q.view_filter
+        output=[]
+        with patch.object(self.q.store,'rows',side_effect=AssertionError('database reader')), \
+             patch.object(Path,'is_file',side_effect=AssertionError('filesystem reader')), \
+             patch.object(self.q,'_policy',side_effect=AssertionError('policy mutation')):
+            def read():output.append((self.q.cached_tasks('owner1'),self.q.cached_summary('owner1')))
+            thread=threading.Thread(target=read);thread.start();thread.join(timeout=1)
+        self.assertEqual(len(output[0][0]),1);self.assertEqual(output[0][1]['current'],1)
+        self.assertEqual(self.q.view_filter,before)
+        self.assertIsNone(self.q.cached_tasks('other'));self.assertIsNone(self.q.cached_summary('other'))
+
+    def test_tick_pause_and_shutdown_do_not_wait_for_directory_permission_prompt(self):
+        task=self.seed('review');task.update(mode='local',paid=False,destination=str(self.root))
+        self.q.store.save(task)
+        started=threading.Event();release=threading.Event();original=Path.iterdir
+        def blocked(path):
+            if path==self.root:started.set();release.wait(3)
+            return original(path)
+        with patch.object(Path,'iterdir',blocked):
+            before=time.monotonic();self.q.tick(self.site,'owner1')
+            self.assertLess(time.monotonic()-before,.2);self.assertTrue(started.wait(.2))
+            before=time.monotonic();self.q.pause('owner1',True)
+            self.assertLess(time.monotonic()-before,.2)
+            self.assertTrue(self.q.cached_summary('owner1')['paused'])
+            before=time.monotonic();self.q.close();self.assertLess(time.monotonic()-before,.2)
+            release.set();self.q.file_index.thread.join(timeout=1)
+
 
 class IndexTests(unittest.TestCase):
+    def test_blocked_directory_does_not_block_owner_and_has_one_daemon_and_timeout(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);release=threading.Event();started=threading.Event();clock=[0.]
+            original=Path.iterdir
+            def blocked(path):
+                started.set();release.wait(3);return original(path)
+            index=LocalPDFIndex(clock=lambda:clock[0])
+            with patch.object(Path,'iterdir',blocked):
+                before=time.monotonic();self.assertEqual(index.candidates([root],DOI),([],True))
+                self.assertLess(time.monotonic()-before,.2);self.assertTrue(started.wait(.2))
+                daemon=index.thread;self.assertTrue(daemon.daemon)
+                for _ in range(5):self.assertEqual(index.candidates([root],DOI),([],True))
+                self.assertIs(index.thread,daemon)
+                clock[0]=10
+                with self.assertRaisesRegex(pd.DownloadError,'invalid_download_directory'):
+                    index.candidates([root],DOI)
+                before=time.monotonic();index.close();self.assertLess(time.monotonic()-before,.2)
+                self.assertTrue(daemon.is_alive())
+                release.set();daemon.join(timeout=1)
+                self.assertEqual(index.candidates([root],DOI),([],False))
+
     def test_signed_in_wrong_page_is_not_empty_history(self):
         site=Mock();site.call.return_value=AUTH+'<h1>首页</h1>'
         index=OwnRequestIndex()
@@ -261,7 +326,7 @@ class IndexTests(unittest.TestCase):
                                           detail(files=False).replace(DOI,'')]
         index=OwnRequestIndex();index.step(site,'owner1',1000,threading.Event())
         index.step(site,'owner1',1001,threading.Event())
-        self.assertFalse(index.complete);self.assertEqual(index.error,'request_identity_mismatch')
+        self.assertFalse(index.complete);self.assertEqual(index.error,'request_history_incomplete')
 
     def test_unknown_numeric_pagination_cannot_prove_absence_and_recovers_after_backoff(self):
         site=Mock();site.call.return_value=AUTH+'<h1>我的文献求助</h1><a href="/my/assist-my?page=2">2</a>'
@@ -281,8 +346,10 @@ class IndexTests(unittest.TestCase):
             root=Path(root);bound=root/'bound';bound.mkdir();other=root/'unrelated';other.mkdir()
             for n in range(5):make_pdf(bound/f'{n}.pdf')
             make_pdf(other/'secret.pdf')
-            index=LocalPDFIndex();found,pending=index.candidates([bound],DOI,budget=2)
+            index=LocalPDFIndex();index.candidates([bound],DOI,budget=2);index.thread.join(timeout=1)
+            found,pending=index.candidates([bound],DOI,budget=2)
             self.assertEqual(len(found),2);self.assertTrue(pending)
+            index.candidates([bound],DOI,budget=4);index.thread.join(timeout=1)
             found,pending=index.candidates([bound],DOI,budget=4)
             self.assertEqual(len(found),5);self.assertFalse(pending)
             self.assertTrue(all(Path(path).parent==bound for path in index.entries))

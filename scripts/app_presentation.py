@@ -14,6 +14,8 @@ def library_task_label(task):
         return '全文需恢复'
     if task.get('pending_action') == 'checking':
         return '正在核对'
+    if task.get('state') == 'complete' and task.get('pending_action'):
+        return '需你处理'
     if task.get('state') == 'complete':
         delivery = '已保存' if task.get('mode') == 'local' else '已导入'
         if task.get('acceptance_reason') == 'request_acceptance_stopped':

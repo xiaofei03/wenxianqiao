@@ -123,6 +123,26 @@ class DesktopWorker:
     def mcp_call(self, command):
         if not self.mcp_enabled or self.closing.is_set():
             return dict(error='mcp_not_enabled')
+        # Read-side status must not queue behind a slow filesystem or website
+        # checkpoint. Cached rows are account-scoped immutable presentation data;
+        # mutations still run on the owner thread with the original checks.
+        name=command.get('name')
+        if name in ('status','list_tasks'):
+            args=command.get('arguments',{})
+            try:
+                library_mcp.validate_tool(name,args)
+            except ValueError as exc:
+                return dict(error=str(exc))
+            account=self.owner or 'local'
+            if name=='status':
+                result=dict(logged_in=bool(self.site),account=self.owner,
+                            request_settings=self.mcp_request_settings,budget_scope='per_submission_batch',
+                            supported_destinations=['local','zotero'],zotero_requires_extension=True)
+                summary=self.library.cached_summary(account) if self.library is not None else None
+                if summary is not None:result['followup']=summary
+                return result
+            rows=self.library.cached_tasks(account,args.get('view','all')) if self.library is not None else None
+            if rows is not None:return dict(tasks=rows[-1000:])
         response = queue.Queue(maxsize=1)
         envelope = dict(action='mcp_call', command=command, response=response, cancelled=threading.Event())
         self.controls.put_nowait(envelope)

@@ -88,6 +88,8 @@ class TasksTests(unittest.TestCase):
     def tick(self, seconds=1):
         self.clock += seconds
         self.q.tick(self.site,'owner1')
+        # Let the real bounded daemon finish between simulated clock ticks.
+        if self.q.file_index.thread:self.q.file_index.thread.join(timeout=1)
 
     def test_complete_pdf_size_mismatch_recovered_without_site_or_new_token(self):
         task = self.seed('waiting')
@@ -409,7 +411,7 @@ class TasksTests(unittest.TestCase):
         self.assertEqual(self.job()['reason'],'request_status_recheck')
         self.assertEqual(self.job()['reserved'],10)
         self.site.html=detail(files=False,waiting=False).replace('>status<','>待确认<')
-        self.tick(300)
+        self.tick(300);self.tick()
         self.assertEqual(self.job()['state'],'awaiting_pdf')
         self.assertEqual(self.job()['site_status'],'answered')
         self.assertEqual(len(self.bridge.items),1)

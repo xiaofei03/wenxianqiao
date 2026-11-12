@@ -301,8 +301,10 @@ class Requests:
                     html=self.site.call('/assist/detail?id='+ident)
                     authenticated(html)
                     item=bot.detail_page(html,ident)
-                    if item.get('owner')!=self.owner or not item.get('doi'):
+                    if item.get('owner')!=self.owner:
                         raise pd.DownloadError('request_identity_mismatch')
+                    if not item.get('doi'):
+                        raise pd.DownloadError('request_history_incomplete')
                     if item.get('doi')==meta['doi']:matches.add(ident)
             if not next_links:
                 if len(matches) > 1:
