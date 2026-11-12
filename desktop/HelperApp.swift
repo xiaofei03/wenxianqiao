@@ -373,6 +373,7 @@ final class AppModel: ObservableObject {
     @Published var zoteroTarget = ""
     @Published var zoteroStatus = "请打开 Zotero 后连接"
     @Published var zoteroConnecting = false
+    @Published var zoteroFallbackAvailable = false
     @Published var zoteroResult = ""
     @Published var zoteroRecoveryPath = ""
     @Published var zoteroAppPath = ""
@@ -581,11 +582,14 @@ final class AppModel: ObservableObject {
             libraryPage=object["page"] as? Int ?? 0
             libraryFilteredTotal=object["filtered_total"] as? Int ?? libraryJobs.count
         case "library_submitted":
-            librarySubmitting=false; message=""
-            downloadPhase="已加入任务队列。等待结束后保留任务，稍后自动补全文。"
+            librarySubmitting=false; zoteroFallbackAvailable=false
+            message=Self.submissionSummary(object)
+            downloadPhase=message
         case "library_error":
             librarySubmitting=false
-            message=reasonLabel(object["reason"] as? String ?? "unknown")
+            let reason=object["reason"] as? String ?? "unknown"
+            zoteroFallbackAvailable=reason == "zotero_extension_required"
+            message=reasonLabel(reason)
         case "mcp_configured":
             aiEnabled=object["enabled"] as? Bool ?? false
         case "request_handoff":
@@ -953,11 +957,29 @@ final class AppModel: ObservableObject {
     func submitLibrary(from source:AppModel) {
         guard requireEmail(), let reward=Int(source.requestReward), let cap=Int(source.requestCap),
               let total=Int(source.batchCap), let wait=Double(source.requestWait) else { return }
-        source.librarySubmitting=true; source.message=""
+        source.librarySubmitting=true; source.message=""; source.zoteroFallbackAvailable=false
         send(["action":"library_submit","dois":source.downloadDOI,"destination":source.downloadDirectory,
               "destination_mode":source.destinationMode,"zotero_collection":source.zoteroCollectionKey,
               "enable_request":source.enableRequest,"reward":reward,"point_cap":cap,"batch_cap":source.doiCount > 1 ? total : cap,
               "wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward])
+    }
+    static func submissionSummary(_ object:[String:Any])->String {
+        let count=(object["task_ids"] as? [String] ?? []).count
+        var parts=[ProductContract.label("batch_submitted").replacingOccurrences(of:"{count}",with:String(count))]
+        for rejected in (object["rejected_inputs"] as? [[String:Any]] ?? []).prefix(100) {
+            guard let number=rejected["number"] as? Int, number > 0 else { continue }
+            let reason=reasonLabel(rejected["reason"] as? String ?? "batch_input_invalid")
+            parts.append(ProductContract.label("batch_rejected")
+                .replacingOccurrences(of:"{number}",with:String(number))
+                .replacingOccurrences(of:"{reason}",with:reason))
+        }
+        return parts.joined(separator:"\n")
+    }
+    func chooseLocalDownloadFallback() {
+        guard zoteroFallbackAvailable, !busy, !librarySubmitting else { return }
+        destinationMode="local"; zoteroFallbackAvailable=false
+        message=ProductContract.label("local_fallback_notice")
+        downloadPhase=message
     }
     static func normalizedDOI(_ value:String)->String {
         value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
@@ -1671,7 +1693,8 @@ struct PersonalDownloadView: View {
                 TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
                     .frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))
                     .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
-                Text("每行一个 DOI 或链接；先查免费全文。").font(.caption).foregroundStyle(Theme.muted)
+                Text(ProductContract.label("request_input_help")).font(.caption).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal:false,vertical:true)
             }
     }
     var titleSearch: some View {
@@ -1748,6 +1771,11 @@ struct PersonalDownloadView: View {
                             Text(target["name"] ?? "").tag(target["id"] ?? "")
                         }
                     }.disabled(active.busy || model.zoteroConnecting).accessibilityIdentifier("zotero-collection")
+                    if model.zoteroFallbackAvailable {
+                        Button(ProductContract.label("local_fallback_action"),action:model.chooseLocalDownloadFallback)
+                            .disabled(active.busy || model.librarySubmitting)
+                            .accessibilityIdentifier("zotero-local-fallback")
+                    }
                 }
             }
     }
@@ -2117,6 +2145,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             personalModel.zoteroTarget="C99"
             checks["zotero_collection_enables_start"] = personalModel.canDownload && personalModel.zoteroCollectionKey == "TESTKEY1"
             personalModel.destinationMode="local"
+            let fallbackTest=AppModel(launch:false,personal:true)
+            let fallbackInput="10.1234/test\nhttps://papers.ssrn.com/sol3/papers.cfm?abstract_id=1234567"
+            var fallbackCommands:[[String:Any]]=[]
+            fallbackTest.testCommandObserver={ fallbackCommands.append($0) }
+            fallbackTest.state="signed_out"
+            fallbackTest.downloadDOI=fallbackInput; fallbackTest.destinationMode="zotero"
+            fallbackTest.requestCap="100"; fallbackTest.batchCap="180"
+            fallbackTest.receive(["type":"library_error","reason":"zotero_extension_required"])
+            checks["missing_extension_does_not_switch_destination"] = fallbackTest.destinationMode == "zotero" && fallbackTest.zoteroFallbackAvailable
+            fallbackTest.chooseLocalDownloadFallback()
+            checks["local_fallback_requires_resubmit"] = fallbackTest.destinationMode == "local" && fallbackCommands.isEmpty && fallbackTest.message == ProductContract.label("local_fallback_notice")
+            checks["local_fallback_preserves_input_and_budget"] = fallbackTest.downloadDOI == fallbackInput && fallbackTest.requestCap == "100" && fallbackTest.batchCap == "180"
+            fallbackTest.receive(["type":"library_submitted","task_ids":["fixture-task"],"rejected_inputs":[["number":2,"reason":"input_url_unsupported"]]])
+            checks["partial_submission_reports_rejected_input"] = fallbackTest.message.contains("已加入 1 条") && fallbackTest.message.contains("第 2 条未加入") && fallbackTest.message.contains(reasonLabel("input_url_unsupported"))
+            checks["partial_submission_preserves_input"] = fallbackTest.downloadDOI == fallbackInput && !fallbackTest.librarySubmitting
             let requestView=PersonalDownloadView(model:personalModel,accountModel:model)
             checks["request_default_budget_valid"] = requestView.requestValid
             let filterTest=AppModel(launch:false)

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,30 @@ from desktop_worker import DesktopWorker
 
 
 class DesktopTests(unittest.TestCase):
+    def test_mixed_input_submission_reports_rejected_rows_and_preserves_policy(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'SCANSCI_EMAIL':'researcher@example.com'}):
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock();worker.library.submit.return_value=['TASK1']
+            command=dict(dois='10.1234/a\nhttps://journal.example/article/123',
+                         enable_request=False,destination_mode='local',destination=folder,
+                         reward=10,point_cap=120,batch_cap=200,wait_minutes=5,fast=True)
+            result=worker.submit_library(command)
+            self.assertEqual(result,dict(task_ids=['TASK1'],rejected_inputs=[dict(number=2,reason='input_url_unsupported')]))
+            submitted=worker.library.submit.call_args.args[0]
+            self.assertEqual(submitted['dois'],['10.1234/a'])
+            for key in ('reward','point_cap','batch_cap','wait_minutes','fast'):
+                self.assertEqual(submitted[key],command[key])
+            self.assertIsNone(worker.site)
+
+    def test_all_unsupported_links_do_not_create_queue_or_website_posts(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'SCANSCI_EMAIL':'researcher@example.com'}):
+            worker=DesktopWorker(folder,lambda _:None)
+            worker.library=MagicMock();worker.site=MagicMock()
+            result=worker.submit_library(dict(dois='https://journal.example/article/123',enable_request=True))
+            self.assertEqual(result['task_ids'],[])
+            self.assertEqual(result['rejected_inputs'],[dict(number=1,reason='input_url_unsupported')])
+            worker.library.submit.assert_not_called();worker.site.call.assert_not_called()
+
     def test_wrong_page_events_refresh_isolation_rows_immediately(self):
         with tempfile.TemporaryDirectory() as folder:
             worker=DesktopWorker(folder,lambda _:None)

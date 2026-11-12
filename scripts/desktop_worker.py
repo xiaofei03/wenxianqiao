@@ -240,15 +240,22 @@ class DesktopWorker:
     def submit_library(self, command):
         if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL','')):
             raise personal_download.DownloadError('contact_email_required')
-        dois = library_tasks.parse_dois(command.get('dois', command.get('doi','')))
+        from request_inputs import prepare_inputs
+        # Resolve only public GET inputs; no paid POST/import takes place here.
+        prepared = prepare_inputs(command.get('dois', command.get('doi','')),
+                                  self.root/'input-staging', self.closing)
+        dois = prepared['dois']
+        if not dois:
+            return dict(task_ids=[], rejected_inputs=prepared['rejected_inputs'])
         balance = None
         if command.get('enable_request', True) and len(dois) > 1:
             if not self.site:
                 raise personal_download.DownloadError('request_login_required')
             from account_points import balance as read_balance
             balance = read_balance(self.site.call('/assist/create'))
-        ids = self.library_engine().submit(command, self.owner, balance)
-        return dict(task_ids=ids)
+        values = dict(command, dois=dois, _resolved_input_pdfs=prepared['input_pdfs'])
+        ids = self.library_engine().submit(values, self.owner, balance)
+        return dict(task_ids=ids, rejected_inputs=prepared['rejected_inputs'])
 
     def emit(self, kind, **values):
         event = dict(type=kind, at=time.time(), **values)

@@ -1,9 +1,29 @@
 """Read-only metadata and PDF validation; no Zotero or requester code."""
 import hashlib,json,re,unicodedata,urllib.parse,urllib.request
+from html.parser import HTMLParser
 import os,time,uuid
 from pathlib import Path
 from pypdf import PdfReader
 MAX_BYTES=60*1024*1024
+
+def plain_title(value):
+    """Crossref titles may contain inline JATS/HTML, never show/post its markup."""
+    if not isinstance(value, str):
+        raise ValueError('Invalid title')
+    class Title(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts = []
+        def handle_data(self, text):
+            self.parts.append(text)
+    parser = Title()
+    parser.feed(value)
+    parser.close()
+    return re.sub(r'\s+', ' ', ''.join(parser.parts)).strip()
+
+def clean_metadata(meta):
+    """Also normalize old cache reads without altering their identity/provenance."""
+    return dict(meta, title=plain_title(meta['title']))
 
 def citation_locators(meta):
     """Do not infer article identifiers from digit count or DOI suffixes."""
@@ -71,7 +91,7 @@ def crossref(doi):
     m = remote_json('https://api.crossref.org/works/' + urllib.parse.quote(doi, safe=''))['message']
     if doi_normalize(m['DOI']) != doi:
         raise ValueError('Crossref DOI mismatch')
-    return dict(doi=doi, title=m['title'][0],
+    return dict(doi=doi, title=plain_title(m['title'][0]),
                 authors=[a.get('family', '') for a in m.get('author', [])],
                 creators=[dict(creatorType='author', firstName=a.get('given', ''), lastName=a.get('family', ''))
                           for a in m.get('author', []) if a.get('family')],
@@ -141,7 +161,7 @@ def fallback_metadata(doi, first_error, only=None):
             biblio = m.get('biblio') or {} if source == 'OpenAlex' else {}
             first = container.get('firstPage') or biblio.get('first_page') or ''
             last = container.get('lastPage') or biblio.get('last_page') or ''
-            return dict(doi=doi, title=title, authors=authors, creators=creators,
+            return dict(doi=doi, title=plain_title(title), authors=authors, creators=creators,
                         journal=container.get('title','') if source == 'DataCite' else ((m.get('primary_location') or {}).get('source') or {}).get('display_name',''),
                         volume=container.get('volume') or biblio.get('volume') or '',
                         issue=container.get('issue') or biblio.get('issue') or '',
@@ -211,7 +231,7 @@ def cached_crossref(root, doi, ttl=86400):
                 and entry.get('metadata_source') in ('Crossref','DataCite','OpenAlex')
                 and isinstance(entry.get('title'),str) and entry['title'].strip()
                 and isinstance(entry.get('licenses'),list)):
-            return entry, True
+            return clean_metadata(entry), True
     folder=Path(root)/'metadata-cache'
     path=folder/(hashlib.sha256(doi.encode()).hexdigest()+'.json')
     try:
@@ -219,7 +239,7 @@ def cached_crossref(root, doi, ttl=86400):
         meta=entry['metadata']; age=time.time()-entry['at']
         if (0 <= age <= ttl and meta['doi']==doi and meta['metadata_source'] in ('Crossref','DataCite','OpenAlex')
                 and isinstance(meta.get('title'),str) and isinstance(meta.get('licenses'),list)):
-            return meta, True
+            return clean_metadata(meta), True
     except (OSError, ValueError, KeyError, TypeError):
         pass
     if os.environ.get('BOOKBRIDGE_PARALLEL_METADATA') == '1':

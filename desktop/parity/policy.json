@@ -113,7 +113,12 @@
     "waiting_pdf",
     "imported",
     "accepted",
-    "missing_pdf"
+    "missing_pdf",
+    "request_input_help",
+    "local_fallback_action",
+    "local_fallback_notice",
+    "batch_submitted",
+    "batch_rejected"
   ],
   "tokens": [
     "accent",

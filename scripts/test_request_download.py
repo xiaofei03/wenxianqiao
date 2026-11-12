@@ -98,6 +98,44 @@ class RequestTests(unittest.TestCase):
         with patch('request_download.cached_crossref', return_value=(META, False)):
             return self.store.acquire(self.cache, DOI, self.stop, settings)
 
+    def test_real_yii_create_contract_reads_head_csrf_before_js_hidden_insertion(self):
+        # Observed 2026-11-12: raw authorized response has only head meta.
+        html=('<html><head><meta name="csrf-param" content="_csrf">'
+              '<meta name="csrf-token" content="FIXTURE_TOKEN"></head><body>'+
+              CREATE.replace('<input type="hidden" name="_csrf" value="PRIVATE">',
+                             '<input type="hidden" value="">')+'</body></html>')
+        original=self.site.call
+        self.site.call=lambda p,f=None: html if p=='/assist/create' and f is None else original(p,f)
+        self.acquire()
+        checks=[f for p,f in self.site.calls if p=='/assist/check-before-assist-create']
+        posts=[f for p,f in self.site.calls if p=='/assist/create' and f]
+        self.assertEqual(checks[0]['_csrf'],'FIXTURE_TOKEN')
+        self.assertEqual(posts[0]['_csrf'],'FIXTURE_TOKEN')
+        self.assertNotIn('',posts[0])
+
+    def test_missing_or_ambiguous_csrf_never_posts_or_spends(self):
+        empty=CREATE.replace('<input type="hidden" name="_csrf" value="PRIVATE">','')
+        for head in ('', '<head><meta name="csrf-token" content="X"></head>',
+                     '<head><meta name="csrf-param" content="other"><meta name="csrf-token" content="X"></head>',
+                     '<head><meta name="csrf-param" content="_csrf"><meta name="csrf-token" content="X"><meta name="csrf-token" content="Y"></head>'):
+            with self.subTest(head=head):
+                original=FakeSite().call
+                self.site.calls=[]
+                self.site.call=Mock(side_effect=lambda p,f=None: head+empty if p=='/assist/create' and f is None else original(p,f))
+                with self.assertRaisesRegex(pd.DownloadError,'request_form_changed:csrf'):
+                    self.acquire()
+                self.assertEqual(self.store.load(DOI)['reserved'],0)
+                self.assertFalse(any(c.args[0]=='/assist/create' and len(c.args)>1 and c.args[1]
+                                     for c in self.site.call.call_args_list))
+
+    def test_pending_existing_upload_gate_precedes_csrf_and_never_auto_accepts(self):
+        self.site.call=Mock(return_value=AUTH+'您有部分求助已经有人上传文件，但您还尚未处理，请先处理完毕再发起新的求助。')
+        with self.assertRaisesRegex(pd.DownloadError,'request_pending_acceptance'):
+            self.store.post(self.store.load(DOI),META,SETTINGS)
+        self.assertEqual(self.site.call.call_args_list[0].args,('/assist/create',))
+        self.assertEqual(self.site.call.call_count,1)
+        self.assertEqual(self.store.load(DOI)['reserved'],0)
+
     def test_post_download_validate_save_complete(self):
         with patch('request_download.cached_crossref', return_value=(META, False)):
             result = pd.download(self.cache, DOI, str(self.dest), self.stop,

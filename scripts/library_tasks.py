@@ -19,7 +19,7 @@ import assist_bot as bot
 import personal_download as pd
 import request_download as rd
 import request_acceptance as ra
-from paper_core import cached_crossref, doi_normalize, validate_pdf, parallel_metadata
+from paper_core import cached_crossref, doi_normalize, validate_pdf, parallel_metadata, plain_title
 from zotero_durable import DurableZotero
 
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
@@ -39,8 +39,9 @@ def parse_dois(value):
     if not values or len(values) > 100:
         raise pd.DownloadError('batch_doi_invalid')
     try:
-        result = list(dict.fromkeys(doi_normalize(v) for v in values if v))
-    except (ValueError, TypeError):
+        from request_inputs import classify
+        result = list(dict.fromkeys(classify(v)['doi'] for v in values if v))
+    except (ValueError, TypeError, KeyError, pd.DownloadError):
         raise pd.DownloadError('batch_doi_invalid') from None
     if not 1 <= len(result) <= MAX_BATCH_DOIS or any(len(v) > 512 for v in result):
         raise pd.DownloadError('batch_doi_invalid')
@@ -53,8 +54,12 @@ def compact_meta(meta, doi):
     kind = str(meta.get('resource_type', meta.get('type', 'unknown'))).lower()
     if kind in ('dataset', 'component', 'software', 'database', 'image', 'sound', 'model', 'physicalobject'):
         raise pd.DownloadError('request_resource_not_article')
-    return {k: meta[k] for k in ('doi','title','authors','creators','year','date','journal','page_range',
+    result = {k: meta[k] for k in ('doi','title','authors','creators','year','date','journal','page_range',
             'volume','issue','article_number','issn','publisher','resource_type','metadata_source','metadata_schema') if k in meta}
+    result['title'] = plain_title(result['title'])
+    if not result['title']:
+        raise pd.DownloadError('request_metadata_failed')
+    return result
 
 
 class Store:
@@ -104,6 +109,15 @@ class LibraryTasks:
         self.repair_stop = threading.Event()
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
         for task in self.store.rows():
+            # Existing queues may contain Crossref inline markup. Only normalize
+            # display/bibliographic text; keep destination, budget and receipts.
+            metadata = task.get('metadata')
+            if isinstance(metadata, dict) and isinstance(metadata.get('title'), str):
+                clean = plain_title(metadata['title'])
+                if clean and clean != metadata['title']:
+                    task['metadata'] = dict(metadata, title=clean)
+                    task['title'] = clean
+                    self.store.save(task)
             # v0.2.5 treated any non-waiting badge without a link as closed.
             # Re-read the original post once; never reset its spend or POST receipt.
             if (task['state'] == 'closed' and task.get('reason') == 'request_closed_without_pdf'
@@ -312,6 +326,12 @@ class LibraryTasks:
                         destination=str(folder.resolve()) if mode == 'local' else '', binding=binding,
                         paid=paid, settings=settings, state='queued', created=now, next_check=now,
                         reserved=0, failures=0)
+            source = command.get('_resolved_input_pdfs', {}).get(doi)
+            if source:
+                path = Path(source['pdf']).resolve()
+                if not path.is_relative_to((self.root/'input-staging').resolve()):
+                    raise pd.DownloadError('download_identity_failed')
+                task.update(input_pdf=str(path), metadata=compact_meta(source['metadata'],doi))
             self.store.save(task)
             ids.append(task['id'])
         self.snapshot(account)
@@ -348,6 +368,14 @@ class LibraryTasks:
 
     def _lookup(self, task, stop):
         cache = self.stage(task)
+        if task.get('input_pdf'):
+            source = Path(task['input_pdf'])
+            if (source.is_symlink() or not source.resolve().is_relative_to((self.root/'input-staging').resolve())
+                    or not source.is_file()):
+                raise pd.DownloadError('download_identity_failed')
+            target = cache/'provided.pdf'
+            shutil.copyfile(source, target)
+            return dict(result=dict(pdf=str(target),metadata=task['metadata']), metadata=task['metadata'])
         if task['mode'] == 'zotero' and hasattr(self.bridge, 'existing_pdf'):
             meta, _ = cached_crossref(cache, task['doi'])
             compact_meta(meta, task['doi'])

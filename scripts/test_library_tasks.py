@@ -120,11 +120,43 @@ class TasksTests(unittest.TestCase):
     def test_compact_metadata_preserves_published_page_count_guard(self):
         self.assertEqual(lt.compact_meta(dict(META, page_range='10-20'), DOI)['page_range'], '10-20')
 
+    def test_old_queued_markup_title_is_normalized_without_resetting_receipts(self):
+        task=self.seed('review')
+        task.update(title='<scp>AI</scp> washing',
+                    metadata=dict(META,title='<scp>AI</scp> washing'),
+                    reserved=20,request_id='REQ123',reason='request_form_changed:csrf')
+        self.q.store.save(task)
+        self.q.close()
+        self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
+        actual=self.job()
+        self.assertEqual(actual,dict(task,title='AI washing',metadata=dict(task['metadata'],title='AI washing')))
+        self.assertEqual(lt.compact_meta(task['metadata'],DOI)['title'],'AI washing')
+
     def test_dois_deduplicate_and_validate_limits(self):
         self.assertEqual(lt.parse_dois(DOI+'\nhttps://doi.org/'+DOI),[DOI])
+        self.assertEqual(lt.parse_dois('https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7541680'),
+                         ['10.2139/ssrn.7541680'])
         self.assertEqual(len(lt.parse_dois([f'10.1234/{i}' for i in range(30)])),30)
         for value in ('bad', '', [], [DOI]*101, [f'10.1234/{i}' for i in range(31)]):
             with self.assertRaises(pd.DownloadError): lt.parse_dois(value)
+
+    def test_verified_input_pdf_uses_normal_local_delivery_without_network_or_import(self):
+        folder=self.root/'input-staging'; folder.mkdir()
+        file=folder/'provided.pdf';make_pdf(file)
+        destination=self.root/'local-pdfs';destination.mkdir()
+        self.q.lookup=Mock(side_effect=AssertionError('provided PDF must not be fetched again'))
+        self.q.submit(dict(self.command,enable_request=False,destination_mode='local',
+                          destination=str(destination),zotero_collection='',
+                          _resolved_input_pdfs={DOI:dict(pdf=str(file),metadata=META)}),'owner1')
+        self.tick()
+        for future,_ in self.q.futures.values():future.result(timeout=2)
+        self.tick()
+        actual=self.job()
+        self.assertEqual(actual['state'],'complete')
+        self.assertTrue(Path(actual['path']).is_file())
+        self.assertEqual(actual['mode'],'local');self.assertNotIn('item_key',actual)
+        self.assertEqual(self.site.calls,[]);self.assertEqual(self.bridge.attached,{})
+        self.q.lookup.assert_not_called()
     def test_fast_poll_failure_still_backs_off(self):
         task=self.seed('waiting')
         self.q._error(task,pd.DownloadError('site_http_429'))

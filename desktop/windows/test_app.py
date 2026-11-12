@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QDialog, 
 from PySide6.QtGui import QPalette, QImage
 from PySide6.QtCore import QProcess, Qt, QRect
 from app import Window, Records, VERSION, ENGINE_VERSION, label
-from product_contract import CONTRACT, DEFAULTS, STATE_LABELS
+from product_contract import CONTRACT, DEFAULTS, STATE_LABELS, LABELS
 from theme import COLORS, PALETTE, STYLE_TEMPLATE, apply_theme, theme_colors
 
 QT = QApplication.instance() or QApplication([])
@@ -477,6 +477,46 @@ class UITests(unittest.TestCase):
         command = self.window.send.call_args.args[0]
         self.assertEqual(command['destination_mode'],'zotero')
         self.assertEqual(command['zotero_collection'],'ABCD1234')
+
+    def test_missing_zotero_extension_offers_explicit_local_fallback_without_submit(self):
+        self.window.configured = True
+        self.window.navigate(1)
+        self.window.destination_mode.setCurrentIndex(1)
+        original = '10.1234/test\nhttps://papers.ssrn.com/sol3/papers.cfm?abstract_id=1234567'
+        self.window.dois.setPlainText(original)
+        self.window.paper_cap.setValue(100)
+        self.window.batch_cap.setValue(180)
+        policy = self.window.policy()
+        self.window.send.reset_mock()
+        self.window.handle_event(dict(type='library_error',reason='zotero_extension_required'))
+        self.assertEqual(self.window.destination_mode.currentData(),'zotero')
+        self.assertTrue(self.window.zotero_local_fallback.isVisible())
+        self.window.send.assert_not_called()
+        self.window.zotero_local_fallback.click()
+        self.assertEqual(self.window.destination_mode.currentData(),'local')
+        self.assertEqual(self.window.dois.toPlainText(),original)
+        self.assertEqual(self.window.policy(),policy)
+        self.assertEqual(self.window.request_status.text(),LABELS['local_fallback_notice'])
+        self.assertFalse(self.window.zotero_local_fallback.isVisible())
+        self.window.send.assert_not_called()
+        self.window.submit()
+        command = self.window.send.call_args.args[0]
+        self.assertEqual(command['destination_mode'],'local')
+        self.assertEqual(command['dois'],original)
+        self.assertEqual(command['point_cap'],100)
+        self.assertEqual(command['batch_cap'],180)
+
+    def test_partial_submission_reports_rejected_input_numbers_and_preserves_input(self):
+        original = '10.1234/test\nhttps://journal.example/article/123'
+        self.window.dois.setPlainText(original)
+        self.window.handle_event(dict(type='library_submitted',task_ids=['A'],
+            rejected_inputs=[dict(number=2,reason='input_url_unsupported')]))
+        self.assertIn('已加入 1 条',self.window.request_status.text())
+        self.assertIn('第 2 条未加入',self.window.request_status.text())
+        self.assertIn('普通网页',self.window.request_status.text())
+        self.assertEqual(self.window.dois.toPlainText(),original)
+        self.assertIn('SSRN',self.window.dois.placeholderText())
+        self.assertEqual(self.window.dois.toolTip(),LABELS['request_input_help'])
 
     def test_scoped_logs_and_no_idle_repaint(self):
         self.window.handle_event(dict(type='log',scope='request',event=dict(stage='download',request_id='ONE')))

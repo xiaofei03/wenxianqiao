@@ -71,6 +71,31 @@ def authenticated(html):
     return root
 
 
+def form_csrf(root, form):
+    """Use only the token advertised by this authenticated create response.
+
+    Yii may add the hidden input client-side; the HTTP response then advertises
+    csrf-param/csrf-token in head instead. Missing/ambiguous values fail closed.
+    The token stays in memory and is never included in diagnostics.
+    """
+    hidden = [n.attrs.get('value', '') for n in form.all('input')
+              if n.attrs.get('name') == '_csrf' and n.attrs.get('type') == 'hidden']
+    if hidden:
+        if len(hidden) == 1 and isinstance(hidden[0], str) and hidden[0].strip():
+            return hidden[0]
+        raise pd.DownloadError('request_form_changed:csrf')
+    heads = root.all('head')
+    heads = list(heads)
+    if len(heads) != 1:
+        raise pd.DownloadError('request_form_changed:csrf')
+    metas = list(heads[0].all('meta'))
+    params = [n.attrs.get('content', '') for n in metas if n.attrs.get('name') == 'csrf-param']
+    tokens = [n.attrs.get('content', '') for n in metas if n.attrs.get('name') == 'csrf-token']
+    if params != ['_csrf'] or len(tokens) != 1 or not tokens[0].strip():
+        raise pd.DownloadError('request_form_changed:csrf')
+    return tokens[0]
+
+
 def config_from_page(html, file_id):
     marker = re.search(r'const\s+config\s*=\s*', html)
     try:
@@ -267,10 +292,11 @@ class Requests:
             raise pd.DownloadError('request_form_changed:action') from None
         fields = {}
         for n in form.all('input'):
-            if n.attrs.get('type') == 'hidden' or (n.attrs.get('type') == 'radio' and 'checked' in n.attrs):
-                fields[n.attrs.get('name', '')] = n.attrs.get('value', '')
-        if not fields.get('_csrf'):
-            raise pd.DownloadError('request_form_changed:csrf')
+            name = n.attrs.get('name', '')
+            if name and 'disabled' not in n.attrs and (n.attrs.get('type') == 'hidden'
+                    or (n.attrs.get('type') == 'radio' and 'checked' in n.attrs)):
+                fields[name] = n.attrs.get('value', '')
+        fields['_csrf'] = form_csrf(root, form)
         balance = required((n for n in root.all() if n.attrs.get('id') == 'point-has'), 'balance').text().strip()
         if not balance.isdigit() or settings['reward'] > int(balance):
             raise pd.DownloadError('request_insufficient_points')

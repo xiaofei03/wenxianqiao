@@ -3,10 +3,30 @@ from pathlib import Path
 import tempfile
 import unittest
 from reportlab.pdfgen import canvas
-from paper_core import validate_pdf
+from paper_core import validate_pdf, plain_title, cached_crossref
+import hashlib,json,time
+from unittest.mock import patch
 
 
 class CoreTests(unittest.TestCase):
+    def test_inline_publisher_markup_is_plain_text_not_lost_words(self):
+        self.assertEqual(plain_title('<scp>AI</scp> washing'), 'AI washing')
+        self.assertEqual(plain_title('CO<sub>2</sub> &amp; <i>AI</i>'), 'CO2 & AI')
+        self.assertEqual(plain_title('AI washing: How does it influence firm value?'),
+                         'AI washing: How does it influence firm value?')
+
+    def test_existing_metadata_cache_removes_inline_markup_without_network(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'metadata-cache'; path.mkdir()
+            meta=dict(doi='10.1234/test',title='<scp>AI</scp> washing',
+                      metadata_source='Crossref',licenses=[],authors=['Smith'])
+            (path/(hashlib.sha256(meta['doi'].encode()).hexdigest()+'.json')).write_text(
+                json.dumps(dict(at=time.time(),metadata=meta)))
+            with patch('lookup_state.configured_state',return_value=None), patch('paper_core.crossref') as network:
+                actual,reused=cached_crossref(root,meta['doi'])
+            self.assertTrue(reused); network.assert_not_called()
+            self.assertEqual(actual,dict(meta,title='AI washing'))
+
     def test_doi_hyperlink_keeps_identity_when_glyph_text_is_split(self):
         meta = {'doi':'10.1234/test', 'title':'Example Study', 'authors':['Smith']}
         with tempfile.TemporaryDirectory() as root:

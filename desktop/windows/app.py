@@ -568,7 +568,8 @@ class Window(QMainWindow):
         self.doi_count = QLabel('论文 DOI · 0 / 30 篇')
         input_box.addWidget(self.doi_count)
         self.dois = QPlainTextEdit()
-        self.dois.setPlaceholderText('每行一个 DOI 或 doi.org 链接\n先查免费全文，只对缺失全文求助。')
+        self.dois.setPlaceholderText(LABELS['request_input_help'])
+        self.dois.setToolTip(LABELS['request_input_help'])
         self.dois.setMaximumHeight(130)
         self.dois.setMinimumHeight(100)
         self.dois.textChanged.connect(lambda:self.doi_count.setText(f'论文 DOI · {len(self.doi_tokens())} / 30 篇'))
@@ -607,6 +608,11 @@ class Window(QMainWindow):
         self.zotero_target = row(self.collections,self.refresh_button)
         self.zotero_target.hide()
         target_box.addWidget(self.zotero_target)
+        self.zotero_local_fallback = button(LABELS['local_fallback_action'],self.choose_local_download_fallback)
+        self.zotero_local_fallback.setObjectName('zotero-local-fallback')
+        self.zotero_local_fallback.hide()
+        self.zotero_fallback_available = False
+        target_box.addWidget(self.zotero_local_fallback)
         target_box.addWidget(QLabel('支持中文路径；已有文件不会被覆盖。'))
         target_box.addStretch()
         grid.addLayout(target_box,1)
@@ -1017,11 +1023,15 @@ class Window(QMainWindow):
             self.notice(event.get('reason','操作未完成'))
             if kind == 'library_error':
                 self.request_status.setText(reason_label(event.get('reason','')))
+                self.zotero_fallback_available = event.get('reason') == 'zotero_extension_required'
+                self.zotero_local_fallback.setVisible(self.zotero_fallback_available and self.destination_mode.currentData() == 'zotero')
             if kind == 'error' and self.pending_provider_config is not None:
                 self.pending_provider_config = None
                 self.provider_error.setText(reason_label(event.get('reason','')))
         elif kind == 'library_submitted':
-            self.request_status.setText(f"已加入 {len(event.get('task_ids',[]))} 篇；尚不代表 PDF 已完成。")
+            self.zotero_fallback_available = False
+            self.zotero_local_fallback.hide()
+            self.request_status.setText(self.submission_summary(event))
         elif kind == 'points' and event.get('field') == 'current' and event.get('ok'):
             self.account.setText('现有积分 ' + str(event.get('value','未获取')))
         elif kind == 'checkin':
@@ -1208,8 +1218,29 @@ class Window(QMainWindow):
         self.destination_buttons[1 if zotero else 0].setChecked(True)
         self.local_target.setVisible(not zotero)
         self.zotero_target.setVisible(zotero)
+        self.zotero_local_fallback.setVisible(zotero and self.zotero_fallback_available)
         if zotero:
             self.send({'action':'library_zotero_probe'})
+
+    @staticmethod
+    def submission_summary(event):
+        parts = [LABELS['batch_submitted'].format(count=len(event.get('task_ids',[])))]
+        for rejected in event.get('rejected_inputs',[])[:100]:
+            number = rejected.get('number')
+            if type(number) is not int or number <= 0:
+                continue
+            parts.append(LABELS['batch_rejected'].format(number=number,
+                reason=reason_label(rejected.get('reason','batch_input_invalid'))))
+        return '\n'.join(parts)
+
+    def choose_local_download_fallback(self):
+        if not self.zotero_fallback_available:
+            return
+        self.zotero_fallback_available = False
+        self.destination_mode.setCurrentIndex(self.destination_mode.findData('local'))
+        self.zotero_local_fallback.hide()
+        self.request_status.setText(LABELS['local_fallback_notice'])
+        self.destination.setFocus()
 
     def submit(self):
         if not self.configured:
@@ -1223,6 +1254,8 @@ class Window(QMainWindow):
         if command['destination_mode'] == 'zotero' and not command['zotero_collection']:
             self.notice('请刷新并明确选择 Zotero 分类。')
             return
+        self.zotero_fallback_available = False
+        self.zotero_local_fallback.hide()
         self.send(command)
 
     def filter_changed(self):
