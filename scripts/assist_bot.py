@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -482,11 +483,19 @@ class Site:
                     progress('read_context_retry', method=method, route=route)
                     continue
                 raise
-            except (TimeoutError, urllib.error.URLError) as error:
+            except (TimeoutError, urllib.error.URLError, ssl.SSLError, ConnectionError, socket.gaierror) as error:
+                cause = getattr(error, 'reason', error)
+                if isinstance(cause, ssl.SSLCertVerificationError):
+                    progress('site_transport_failure', method=method, route=route,
+                             failure='tls_certificate_error', reason='site_tls_certificate_error')
+                    raise Halt('site_tls_certificate_error') from None
                 timeout = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
                 if timeout and fields is None and attempt == 1:
                     progress('read_timeout_retry', method=method, route=route)
                     continue
+                if isinstance(cause, ssl.SSLError):
+                    progress('site_transport_failure', method=method, route=route,
+                             failure='tls_connection_error', reason='site_transport_error')
                 raise Halt('site_timeout' if timeout else 'site_transport_error') from None
             progress('site_response', method=method, route=route,
                      seconds=round(time.monotonic() - started, 2),

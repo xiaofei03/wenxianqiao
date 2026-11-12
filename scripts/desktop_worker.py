@@ -720,10 +720,8 @@ class DesktopWorker:
                 if not transient or uncertain or self.closing.is_set() or self.requested_stop.is_set():
                     raise
                 failures += 1
-                if failures >= 3:
-                    raise bot.Halt('network_unavailable_after_bounded_retries') from None
                 bot.STOP.clear()
-                delay = min(15 * 2 ** (failures - 1), max(0, end - time.monotonic()))
+                delay = min(15 * 2 ** min(failures - 1, 3), max(0, end - time.monotonic()))
                 self.status('recovering', str(exc))
                 self.log(dict(stage='network_backoff', delay_seconds=delay, attempt=failures))
                 bot.STOP.wait(delay)

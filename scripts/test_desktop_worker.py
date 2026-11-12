@@ -339,23 +339,36 @@ class DesktopTests(unittest.TestCase):
                 site.call('/assist/upload-request', {'_csrf':'secret'})
             self.assertEqual(site._call_once.call_count, 1)
 
-    def test_recovery_is_bounded_and_unknown_write_never_restarted(self):
+    def test_recovery_backoff_is_capped_and_unknown_write_never_restarted(self):
         for uncertain in (False, True):
             with tempfile.TemporaryDirectory() as folder:
                 events=[]
                 worker=DesktopWorker(folder, events.append)
                 worker.site, worker.owner = MagicMock(), 'ME'
                 worker.ledger = bot.Ledger(Path(folder)/'account')
+                failures = 0
                 def broken(*_):
+                    nonlocal failures
+                    failures += 1
                     if uncertain:
                         worker.ledger.save('ID1', 'posting_uncertain', {})
+                    if not uncertain and failures == 7:
+                        bot.STOP.set()
+                        return []
                     bot.STOP.set()
                     raise bot.Halt('site_http_503')
                 with patch('assist_bot.scan_filtered', side_effect=broken) as scan, \
                      patch.object(bot.STOP, 'wait', return_value=False):
-                    with self.assertRaisesRegex(bot.Halt, 'site_http_503' if uncertain else 'network_unavailable'):
+                    if uncertain:
+                        with self.assertRaisesRegex(bot.Halt, 'site_http_503'):
+                            worker.run({'hours':1})
+                    else:
                         worker.run({'hours':1})
-                self.assertEqual(scan.call_count, 1 if uncertain else 3)
+                self.assertEqual(scan.call_count, 1 if uncertain else 7)
+                if not uncertain:
+                    delays=[e['event']['delay_seconds'] for e in events
+                            if e.get('event',{}).get('stage')=='network_backoff']
+                    self.assertEqual(delays,[15,30,60,120,120,120])
                 worker.close_account()
                 bot.STOP.clear()
 

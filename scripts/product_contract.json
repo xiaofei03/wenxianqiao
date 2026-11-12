@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "release": {
-    "product_version": "0.5.2",
-    "engine_version": "0.3.1",
+    "product_version": "0.5.4",
+    "engine_version": "0.3.3",
     "protocol_version": 1,
-    "build": 59
+    "build": 61
   },
   "invitation": {
     "required": true,
@@ -319,6 +319,7 @@
     "site_wrong_detail_page": "网站返回错页，当前页面不可用于上传。",
     "site_timeout": "网站读取超时。",
     "site_transport_error": "网站网络连接中断。",
+    "site_tls_certificate_error": "网站证书验证失败，已停止连接；请检查系统时间、网络代理与证书设置。",
     "network_unavailable_after_bounded_retries": "多次读取仍失败，请检查网络后重试。",
     "browser_verification_required": "网站要求手动验证，程序不会绕过。",
     "upload_checks_complete": "上传状态核对完成，没有重传文件。",
@@ -448,6 +449,7 @@
     "account_refresh_failed": "余额检查暂未完成",
     "storage_upload": "上传文件",
     "network_backoff": "等待网络恢复",
+    "site_transport_failure": "网站连接暂时失败",
     "read_server_retry": "重试网站读取",
     "read_context_retry": "重新读取网站页面",
     "read_timeout_retry": "读取超时重试",

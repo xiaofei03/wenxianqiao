@@ -70,7 +70,7 @@ def format_log(facts, detail=False):
         # Same safe protocol fields only; never dump a whole incoming object.
         keys = ('stage','request_id','doi','result','status','summary','reason','source','phase',
                 'route','method','host','seconds','delay_seconds','http_status','response_code',
-                'error_type','errno','winerror')
+                'error_type','failure','errno','winerror')
         return timestamp(facts)+' · '.join(f'{k}={clean(facts[k])}' for k in keys if facts.get(k) is not None)
     if stage in DETAIL_ONLY:
         return None
