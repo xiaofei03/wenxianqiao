@@ -98,6 +98,11 @@ QWidget#sidePanel QPushButton:focus { padding: 4px 9px; }
 QWidget#sidePanel QPushButton#nav { padding: 7px 12px; }
 QWidget#sidePanel QPushButton#nav:focus { padding: 6px 11px; }
 QWidget#sidePanel QLineEdit, QWidget#sidePanel QSpinBox { padding: 5px 7px; min-height: 18px; }
+QWidget#sidePanel QSpinBox#runNumber { padding: 1px; min-height: 18px; }
+QWidget#sidePanel QPushButton#numberStep { min-width: 26px; max-width: 26px; min-height: 28px; max-height: 28px; padding: 0; color: $ink; background: $surface; border: 1px solid $border; border-radius: 5px; font-size: 18px; font-weight: 600; }
+QWidget#sidePanel QPushButton#numberStep:hover { background: $active_surface; border-color: $focus; }
+QWidget#sidePanel QPushButton#numberStep:focus { min-width: 24px; max-width: 24px; min-height: 26px; max-height: 26px; padding: 0; border: 2px solid $focus; }
+QWidget#sidePanel QPushButton#numberStep:disabled { color: $disabled_ink; background: $disabled_surface; border-color: $divider; }
 QLabel#heading { font-size: 26px; font-weight: 700; color: $ink; }
 QLabel#brand { font-size: 22px; font-weight: 700; color: $side_ink; }
 QLabel#section { color: $side_ink; font-weight: 600; padding-top: 2px; }

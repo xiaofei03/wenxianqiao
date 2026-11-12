@@ -1,8 +1,9 @@
 """Bounded, keyed task cards; presentation only, no network or persistence."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QWidget, QScrollArea, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSizePolicy, QFrame)
+    QLabel, QLineEdit, QPushButton, QSizePolicy, QFrame, QApplication)
 from app_presentation import library_task_label, reason_label
+from product_contract import RELEASE
 
 
 def plain_label(text='', muted=False):
@@ -19,10 +20,12 @@ def plain_label(text='', muted=False):
 class TaskCard(QFrame):
     action = Signal(str, str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, mode='request'):
         super().__init__(parent)
         self.setObjectName('taskCard')
         self.record = None
+        self.mode = mode
+        self.primary_action = ''
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 12, 0, 12)
         layout.setSpacing(6)
@@ -36,28 +39,61 @@ class TaskCard(QFrame):
         header.addWidget(self.title, 3)
         header.addWidget(self.state, 1)
         layout.addLayout(header)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.primary = QPushButton('立即核对')
+        self.primary.setObjectName('taskAction')
+        self.primary.clicked.connect(lambda:self.action.emit(self.primary_action,str(self.record.get('id',''))))
+        self.details_toggle = QPushButton('查看详情')
+        self.details_toggle.setObjectName('taskLink')
+        self.details_toggle.setCheckable(True)
+        self.details_toggle.toggled.connect(self.toggle_details)
+        actions.addWidget(self.primary)
+        actions.addWidget(self.details_toggle)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.details = QWidget()
+        details_layout = QVBoxLayout(self.details)
+        details_layout.setContentsMargins(0,4,0,0)
+        details_layout.setSpacing(6)
         self.doi = QLineEdit()
         self.doi.setReadOnly(True)
         self.doi.setObjectName('taskDOI')
         self.doi.setAccessibleName('论文 DOI')
-        layout.addWidget(self.doi)
+        doi_row = QHBoxLayout()
+        doi_row.addWidget(self.doi,1)
+        self.copy_doi = QPushButton('复制 DOI')
+        self.copy_doi.clicked.connect(lambda:QApplication.clipboard().setText(self.doi.text()))
+        doi_row.addWidget(self.copy_doi)
+        details_layout.addLayout(doi_row)
         self.notes = plain_label(muted=True)
         self.notes.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        layout.addWidget(self.notes)
-        actions = QHBoxLayout()
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(8)
+        details_layout.addWidget(self.notes)
+        self.facts = plain_label(muted=True)
+        self.facts.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        details_layout.addWidget(self.facts)
         self.buttons = {}
         for key, text in [('item', '查看 Zotero 条目'), ('request', '查看求助'),
-                          ('library_retry', '重新核对'), ('library_cancel', '停止跟踪')]:
-            if key == 'library_retry':
-                actions.addStretch()
+                          ('library_cancel', '停止跟踪'),('library_archive','归档记录'),('library_restore','恢复记录')]:
             button = QPushButton(text)
             button.setObjectName('taskAction' if key.startswith('library_') else 'taskLink')
             button.clicked.connect(lambda checked=False, k=key: self.action.emit(k, str(self.record.get('id', ''))))
             self.buttons[key] = button
-            actions.addWidget(button)
-        layout.addLayout(actions)
+            button.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
+            details_layout.addWidget(button)
+        layout.addWidget(self.details)
+        self.details.hide()
+
+    def toggle_details(self, expanded):
+        self.details.setVisible(expanded)
+        self.details_toggle.setText('收起详情' if expanded else '查看详情')
+
+    @staticmethod
+    def timestamp(value):
+        if type(value) in (int,float) and value > 0:
+            from datetime import datetime
+            return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+        return str(value) if value else ''
 
     def update_record(self, record):
         if record == self.record:
@@ -76,31 +112,76 @@ class TaskCard(QFrame):
         for field in ('acceptance_reason', 'reason', 'metadata_reason'):
             if record.get(field):
                 notes.append(('资料补全：' if field == 'metadata_reason' else '') + reason_label(record[field]))
+        error = record.get('last_error')
+        if isinstance(error,dict) and error.get('reason'):
+            text = '历史错误：' + reason_label(error['reason'])
+            if error.get('at'):
+                text += ' · ' + self.timestamp(error['at'])
+            if error.get('version'):
+                text += ' · 版本 ' + str(error['version'])
+            notes.append(text)
         self.notes.setText('\n'.join(notes))
         self.notes.setVisible(bool(notes))
+        facts = []
+        for key,name in (('destination','保存位置'),('collection','Zotero 分类'),('path','PDF 文件'),
+                         ('reserved','已预留积分'),('point_cap','单篇累计上限'),('batch_cap','原批次总上限')):
+            if record.get(key) not in (None,''):
+                facts.append(f'{name}：{record[key]}')
+        for key,name in (('last_checked_at','最近核对'),('last_activity_at','最近有效活动'),
+                         ('last_attempt_at','最近尝试'),('archived_at','归档时间')):
+            if record.get(key):
+                facts.append(f'{name}：{self.timestamp(record[key])}')
+        if record.get('attempt_version'):
+            facts.append('尝试版本：'+str(record['attempt_version']))
+        facts.append(f"当前版本：{RELEASE['product_version']} · build {RELEASE['build']} · 引擎 {RELEASE['engine_version']}")
+        self.facts.setText('\n'.join(facts))
+        if self.mode == 'help':
+            self.primary_action = 'help_reconcile' if record.get('state') in ('posting_uncertain','storage_response_uncertain','upload_uncertain') else 'request'
+            self.primary.setText('核实待确认上传' if self.primary_action == 'help_reconcile' else '查看求助')
+        else:
+            self.primary_action = 'library_reconcile'
+            self.primary.setText(str(record.get('action_label') or '立即核对'))
+            if record.get('next_action') == 'open_request':
+                self.primary_action = 'request'
+            elif record.get('next_action') == 'open_file':
+                self.primary_action = 'open_file'
+            elif record.get('next_action') == 'connect_zotero':
+                self.primary_action = 'connect_zotero'
+            elif record.get('next_action') == 'choose_destination':
+                self.primary_action = 'choose_destination'
+            elif record.get('next_action') in ('details','none'):
+                self.primary_action = 'details'
+            elif record.get('next_action') == 'resume' or record.get('automation_paused'):
+                self.primary_action = 'task_resume'
+                self.primary.setText('继续自动跟进')
+        # The disclosure is the sole action when the task only needs details.
+        self.primary.setVisible(self.primary_action != 'details')
         import re
         self.buttons['item'].setVisible(bool(re.fullmatch(r'[A-Z0-9]{8}', str(record.get('item_key', '')))))
         self.buttons['request'].setVisible(bool(re.fullmatch(r'[A-Za-z0-9]{1,40}', str(record.get('request_id', '')))))
-        self.buttons['library_retry'].setVisible(record.get('state') in ('review', 'cancelled', 'closed'))
-        self.buttons['library_cancel'].setVisible(record.get('state') not in ('complete', 'cancelled', 'closed', 'review')
-            or record.get('tracking_acceptance') is True or acceptance == 'pending')
+        self.primary.setEnabled(self.primary_action != 'request' or bool(re.fullmatch(r'[A-Za-z0-9]{1,40}',str(record.get('request_id',record.get('id','') if self.mode=='help' else '')))))
+        self.buttons['library_cancel'].setVisible(self.mode=='request' and (record.get('state') not in ('complete', 'cancelled', 'closed')
+            or record.get('tracking_acceptance') is True or acceptance == 'pending'))
+        self.buttons['library_archive'].setVisible(self.mode=='request' and bool(record.get('can_archive')) and not record.get('archived_at'))
+        self.buttons['library_restore'].setVisible(self.mode=='request' and bool(record.get('archived_at')))
 
 
 class TaskCards(QScrollArea):
     action = Signal(str, str)
 
-    def __init__(self):
+    def __init__(self, mode='request'):
         super().__init__()
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setMinimumHeight(100)
+        self.mode = mode
         self.content = QWidget()
         self.content.setObjectName('page')
         self.column = QVBoxLayout(self.content)
         self.column.setContentsMargins(0, 0, 4, 0)
         self.column.setSpacing(0)
-        self.empty = plain_label('任务会保留进度；登录后继续跟踪全文与采纳。', muted=True)
+        self.empty = plain_label('当前没有待办', muted=True)
         self.column.addWidget(self.empty)
         self.column.addStretch()
         self.setWidget(self.content)
@@ -125,14 +206,13 @@ class TaskCards(QScrollArea):
                 card.deleteLater()
             for index, (key, record) in enumerate(zip(keys, rows)):
                 if key not in self.cards:
-                    card = self.cards[key] = TaskCard()
+                    card = self.cards[key] = TaskCard(mode=self.mode)
                     card.action.connect(self.action)
                 card = self.cards[key]
                 if self.column.indexOf(card) != index + 1:
                     self.column.insertWidget(index + 1, card)
                 card.update_record(record)
-            self.empty.setText('此状态暂无任务；可切换为全部查看。' if self.filtered else
-                               '任务会保留进度；登录后继续跟踪全文与采纳。')
+            self.empty.setText('没有符合条件的记录' if self.filtered else '当前没有待办')
             self.empty.setVisible(not rows)
         finally:
             self.setUpdatesEnabled(True)

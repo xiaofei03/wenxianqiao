@@ -34,6 +34,24 @@ def options(command):
                 auto_reward=command.get('auto_reward', False))
 
 
+def history_page(html,route):
+    """A signed-in unrelated page is not evidence that own history is empty."""
+    root=authenticated(html)
+    headings=[n.text() for tag in ('title','h1','h2','h3') for n in root.all(tag)]
+    if not any(any(label in text for label in ('我的文献求助','我的求助')) for text in headings):
+        raise pd.DownloadError('request_history_incomplete')
+    current=parse_qs(urlsplit(route).query).get('page',['1'])[0]
+    if not current.isdigit():raise pd.DownloadError('request_history_incomplete')
+    nexts=[a for a in root.all('a') if a.text().strip() in ('下一页','下页') or a.attrs.get('rel')=='next']
+    if len(nexts)>1:raise pd.DownloadError('request_history_incomplete')
+    for anchor in root.all('a'):
+        target=urlsplit(anchor.attrs.get('href',''))
+        page=parse_qs(target.query).get('page',[''])[0]
+        if target.path=='/my/assist-my' and page.isdigit() and int(page)>int(current) and not nexts:
+            raise pd.DownloadError('request_history_incomplete')
+    return root,nexts
+
+
 def minimum_reward(check):
     """Only the observed minimum-price confirmation, never generic code=2."""
     if type(check.get('code')) is not int or check['code'] != 2:
@@ -265,7 +283,7 @@ class Requests:
         html = self.site.call('/assist/detail?id=' + ident)
         authenticated(html)
         item = bot.detail_page(html, ident)
-        if item['owner'] != self.owner or item['doi'] != meta['doi'] or norm(item['title']) != norm(meta['title']):
+        if item['owner'] != self.owner or item['doi'] != meta['doi']:
             raise pd.DownloadError('request_identity_mismatch')
         return html, item
 
@@ -276,13 +294,16 @@ class Requests:
             if route in visited:
                 raise pd.DownloadError('request_history_incomplete')
             visited.add(route)
-            root = authenticated(self.site.call(route))
+            root,next_links = history_page(self.site.call(route),route)
             for a in root.all('a'):
                 ident = bot.request_id(a.attrs.get('href', ''))
-                if ident and norm(a.text()) == norm(meta['title']):
-                    matches.add(ident)
-            next_links = [a for a in root.all('a') if a.text().strip() in ('下一页', '下页')
-                          or a.attrs.get('rel') == 'next']
+                if ident:
+                    html=self.site.call('/assist/detail?id='+ident)
+                    authenticated(html)
+                    item=bot.detail_page(html,ident)
+                    if item.get('owner')!=self.owner or not item.get('doi'):
+                        raise pd.DownloadError('request_identity_mismatch')
+                    if item.get('doi')==meta['doi']:matches.add(ident)
             if not next_links:
                 if len(matches) > 1:
                     raise pd.DownloadError('request_duplicate_review')
@@ -393,12 +414,12 @@ class Requests:
         job.update(state='waiting', request_id=ident)
         self.save(job)
 
-    def ensure(self, meta, settings):
+    def ensure(self, meta, settings, existing_checked=False):
         """Create/reconcile once; the durable scheduler owns subsequent polling."""
         job = self.load(meta['doi'])
         if not job.get('request_id'):
             self.progress('checking_existing_requests')
-            ident = self.existing(meta)
+            ident = None if existing_checked else self.existing(meta)
             if ident:
                 job.update(request_id=ident, state='waiting')
                 self.save(job)

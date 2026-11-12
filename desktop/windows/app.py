@@ -15,11 +15,11 @@ if not getattr(sys, 'frozen', False):
 from platform_runtime import data_root, protect_path, lock_file, save_private_json, load_private_json, installer_guard
 from worker_protocol import diagnostic_event
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QIcon, QPixmap, QDesktopServices
+from PySide6.QtGui import QIcon, QPixmap, QDesktopServices, QAction
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
-    QScrollArea, QGraphicsOpacityEffect, QDialog, QButtonGroup, QSizePolicy)
+    QScrollArea, QGraphicsOpacityEffect, QDialog, QButtonGroup, QSizePolicy, QSystemTrayIcon, QMenu)
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
@@ -29,7 +29,7 @@ from celebration import UploadCelebrationGate, UploadConfetti
 from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
 VERSION = RELEASE['product_version']
 ENGINE_VERSION = RELEASE['engine_version']
-FILTERS = [('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
+FILTERS = [('current','当前待办'),('history','历史记录'),('all','全部'),('missing_pdf','缺少 PDF'),('processing','处理中'),('waiting','待全文'),
            ('acceptance','待采纳'),('complete','已完成'),('review','需处理'),('stopped','已停止'),('closed','已关闭')]
 STATES = dict(FILTERS) | STATE_LABELS
 REASONS = REASON_LABELS
@@ -60,6 +60,34 @@ def spin(value, lower, upper):
     field.setRange(lower, upper)
     field.setValue(value)
     return field
+
+
+def number_adjuster(field, title):
+    """Large explicit steps around the native editable, keyboard-aware field."""
+    field.setButtonSymbols(QSpinBox.NoButtons)
+    field.setObjectName('runNumber')
+    field.setMinimumWidth(48)
+    field.setFixedHeight(34)
+    field.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+    controls=[]
+    for symbol,description,step in [('−',LABELS['number_decrease'],field.stepDown),('+',LABELS['number_increase'],field.stepUp)]:
+        control=button(symbol,step)
+        control.setObjectName('numberStep')
+        control.setFixedSize(28,int(TOKENS['control_height']))
+        control.setAccessibleName(description+title)
+        control.setToolTip(description+title)
+        control.setAutoRepeat(True)
+        controls.append(control)
+    decrease,increase=controls
+    container=row(decrease,field,increase)
+    container.layout().setSpacing(2)
+    container.layout().setStretch(1,1)
+    def bounds():
+        decrease.setEnabled(field.value()>field.minimum())
+        increase.setEnabled(field.value()<field.maximum())
+    field.valueChanged.connect(bounds)
+    bounds()
+    return container,decrease,increase
 
 
 class Records(QAbstractTableModel):
@@ -122,7 +150,7 @@ class SettingsDialog(QDialog):
 
 
 class Window(QMainWindow):
-    def __init__(self, root, launch=True):
+    def __init__(self, root, launch=True, isolated=None):
         super().__init__()
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -137,6 +165,13 @@ class Window(QMainWindow):
         self.configured = False
         self.closing = False
         self.finished = not launch
+        self.isolated_mode = not launch if isolated is None else bool(isolated)
+        self.followup_paused = False
+        self.observation_pending = False
+        self.auto_resume_enabled = True
+        self.current_account = ''
+        self.followup_overview = {}
+        self.tray = None
         self.saw_idle = False
         self.engine_exit_code = None
         self.engine_error = None
@@ -201,6 +236,13 @@ class Window(QMainWindow):
         self.log_timer.timeout.connect(self.render_logs)
         self.log_timer.start(200)
         self.restore_fields()
+        self.setup_background_controls()
+        self.last_background_check = time.time()
+        self.wake_timer = QTimer(self)
+        self.wake_timer.setInterval(30000)
+        self.wake_timer.timeout.connect(self.check_resume)
+        if not self.isolated_mode:
+            self.wake_timer.start()
         self.queued_restore = True
         if launch:
             command = self.engine_command()
@@ -210,6 +252,120 @@ class Window(QMainWindow):
         if getattr(sys,'frozen',False):
             return [str(Path(sys.executable).parent/'engine'/'helper-engine.exe')]
         return [sys.executable, str(SOURCE/'scripts'/'desktop_worker.py')]
+
+    def setup_background_controls(self):
+        self.tray_menu = QMenu(self)
+        self.tray_open = QAction(LABELS.get('open_window','打开窗口'),self)
+        self.tray_open.triggered.connect(self.open_main_window)
+        self.tray_pause = QAction(LABELS.get('followup_pause','暂停自动跟进'),self)
+        self.tray_pause.triggered.connect(self.toggle_followup)
+        self.tray_quit = QAction(LABELS.get('quit_app','退出文献桥'),self)
+        self.tray_quit.setShortcut('Ctrl+Q')
+        self.tray_quit.triggered.connect(self.request_exit)
+        self.addAction(self.tray_quit)
+        self.tray_menu.addAction(self.tray_open)
+        self.tray_menu.addAction(self.tray_pause)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction(self.tray_quit)
+        if not self.isolated_mode and QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self.windowIcon(),self)
+            self.tray.setContextMenu(self.tray_menu)
+            self.tray.activated.connect(lambda reason:self.open_main_window()
+                if reason in (QSystemTrayIcon.Trigger,QSystemTrayIcon.DoubleClick) else None)
+            self.tray.setToolTip('文献桥')
+            self.tray.show()
+        if not self.isolated_mode:
+            QApplication.instance().setQuitOnLastWindowClosed(False)
+
+    def open_main_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def toggle_followup(self):
+        self.send(dict(action='library_pause',paused=False if not self.auto_resume_enabled else not self.followup_paused))
+
+    def check_resume(self):
+        now = time.time()
+        elapsed = now-self.last_background_check
+        self.last_background_check = now
+        # A resumed timer fires once; missed rounds are never replayed in a burst.
+        if elapsed > 90 and self.logged_in and not self.closing:
+            self.send(dict(action='library_reconcile',observe_only=True))
+
+    def update_followup_status(self, event):
+        self.followup_paused = bool(event.get('followup_paused',False))
+        self.observation_pending = bool(event.get('observation_pending',False))
+        self.auto_resume_enabled = bool(event.get('auto_resume_enabled',True))
+        overview = event.get('overview') or {}
+        self.followup_overview = overview
+        current = overview.get('current',event.get('counts',{}).get('current'))
+        history = overview.get('history',event.get('counts',{}).get('history'))
+        attention = overview.get('needs_action',event.get('counts',{}).get('review',0))
+        self.current_view.setText(LABELS['tasks_current'] + (f' · {current}' if type(current) is int and current >= 0 else ''))
+        self.history_view.setText(LABELS['tasks_history'] + (f' · {history}' if type(history) is int and history >= 0 else ''))
+        self.tray_open.setText(LABELS['open_window'] + (f' · 需处理 {attention}' if attention else ''))
+        caption = (LABELS['followup_start'] if not self.auto_resume_enabled and not self.observation_pending else
+                   LABELS['followup_resume'] if self.followup_paused else LABELS['followup_pause'])
+        self.followup_pause_button.setText(caption)
+        self.tray_pause.setText(caption)
+        self.followup_pause_button.setEnabled(not self.observation_pending)
+        self.tray_pause.setEnabled(not self.observation_pending)
+        if self.observation_pending:
+            summary = LABELS['followup_observing']
+        elif not self.auto_resume_enabled:
+            summary = LABELS['followup_start']
+        elif self.followup_paused:
+            summary = '自动跟进已暂停'
+        else:
+            summary = f'需你处理 {attention} 条' if attention else ''
+        # Collapse identical blockers; the full reasons remain per-task details.
+        reasons = {}
+        for task in event.get('tasks',[]):
+            key = task.get('pending_action') or task.get('acceptance_reason') or task.get('reason')
+            if key and task.get('category') == 'review':
+                reasons[key] = reasons.get(key,0)+1
+        if reasons and self.auto_resume_enabled and not self.observation_pending and not self.followup_paused:
+            groups = ' · '.join(f'{reason_label(key)}（{count}条）' for key,count in list(reasons.items())[:2])
+            summary = summary + (' · ' if summary else '') + groups
+        self.task_summary.setText(summary)
+        self.task_summary.setVisible(bool(summary))
+        if self.tray:
+            current_hint = f' · 当前 {current}' if type(current) is int and current >= 0 else ''
+            self.tray.setToolTip(f'文献桥{current_hint} · 需处理 {attention}')
+
+    def show_provider_details(self):
+        QMessageBox.information(self,'配置详情',
+            '联系邮箱必填，其余API key选填，两个工作台共用配置。\n'
+            '配置仅在本机加密保存，密钥仅发送给对应服务商。\n'
+            'Semantic Scholar请求间隔至少2秒；限流时其他渠道继续。\n'
+            'https://www.semanticscholar.org/product/api\n'
+            'CORE补充仓储全文。\n'
+            'API访问权限不代表文件分享授权。')
+
+    def persist_window_preferences(self):
+        save_private_json(self.prefs_path,dict(self.prefs,**self.policy(),ai=self.ai.isChecked(),
+            destination=self.destination.text(),collection=self.collections.currentData(),
+            auto_checkin=self.auto_checkin.isChecked(),minutes=self.minutes.value(),upload_cap=self.upload_cap.value(),
+            reduce_motion=self.reduce_motion.isChecked(),appearance=self.appearance.currentData()))
+
+    def request_exit(self):
+        if self.closing:
+            return
+        self.celebration.reset()
+        try:
+            self.persist_window_preferences()
+        except Exception:
+            self.notice('界面配置保存失败。')
+        if self.finished:
+            self.closing = True
+            self.close()
+        else:
+            self.send({'action':'shutdown','source':'explicit_exit'})
+            self.closing = True
+            self.process.closeWriteChannel()
+            self.centralWidget().setEnabled(False)
+            self.notice('正在安全退出…')
 
     def build_ui(self):
         self.split = QSplitter()
@@ -270,13 +426,8 @@ class Window(QMainWindow):
         left.addWidget(self.auto_checkin)
         self.minutes = spin(DEFAULTS['help_minutes'],1,10080)
         self.upload_cap = spin(DEFAULTS['upload_cap'],1,10000)
-        # Qt's Windows spin-box hint includes both arrows and the widest allowed
-        # number. Propagate it through the two nested layout columns.
-        for field in (self.minutes,self.upload_cap):
-            field.ensurePolished()
-            field.setMinimumWidth(field.minimumSizeHint().width())
         fields = []
-        for title,field in (('运行分钟',self.minutes),('上传上限',self.upload_cap)):
+        for name,title,field in (('minutes','运行分钟',self.minutes),('upload_cap','上传上限',self.upload_cap)):
             group = QWidget()
             column = QVBoxLayout(group)
             column.setContentsMargins(0,0,0,0)
@@ -286,9 +437,14 @@ class Window(QMainWindow):
             caption.setBuddy(field)
             field.setAccessibleName(title)
             column.addWidget(caption)
-            column.addWidget(field)
+            adjuster,decrease,increase=number_adjuster(field,title)
+            setattr(self,name+'_decrease',decrease)
+            setattr(self,name+'_increase',increase)
+            column.addWidget(adjuster)
             fields.append(group)
-        left.addWidget(row(*fields))
+        run_fields=row(*fields)
+        run_fields.layout().setSpacing(4)
+        left.addWidget(run_fields)
         self.unverified = QCheckBox('允许上传未核查许可文件')
         self.unverified.setObjectName('sideCheck')
         self.unverified.clicked.connect(self.confirm_unverified)
@@ -510,14 +666,14 @@ class Window(QMainWindow):
         search = QLineEdit()
         search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
         layout.addWidget(search)
-        self.help_table,self.help_model = self.table([('title','论文'),('doi','DOI'),('state','处理状态')])
-        self.proxy = QSortFilterProxyModel(self)
-        self.proxy.setSourceModel(self.help_model)
-        self.proxy.setFilterKeyColumn(-1)
-        self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
-        search.textChanged.connect(self.proxy.setFilterFixedString)
-        self.help_table.setModel(self.proxy)
-        self.help_empty = QLabel('等待开始本轮检索\n\n完成账号登录和渠道配置后，点击左侧“启动应助”。\n处理状态显示检索与上传结果；上传成功不等于被采纳。')
+        self.help_model = Records([('title','论文'),('state','处理状态'),('action','主要操作')])
+        self.help_table = TaskCards(mode='help')
+        self.help_search = search
+        search.textChanged.connect(self.refresh_help_cards)
+        self.help_model.modelReset.connect(self.refresh_help_cards)
+        self.help_table.action.connect(self.help_task_action)
+        self.help_empty = QLabel('还没有处理记录')
+        self.help_empty.setToolTip('登录并配置渠道后，点击左侧“启动应助”。')
         self.help_empty.setObjectName('empty')
         self.help_empty.setAlignment(Qt.AlignCenter)
         self.help_empty.setWordWrap(True)
@@ -613,7 +769,7 @@ class Window(QMainWindow):
         self.zotero_local_fallback.hide()
         self.zotero_fallback_available = False
         target_box.addWidget(self.zotero_local_fallback)
-        target_box.addWidget(QLabel('支持中文路径；已有文件不会被覆盖。'))
+        self.destination.setToolTip('选择已有的保存文件夹；支持中文路径，不覆盖已有文件。')
         target_box.addStretch()
         grid.addLayout(target_box,1)
         layout.addWidget(upper)
@@ -658,10 +814,7 @@ class Window(QMainWindow):
         disclosure_layout.setContentsMargins(0,0,0,0)
         disclosure_layout.setSpacing(4)
         disclosure_layout.addWidget(self.policy_summary)
-        explanation = QLabel('加入即授权限额内发帖与下载；核验并导入 Zotero 后自动确认原帖文件。')
-        explanation.setObjectName('muted')
-        explanation.setWordWrap(True)
-        disclosure_layout.addWidget(explanation)
+        self.submit_button.setToolTip('先查免费全文，再按当前授权处理求助；已核验的对应文件可自动确认。')
         layout.addWidget(row(disclosure,self.submit_button))
         self.filters = QComboBox()
         self.filters.setFixedWidth(155)
@@ -669,11 +822,28 @@ class Window(QMainWindow):
         for key,name in FILTERS:
             self.filters.addItem(name,key)
         self.filters.currentIndexChanged.connect(self.filter_changed)
+        self.filters.hide()  # One shared selection model; primary views remain explicit.
         self.count = QLabel('0 条')
-        task_heading = row(QLabel('文献任务'),self.filters)
+        self.current_view = button('当前待办',lambda:self.select_task_view('current'))
+        self.history_view = button('历史记录',lambda:self.select_task_view('history'))
+        self.view_group = QButtonGroup(self)
+        for control in (self.current_view,self.history_view):
+            control.setCheckable(True)
+            control.setObjectName('segment')
+            self.view_group.addButton(control)
+        self.current_view.setChecked(True)
+        task_heading = row(QLabel('文献任务'),self.current_view,self.history_view)
         task_heading.layout().addStretch()
         task_heading.layout().addWidget(self.count)
         layout.addWidget(task_heading)
+        self.reconcile_tasks_button = button('立即核对',lambda:self.send(dict(action='library_reconcile')))
+        self.archive_tasks_button = button('归档已结束',self.archive_visible)
+        self.followup_pause_button = button('暂停自动跟进',self.toggle_followup)
+        self.task_summary = QLabel()
+        self.task_summary.setWordWrap(True)
+        self.task_summary.setObjectName('muted')
+        layout.addWidget(row(self.reconcile_tasks_button,self.archive_tasks_button,self.followup_pause_button))
+        layout.addWidget(self.task_summary)
         self.previous_page = button('上一页',lambda:self.turn_page(-1))
         self.next_page = button('下一页',lambda:self.turn_page(1))
         self.pagination = row(self.previous_page,self.next_page)
@@ -699,9 +869,6 @@ class Window(QMainWindow):
         self.reduce_motion = QCheckBox('减少界面动效')
         self.reduce_motion.setChecked(bool(self.prefs.get('reduce_motion',False)))
         layout.addWidget(self.reduce_motion)
-        note = QLabel('联系邮箱必填，四个 API key 选填。配置在两个工作台共用。')
-        note.setWordWrap(True)
-        layout.addWidget(note)
         self.provider_fields = {}
         form = QFormLayout()
         for key,name in [('SCANSCI_EMAIL','联系邮箱'),('OPENALEX_API_KEY','OpenAlex API key'),
@@ -712,6 +879,8 @@ class Window(QMainWindow):
             if key != 'SCANSCI_EMAIL':
                 field.setEchoMode(QLineEdit.Password)
                 field.setPlaceholderText('选填')
+            else:
+                field.setPlaceholderText('必填')
             form.addRow(name,field)
             self.provider_fields[key] = field
         layout.addLayout(form)
@@ -723,9 +892,7 @@ class Window(QMainWindow):
         layout.addWidget(self.provider_error)
         self.apply_button = button('应用渠道配置',self.apply_config)
         layout.addWidget(button('打开 Zotero 连接器安装文件所在目录',self.open_extension))
-        explanation = QLabel('数据来源：Semantic Scholar · 密钥调用间隔至少2秒。\nhttps://www.semanticscholar.org/product/api\nCORE 补充仓储全文；限流时其他渠道继续。\n\n配置仅在本机加密保存，密钥请求发送到对应服务商。\n分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。')
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
+        layout.addWidget(button('配置详情',self.show_provider_details))
         layout.addStretch()
         self.cancel_settings_button = button('取消',self.settings_dialog.reject)
         layout.addWidget(row(self.cancel_settings_button,self.apply_button))
@@ -958,6 +1125,13 @@ class Window(QMainWindow):
             self.help_status.setStyleSheet(f'color: {ink}; background: transparent; border: 0; padding: 0;')
             if self.logged_in:
                 self.account.setText('账号 ' + str(event.get('account','')))
+                account = str(event.get('account',''))
+                if account != self.current_account:
+                    self.current_account = account
+                    views = self.prefs.get('task_views',{})
+                    category = views.get(account,'current') if isinstance(views,dict) else 'current'
+                    self.select_task_view(category if category in ('current','history') else 'current',refresh=False)
+                    self.pending.append(self.filter_changed)
             if event.get('state') == 'ready':
                 self.restoring_session = False
                 self.sync_mcp()
@@ -1010,7 +1184,16 @@ class Window(QMainWindow):
             self.filters.blockSignals(True)
             for i,(key,name) in enumerate(FILTERS):
                 self.filters.setItemText(i,f"{name} · {event.get('counts',{}).get(key,0)}")
+            selected = self.filters.findData(event.get('filter','current'))
+            if selected >= 0:
+                self.filters.setCurrentIndex(selected)
             self.filters.blockSignals(False)
+            history = event.get('filter') == 'history'
+            self.current_view.setChecked(not history)
+            self.history_view.setChecked(history)
+            self.archive_tasks_button.setText('恢复记录' if history else '归档已结束')
+            self.archive_tasks_button.setEnabled(any(r.get('archived_at') if history else r.get('can_archive') and not r.get('archived_at') for r in self.task_model.rows))
+            self.update_followup_status(event)
         elif kind in ('zotero_info','zotero_targets'):
             key = self.collections.currentData() or self.prefs.get('collection')
             self.collections.clear()
@@ -1260,8 +1443,50 @@ class Window(QMainWindow):
 
     def filter_changed(self):
         self.page_number = 0
+        if self.current_account:
+            views = self.prefs.setdefault('task_views',{})
+            views[self.current_account] = self.filters.currentData()
+            self.persist_window_preferences()
         self.pending_view = (self.filters.currentData(),0)
         self.send(dict(action='library_view',filter=self.filters.currentData(),page=0))
+
+    def select_task_view(self, category, refresh=True):
+        selected = self.filters.findData(category)
+        if selected < 0:
+            return
+        self.filters.blockSignals(True)
+        self.filters.setCurrentIndex(selected)
+        self.filters.blockSignals(False)
+        self.current_view.setChecked(category != 'history')
+        self.history_view.setChecked(category == 'history')
+        self.archive_tasks_button.setText('恢复记录' if category == 'history' else '归档已结束')
+        if refresh:
+            self.filter_changed()
+
+    def archive_visible(self):
+        restore = self.filters.currentData() == 'history'
+        ids = [r['id'] for r in self.task_model.rows if r.get('id') and
+               (r.get('archived_at') if restore else r.get('can_archive') and not r.get('archived_at'))]
+        if ids:
+            self.send(dict(action='library_restore' if restore else 'library_archive',task_ids=ids))
+
+    def refresh_help_cards(self):
+        query = self.help_search.text().casefold().strip()
+        rows = [dict(r,request_id=r.get('request_id') or r.get('id')) for r in self.help_model.rows
+                if not query or query in ' '.join(str(r.get(k) or '') for k in ('title','doi','id')).casefold()]
+        self.help_table.filtered = bool(query)
+        self.help_table.replace(rows)
+
+    def help_task_action(self, action, task_id):
+        task = next((r for r in self.help_model.rows if r.get('id') == task_id),None)
+        if not task:
+            return
+        if action == 'help_reconcile':
+            self.send(dict(action='reconcile'),normal=True)
+        elif action == 'request':
+            request_id = str(task.get('request_id') or task_id)
+            if re.fullmatch(r'[A-Za-z0-9]{1,40}',request_id):
+                QDesktopServices.openUrl(QUrl('https://www.ablesci.com/assist/detail?id='+request_id))
 
     def turn_page(self, delta):
         page = max(0,self.page_number+delta)
@@ -1275,6 +1500,30 @@ class Window(QMainWindow):
             return
         if action in ('library_retry','library_cancel'):
             self.send(dict(action=action,task_id=task_id))
+        elif action in ('library_reconcile','library_archive','library_restore'):
+            self.send(dict(action=action,task_ids=[task_id]))
+        elif action == 'task_resume':
+            self.send(dict(action='library_pause',task_ids=[task_id],paused=False))
+        elif action == 'details':
+            card = self.task_list.cards.get(task_id)
+            if card:
+                card.details_toggle.setChecked(True)
+                card.details_toggle.setFocus()
+        elif action == 'open_file':
+            path = Path(str(task.get('path') or ''))
+            if path.is_absolute() and path.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            else:
+                self.send(dict(action='library_reconcile',task_ids=[task_id]))
+        elif action == 'connect_zotero':
+            self.open_extension()
+        elif action == 'choose_destination':
+            card = self.task_list.cards.get(task_id)
+            if card:
+                card.details_toggle.setChecked(True)
+            folder = Path(str(task.get('destination') or ''))
+            if folder.is_absolute() and folder.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
         elif action == 'request' and re.fullmatch(r'[A-Za-z0-9]{1,40}',str(task.get('request_id',''))):
             QDesktopServices.openUrl(QUrl('https://www.ablesci.com/assist/detail?id='+task['request_id']))
         elif action == 'item' and re.fullmatch(r'[A-Z0-9]{8}',str(task.get('item_key',''))):
@@ -1299,7 +1548,7 @@ class Window(QMainWindow):
         self.pending.clear()
         self.pending_provider_config = None
         self.lifecycle('engine_exited', exit_code=code, crashed=_status == QProcess.CrashExit,
-                       error_type=self.engine_error, source='ui_close' if self.closing else 'unexpected_exit')
+                       error_type=self.engine_error, source='explicit_exit' if self.closing else 'unexpected_exit')
         self.refresh_controls()
         if self.closing:
             self.close()
@@ -1311,12 +1560,16 @@ class Window(QMainWindow):
         if not self.closing:
             self.celebration.reset()
             try:
-                save_private_json(self.prefs_path,dict(self.prefs,**self.policy(),ai=self.ai.isChecked(),
-                    destination=self.destination.text(),collection=self.collections.currentData(),
-                    auto_checkin=self.auto_checkin.isChecked(),minutes=self.minutes.value(),upload_cap=self.upload_cap.value(),
-                    reduce_motion=self.reduce_motion.isChecked(),appearance=self.appearance.currentData()))
+                self.persist_window_preferences()
             except Exception:
                 self.notice('界面配置保存失败。')
+            if not self.isolated_mode:
+                event.ignore()
+                if self.tray and self.tray.isVisible():
+                    self.hide()
+                else:
+                    self.showMinimized()
+                return
         if not self.finished:
             if not self.closing:
                 self.send({'action':'shutdown','source':'ui_close'})
@@ -1327,7 +1580,11 @@ class Window(QMainWindow):
             event.ignore()
         else:
             self.instance_lock.close()
+            if self.tray:
+                self.tray.hide()
             event.accept()
+            if not self.isolated_mode:
+                QTimer.singleShot(0,QApplication.instance().quit)
 
 
 def main():
@@ -1344,7 +1601,8 @@ def main():
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     try:
-        window = Window(args.data_dir or data_root(),launch=not bool(args.preview_dir))
+        window = Window(args.data_dir or data_root(),launch=not bool(args.preview_dir),
+                        isolated=bool(args.smoke or args.preview_dir))
     except Exception as exc:
         QMessageBox.critical(None,'无法启动文献桥','数据目录可能正被另一个实例占用或权限异常：'+type(exc).__name__)
         return 2

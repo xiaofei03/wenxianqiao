@@ -82,7 +82,7 @@ messages=[dict(jsonrpc='2.0',id=1,method='initialize',params=dict(protocolVersio
           dict(jsonrpc='2.0',method='notifications/initialized'),dict(jsonrpc='2.0',id=2,method='tools/list')]
 mcp=subprocess.run([str(engine),'mcp',str(root/'unconnected.sock')],input=''.join(json.dumps(m)+'\n' for m in messages),capture_output=True,text=True,env=env,timeout=10)
 replies=[json.loads(line) for line in mcp.stdout.splitlines()]
-assert mcp.returncode==0 and len(replies)==2 and len(replies[1]['result']['tools'])==5
+assert mcp.returncode==0 and len(replies)==2 and {t['name'] for t in replies[1]['result']['tools']}=={'status','list_tasks','list_collections','submit_dois','cancel_task','reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'}
 checks['packaged_mcp_stdio']=True
 assert all('CORE_TEST_SECRET_NEVER_LOG' not in p.read_text() for p in root.rglob('*.log'))
 checks['core_key_not_logged']=True

@@ -48,14 +48,17 @@ class DesktopTests(unittest.TestCase):
                 worker.log({'stage':'detail_readback_deferred'})
                 self.assertEqual(snapshot.call_count,2)
 
-    def test_filter_bypasses_busy_network_command_queue(self):
+    def test_filter_displays_immediately_and_persists_on_owner_thread(self):
         with tempfile.TemporaryDirectory() as folder:
             worker=DesktopWorker(folder,lambda _:None)
             worker.library=MagicMock(); worker.library.cached_view.return_value=True
             worker.owner='ME'; worker.busy.set()
             worker.accept(dict(action='library_view',filter='waiting',page=0))
             worker.library.cached_view.assert_called_once_with('ME','waiting',0)
-            self.assertTrue(worker.controls.empty())
+            worker.library.set_view.assert_not_called()
+            self.assertFalse(worker.controls.empty())
+            worker.service_controls()
+            worker.library.set_view.assert_called_once_with('ME','waiting',0)
 
     def test_shutdown_signals_library_before_owner_thread_finishes(self):
         with tempfile.TemporaryDirectory() as folder:

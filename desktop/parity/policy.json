@@ -99,7 +99,10 @@
     "retry_minutes": "integer",
     "balance_idle_seconds": "integer",
     "balance_busy_seconds": "integer",
-    "max_dois": "integer"
+    "max_dois": "integer",
+    "background_on_close": "boolean",
+    "auto_followup": "boolean",
+    "reconcile_interval_seconds": "integer"
   },
   "labels": [
     "help_workbench",
@@ -118,7 +121,24 @@
     "local_fallback_action",
     "local_fallback_notice",
     "batch_submitted",
-    "batch_rejected"
+    "batch_rejected",
+    "tasks_current",
+    "tasks_history",
+    "reconcile_now",
+    "task_details",
+    "copy_doi",
+    "followup_pause",
+    "followup_resume",
+    "archive_finished",
+    "restore_records",
+    "open_window",
+    "quit_app",
+    "followup_needs_action",
+    "followup_observing",
+    "followup_start",
+    "followup_running",
+    "number_decrease",
+    "number_increase"
   ],
   "tokens": [
     "accent",

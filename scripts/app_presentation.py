@@ -10,13 +10,16 @@ DETAIL_ONLY = {'site_request','site_response'}
 
 def library_task_label(task):
     """Specific progress is not the broad filter category (e.g. complete)."""
+    if task.get('pending_action') == 'checking':
+        return '正在核对'
     if task.get('state') == 'complete':
+        delivery = '已保存' if task.get('mode') == 'local' else '已导入'
         if task.get('acceptance_reason') == 'request_acceptance_stopped':
-            return '已导入，已停止采纳'
+            return delivery+'，已停止采纳'
         if task.get('acceptance') == 'review':
-            return '已导入，采纳需处理'
+            return delivery+'，采纳需处理'
         if task.get('category') == 'acceptance' or task.get('acceptance') == 'pending':
-            return '已导入，待采纳'
+            return delivery+'，待采纳'
         return '已完成'
     if task.get('site_status') == 'answered' and task.get('state') in ('waiting','awaiting_pdf'):
         return '已有应助，等待下载链接'

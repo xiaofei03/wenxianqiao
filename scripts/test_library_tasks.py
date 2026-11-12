@@ -79,11 +79,12 @@ class TasksTests(unittest.TestCase):
             self.q.store.save(task)
             self.q.retry(task['id'],'owner1')
             result=self.job()
-            self.assertEqual(result['state'],state); self.assertEqual(result['reserved'],32)
+            self.assertEqual(result['state'],'review'); self.assertEqual(result['reserved'],32)
+            self.assertIn(task['id'],self.q.reconcile_requests)
             self.assertEqual(result['settings'],task['settings']); self.assertEqual(result['paid'],task['paid'])
         task.update(state='review',pdf='',request_id='',paid=False)
         self.q.store.save(task); self.q.retry(task['id'],'owner1')
-        self.assertFalse(self.job()['paid']); self.assertEqual(self.job()['state'],'queued')
+        self.assertFalse(self.job()['paid']); self.assertEqual(self.job()['state'],'review')
     def tick(self, seconds=1):
         self.clock += seconds
         self.q.tick(self.site,'owner1')
@@ -129,7 +130,12 @@ class TasksTests(unittest.TestCase):
         self.q.close()
         self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
         actual=self.job()
-        self.assertEqual(actual,dict(task,title='AI washing',metadata=dict(task['metadata'],title='AI washing')))
+        self.assertEqual(actual['title'],'AI washing')
+        self.assertEqual(actual['metadata'],dict(task['metadata'],title='AI washing'))
+        for key in ('reserved','request_id','settings','destination','binding','batch'):
+            self.assertEqual(actual[key],task[key])
+        self.assertEqual(actual['last_error'],{'reason':'request_form_changed:csrf'})
+        self.assertNotIn('at',actual['last_error'])
         self.assertEqual(lt.compact_meta(task['metadata'],DOI)['title'],'AI washing')
 
     def test_dois_deduplicate_and_validate_limits(self):
@@ -180,7 +186,9 @@ class TasksTests(unittest.TestCase):
         self.q.store.save(task)
         self.q.resume_after_login('owner1')
         expected=dict(task,next_check=self.clock,reason='',failures=0)
-        self.assertEqual(self.job(),expected)
+        self.assertEqual({k:v for k,v in self.job().items() if k!='history'},
+                         {k:v for k,v in expected.items() if k!='history'})
+        self.assertEqual(self.job()['history'][-1]['changes'],{'reason':''})
         self.site.call=Mock(side_effect=AssertionError('login wake must not perform IO'))
         self.q.resume_after_login('owner1')
         self.site.call.assert_not_called()
@@ -397,7 +405,8 @@ class TasksTests(unittest.TestCase):
         task=self.job(); task.update(state='closed',reason='request_closed_without_pdf')
         self.q.store.save(task)
         self.q.close(); self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
-        self.assertEqual(self.job()['state'],'waiting')
+        self.assertEqual(self.job()['state'],'review')
+        self.assertEqual(self.job()['reason'],'request_status_recheck')
         self.assertEqual(self.job()['reserved'],10)
         self.site.html=detail(files=False,waiting=False).replace('>status<','>待确认<')
         self.tick(300)
@@ -562,7 +571,7 @@ class TasksTests(unittest.TestCase):
         for category,page in [('unknown',0),('all',-1),('all',True),('all','1')]:
             with self.assertRaisesRegex(pd.DownloadError,'invalid_command'):
                 self.q.set_view('owner1',category,page)
-        self.assertEqual((self.q.view_filter,self.q.view_page),('all',0))
+        self.assertEqual((self.q.view_filter,self.q.view_page),('current',0))
 
     def test_missing_pdf_includes_closed_and_waiting_not_just_waiting_category(self):
         task=self.seed('awaiting_pdf')
@@ -632,7 +641,7 @@ class TasksTests(unittest.TestCase):
                 raise pd.DownloadError('no_verified_pdf')
             file=cache/'oa.pdf'; make_pdf(file,doi)
             return dict(pdf=str(file),metadata=meta)
-        def ensure(store,meta,settings):
+        def ensure(store,meta,settings,existing_checked=False):
             posted.append(meta['doi'])
             job=dict(doi=meta['doi'],reserved=10,files={},request_id='REQ'+str(len(posted)),state='waiting')
             store.save(job)

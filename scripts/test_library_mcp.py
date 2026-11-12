@@ -97,7 +97,8 @@ class MCPTests(unittest.TestCase):
             row=dict(id='TASK',doi='10.1234/a',state='complete',mode='local',destination=tmp,
                      collection='',path=str(Path(tmp)/'verified.pdf'),private_receipt='not exposed')
             w.library_engine=Mock()
-            w.library_engine.return_value.store.rows.return_value=[row]
+            presented={key:value for key,value in row.items() if key!='private_receipt'}
+            w.library_engine.return_value.list_tasks.return_value=[presented]
             response=queue.Queue()
             w.controls.put(dict(action='mcp_call',command=dict(name='list_tasks',arguments={}),response=response))
             w.service_controls()
@@ -106,6 +107,7 @@ class MCPTests(unittest.TestCase):
             self.assertEqual(actual['destination'],tmp)
             self.assertEqual(actual['path'],row['path'])
             self.assertNotIn('private_receipt',actual)
+            w.library_engine.return_value.list_tasks.assert_called_once_with('owner','all')
 
     def test_paper_hard_cap_applies_to_mcp_and_preserves_batch_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,6 +121,68 @@ class MCPTests(unittest.TestCase):
             w.mcp_request_settings['point_cap']=1000
             with self.assertRaisesRegex(DownloadError,'invalid_request_options'):
                 w.mcp_submission(args)
+
+    def test_followup_tools_validate_before_dispatch(self):
+        callback=Mock()
+        invalid=[('list_tasks',{'view':'unknown'}),('reconcile_tasks',{'observe_only':1}),
+                 ('archive_tasks',{}),('restore_tasks',{'task_ids':[]}),
+                 ('set_followup_paused',{'paused':'false'}),
+                 ('set_followup_paused',{'paused':False,'budget':9999}),
+                 ('archive_tasks',{'task_ids':['x']*31})]
+        for name,args in invalid:
+            with self.subTest(name=name,args=args):
+                result=mcp.rpc(dict(jsonrpc='2.0',id=1,method='tools/call',
+                                    params=dict(name=name,arguments=args)),callback)
+                self.assertTrue(result['result']['isError'])
+        callback.assert_not_called()
+
+    def test_mcp_followup_controls_return_engine_results_and_owner(self):
+        import queue
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.invitation_check=Mock(return_value=True); w.mcp_enabled=True; w.owner='owner'
+            engine=Mock(); w.library_engine=Mock(return_value=engine)
+            cases=[('cancel_task',{'task_id':'x'},'cancel',('x','owner')),
+                   ('reconcile_tasks',{'task_ids':['x'],'observe_only':True},'reconcile',(['x'],'owner',True)),
+                   ('archive_tasks',{'task_ids':['x']},'archive',(['x'],'owner')),
+                   ('restore_tasks',{'task_ids':['x']},'restore',(['x'],'owner')),
+                   ('set_followup_paused',{'paused':False},'pause',('owner',False,None))]
+            expected={'changed':[], 'skipped':[{'task_id':'x','reason':'task_not_found'}]}
+            for name,args,method,positional in cases:
+                with self.subTest(name=name):
+                    getattr(engine,method).return_value=expected
+                    response=queue.Queue()
+                    w.controls.put(dict(action='mcp_call',command=dict(name=name,arguments=args),response=response))
+                    w.service_controls()
+                    self.assertEqual(response.get(),expected)
+                    getattr(engine,method).assert_called_once_with(*positional)
+
+    def test_mcp_history_read_does_not_change_ui_filter(self):
+        import queue
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.invitation_check=Mock(return_value=True); w.mcp_enabled=True; w.owner='owner'
+            engine=Mock(); engine.list_tasks.return_value=[]; w.library_engine=Mock(return_value=engine)
+            response=queue.Queue()
+            w.controls.put(dict(action='mcp_call',command=dict(name='list_tasks',arguments={'view':'history'}),response=response))
+            w.service_controls()
+            self.assertEqual(response.get(),{'tasks':[]})
+            engine.list_tasks.assert_called_once_with('owner','history')
+            engine.set_view.assert_not_called()
+
+    def test_gui_and_mcp_use_identical_followup_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w=DesktopWorker(tmp,emit=lambda _:None)
+            w.invitation_check=Mock(return_value=True); w.owner='owner'
+            engine=Mock(); w.library_engine=Mock(return_value=engine)
+            for action,args,method,positional in [
+                    ('library_reconcile',{'task_ids':['x'],'observe_only':True},'reconcile',(['x'],'owner',True)),
+                    ('library_archive',{'task_ids':['x']},'archive',(['x'],'owner')),
+                    ('library_restore',{'task_ids':['x']},'restore',(['x'],'owner')),
+                    ('library_pause',{'paused':True},'pause',('owner',True,None))]:
+                with self.subTest(action=action):
+                    w.controls.put(dict(action=action,**args)); w.service_controls()
+                    getattr(engine,method).assert_called_once_with(*positional)
 
     def test_thirty_doi_limit_and_long_socket_payload(self):
         args=dict(dois=['10.1234/'+str(i)+'x'*450 for i in range(30)],collection='KEY')
@@ -137,7 +201,9 @@ class MCPTests(unittest.TestCase):
         r=mcp.rpc(dict(jsonrpc='2.0',id=1,method='initialize',params=dict(protocolVersion='2025-06-18')),None)
         self.assertEqual(r['result']['protocolVersion'],'2025-06-18')
         tools=mcp.rpc(dict(jsonrpc='2.0',id=2,method='tools/list'),None)['result']['tools']
-        self.assertEqual(len(tools),5)
+        self.assertEqual({tool['name'] for tool in tools},
+                         {'status','list_tasks','list_collections','submit_dois','cancel_task',
+                          'reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'})
         self.assertFalse(next(t for t in tools if t['name']=='submit_dois')['annotations']['readOnlyHint'])
     def test_notifications_no_response(self):
         self.assertIsNone(mcp.rpc(dict(jsonrpc='2.0',method='notifications/initialized'),None))

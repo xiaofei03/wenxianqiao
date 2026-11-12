@@ -158,16 +158,25 @@ class DesktopWorker:
                     result = dict(logged_in=bool(self.site), account=self.owner,
                                   request_settings=self.mcp_request_settings, budget_scope='per_submission_batch',
                                   supported_destinations=['local','zotero'], zotero_requires_extension=True)
+                    if self.library is not None:
+                        result['followup'] = self.library.status_summary(self.owner or 'local')
                 elif name == 'list_collections':
                     info = zotero_bridge.Client().probe()
                     result = dict(collections=info['targets'], version=info['version'])
                 elif name == 'list_tasks':
-                    result = dict(tasks=[{k:r[k] for k in ('id','doi','state','reason','title','item_key','request_id','next_check','reserved',
-                                                        'mode','destination','collection','path') if k in r}
-                                        for r in self.library_engine().store.rows(self.owner or 'local')][-1000:])
+                    result = dict(tasks=self.library_engine().list_tasks(
+                        self.owner or 'local', args.get('view','all'))[-1000:])
                 elif name == 'cancel_task':
-                    self.library_engine().cancel(args['task_id'], self.owner)
-                    result = dict(cancelled=args['task_id'])
+                    result = self.library_engine().cancel(args['task_id'], self.owner)
+                elif name == 'reconcile_tasks':
+                    result = self.library_engine().reconcile(args.get('task_ids'),self.owner,
+                                                            args.get('observe_only',False))
+                elif name == 'archive_tasks':
+                    result = self.library_engine().archive(args['task_ids'],self.owner)
+                elif name == 'restore_tasks':
+                    result = self.library_engine().restore(args['task_ids'],self.owner)
+                elif name == 'set_followup_paused':
+                    result = self.library_engine().pause(self.owner,args['paused'],args.get('task_ids'))
                 else:
                     settings = self.mcp_submission(args)
                     result = self.submit_library(settings)
@@ -175,13 +184,22 @@ class DesktopWorker:
                 result = self.submit_library(command)
                 self.emit('library_submitted', scope='request', **result)
             elif action == 'library_cancel':
-                self.library_engine().cancel(command['task_id'], self.owner)
-                result = dict(cancelled=command['task_id'])
+                result = self.library_engine().cancel(command['task_id'], self.owner)
             elif action == 'library_retry':
-                self.library_engine().retry(command['task_id'], self.owner)
-                result = dict(retried=command['task_id'])
+                result = self.library_engine().retry(command['task_id'], self.owner)
+            elif action == 'library_reconcile':
+                result = self.library_engine().reconcile(command.get('task_ids'),self.owner,
+                                                        command.get('observe_only',False))
+            elif action == 'library_archive':
+                result = self.library_engine().archive(command.get('task_ids',[]),self.owner)
+            elif action == 'library_restore':
+                result = self.library_engine().restore(command.get('task_ids',[]),self.owner)
+            elif action == 'library_pause':
+                if type(command.get('paused')) is not bool:
+                    raise personal_download.DownloadError('invalid_command')
+                result = self.library_engine().pause(self.owner,command['paused'],command.get('task_ids'))
             elif action == 'library_view':
-                self.library_engine().set_view(self.owner or 'local', command.get('filter','all'), command.get('page',0))
+                self.library_engine().set_view(self.owner or 'local', command.get('filter','current'), command.get('page',0))
                 result = dict(view_updated=True)
             elif action == 'library_zotero_probe':
                 # Preserve the existing macOS event contract while allowing this
@@ -911,12 +929,14 @@ class DesktopWorker:
             return
         if command.get('action') == 'library_view' and self.library is not None:
             try:
-                if self.library.cached_view(self.owner or 'local',command.get('filter','all'),command.get('page',0)):
-                    return
+                # Immediate cached display stays read-only on the IPC reader;
+                # the account worker still persists the selected view below.
+                self.library.cached_view(self.owner or 'local',command.get('filter','current'),command.get('page',0))
             except personal_download.DownloadError as exc:
                 self.emit('library_error',scope='request',reason=str(exc))
                 return
-        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config', 'library_zotero_probe'):
+        if command.get('action') in ('library_submit', 'library_cancel', 'library_retry', 'library_view', 'mcp_config', 'library_zotero_probe',
+                                    'library_reconcile','library_archive','library_restore','library_pause'):
             try:
                 self.controls.put_nowait(command)
             except queue.Full:

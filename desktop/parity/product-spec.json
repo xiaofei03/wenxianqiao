@@ -16,8 +16,21 @@
     "ai_connection": "request_header",
     "request_options": "inline_disclosure",
     "sidebar_spacing": "distribute_surplus_between_groups",
-    "appearance_modes": ["system", "light", "dark"],
-    "help_table_columns": ["title", "doi", "state"]
+    "appearance_modes": [
+      "system",
+      "light",
+      "dark"
+    ],
+    "help_table_columns": [
+      "title",
+      "state",
+      "action"
+    ],
+    "task_view_default": "current",
+    "task_card_content": "title_status_action",
+    "task_details": "disclosure",
+    "close_behavior": "background",
+    "numeric_controls": "input_minus_plus"
   },
   "upload_celebration": {
     "particles": 96,
@@ -25,7 +38,12 @@
     "fps": 30,
     "region": "help_records",
     "max_bursts": 3,
-    "colors": ["#FCA443", "#D39236", "#F4C779", "#B97944"]
+    "colors": [
+      "#FCA443",
+      "#D39236",
+      "#F4C779",
+      "#B97944"
+    ]
   },
   "defaults": {
     "help_minutes": 15,
@@ -43,7 +61,10 @@
     "retry_minutes": 5,
     "balance_idle_seconds": 60,
     "balance_busy_seconds": 120,
-    "max_dois": 30
+    "max_dois": 30,
+    "background_on_close": true,
+    "auto_followup": true,
+    "reconcile_interval_seconds": 600
   },
   "labels": {
     "help_workbench": "应助工作台",
@@ -62,7 +83,24 @@
     "local_fallback_action": "改为保存到本地",
     "local_fallback_notice": "已改为保存到本地。请选择或检查保存目录，再点击“加入检索队列”；尚未开始下载，也未导入 Zotero。",
     "batch_submitted": "已加入 {count} 条；尚不代表 PDF 已完成。",
-    "batch_rejected": "第 {number} 条未加入：{reason}"
+    "batch_rejected": "第 {number} 条未加入：{reason}",
+    "tasks_current": "当前待办",
+    "tasks_history": "历史记录",
+    "reconcile_now": "立即核对",
+    "task_details": "查看详情",
+    "copy_doi": "复制 DOI",
+    "followup_pause": "暂停自动跟进",
+    "followup_resume": "继续自动跟进",
+    "archive_finished": "归档已结束",
+    "restore_records": "恢复记录",
+    "open_window": "打开窗口",
+    "quit_app": "退出文献桥",
+    "followup_needs_action": "需你处理",
+    "followup_observing": "正在核对旧任务",
+    "followup_start": "开始自动跟进",
+    "followup_running": "自动跟进中",
+    "number_decrease": "减少",
+    "number_increase": "增加"
   },
   "tokens": {
     "accent": "#fca443",

@@ -39,7 +39,7 @@ CREATE = AUTH + '''<input id="action-url" value="/assist/create"><span id="point
 class FakeSite:
     def __init__(self):
         self.calls = []
-        self.listing = AUTH
+        self.listing = AUTH+'<h1>我的文献求助</h1><div class="empty">暂无文献求助</div>'
         self.html = detail()
         self.precheck = dict(code=0)
         self.post_error = False

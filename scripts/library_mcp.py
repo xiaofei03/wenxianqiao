@@ -23,7 +23,8 @@ def schema(properties=None, required=None):
 TOOLS = [
     dict(name='status', description='Read app connection/login state, shared request-workbench settings and supported save destinations. Budget applies to each submitted batch, not an AI currency. Does not expose credentials.', inputSchema=schema()),
     dict(name='list_collections', description='List personal Zotero collections with unique keys and hierarchical names.', inputSchema=schema()),
-    dict(name='list_tasks', description='Read pending and recent literature tasks for the current account.', inputSchema=schema()),
+    dict(name='list_tasks', description='Read current-account tasks, optional current/history/all view, next actions and reconciliation evidence. Omitted view preserves the legacy all-tasks result.',
+         inputSchema=schema(dict(view=dict(type='string',enum=['current','history','all'])))),
     dict(name='submit_dois', description='Queue 1–30 DOIs to a chosen destination (app queue limit, not website bulk posting). Set destination_mode=local with destination as an existing writable absolute folder, or destination_mode=zotero with collection as a Zotero collection key. Do not combine destination and collection. Legacy collection-only calls still select Zotero. Local saving does not need Zotero or its extension; Zotero saving requires its dedicated extension. Uses the current request-workbench reward, per-paper/batch caps, waiting, fast-download and minimum-reward options. Free lookup first. Optional budget arguments may only lower GUI settings. Omitted enable_request follows the GUI; false forces free-only. Caps apply to each submitted batch, not a lifetime allowance. Returns task IDs, not completed downloads. Batch paid requests require >1000 current points.',
          inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=30),
             destination_mode=dict(type='string', enum=['local','zotero']),
@@ -33,7 +34,16 @@ TOOLS = [
             reward=dict(type='integer', minimum=10, maximum=10000), point_cap=dict(type='integer', minimum=10, maximum=10000),
             batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois'])),
     dict(name='cancel_task', description='Stop local follow-up for a task. Does NOT remove Zotero items, withdraw website posts, or refund points.',
-         inputSchema=schema(dict(task_id=dict(type='string')), ['task_id']))
+         inputSchema=schema(dict(task_id=dict(type='string')), ['task_id'])),
+    dict(name='reconcile_tasks', description='Schedule fact reconciliation for the current account. Observation checks saved files and own website posts; authorized work may continue only after migration observation and original budget checks. observe_only does not enable continuation. Omitted task_ids selects eligible managed tasks, not unrelated website history.',
+         inputSchema=schema(dict(task_ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=30),
+                                 observe_only=dict(type='boolean')))),
+    dict(name='archive_tasks', description='Archive ended records without deleting PDFs, posts or receipts. Pending acceptance and uncertain writes cannot be hidden. Returns changed and skipped results.',
+         inputSchema=schema(dict(task_ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=30)),['task_ids'])),
+    dict(name='restore_tasks', description='Restore archived records without restarting stopped tasks or resetting authorization.',
+         inputSchema=schema(dict(task_ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=30)),['task_ids'])),
+    dict(name='set_followup_paused', description='Pause or resume automatic follow-up at a safe checkpoint. Omitted task_ids applies to the current account. Resuming requires completed observation and never revives cancelled/closed work or expands budgets.',
+         inputSchema=schema(dict(paused=dict(type='boolean'),task_ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=30)),['paused']))
 ]
 for tool in TOOLS:
     readonly = tool['name'] in ('status', 'list_tasks', 'list_collections')

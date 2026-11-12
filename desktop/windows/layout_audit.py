@@ -4,8 +4,8 @@ from PySide6.QtWidgets import QScrollArea
 
 
 def request_report(window):
-    names=('request_form','enable_request','policy_summary','submit_button','filters',
-           'task_list','request_status')
+    names=('request_form','enable_request','policy_summary','submit_button','current_view','history_view',
+           'reconcile_tasks_button','archive_tasks_button','followup_pause_button','task_list','request_status')
     boxes={name:QRect(getattr(window,name).mapTo(window,getattr(window,name).rect().topLeft()),
                      getattr(window,name).size()) for name in names}
     overlaps=[(a,b) for i,a in enumerate(names) for b in names[i+1:] if boxes[a].intersects(boxes[b])]
@@ -29,6 +29,7 @@ def settings_report(window):
 def sidebar_report(window):
     names = ('collapse_button','invitation_button','remember_login','username','password','login_button',
              'logout_button','account','minutes','upload_cap','unverified','start_button',
+             'minutes_decrease','minutes_increase','upload_cap_decrease','upload_cap_increase',
              'stop_button','version_label','diagnostics_button','auto_checkin','appearance')
     widgets = [(name,getattr(window,name)) for name in names]
     widgets += [(f'navigation_{i}',widget) for i,widget in enumerate(window.nav_buttons)]

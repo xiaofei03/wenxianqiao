@@ -1,5 +1,20 @@
 # AbleSci Helper
 
+## Automatic follow-up candidate (2026-11-12, build64)
+
+Version 0.6.0 / engine 0.4.0 keeps authorized request follow-up running when the
+window closes. The menu bar or tray opens the existing window, pauses/resumes
+follow-up, or safely quits. No login autostart or new helping round is enabled.
+Mac and Windows share the current/history views, compact records with accessible
+details, per-account filters, and MCP reconciliation/archive/pause controls.
+
+Upgraded tasks first pass observation without new paid actions. Continuation
+retains each task's original destination, request journal and budget. Uncertain
+writes are reconciled without replay. Local acceptance requires the exact source
+attachment identity and saved-file hash; a same-paper PDF alone is insufficient.
+Native Windows installation and scaling acceptance remain required before a
+formal synchronized release. Local Mac acceptance is recorded separately.
+
 ## Warm control contrast candidate (2026-10-03, build58)
 
 The Mac and Windows renderers now use the same semantic ink roles for warm

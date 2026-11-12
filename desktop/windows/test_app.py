@@ -6,9 +6,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
-from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QDialog, QTableView
+from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QDialog, QTableView, QSpinBox
 from PySide6.QtGui import QPalette, QImage
-from PySide6.QtCore import QProcess, Qt, QRect
+from PySide6.QtCore import QProcess, Qt, QRect, QEvent
 from app import Window, Records, VERSION, ENGINE_VERSION, label
 from product_contract import CONTRACT, DEFAULTS, STATE_LABELS, LABELS
 from theme import COLORS, PALETTE, STYLE_TEMPLATE, apply_theme, theme_colors
@@ -275,6 +275,52 @@ class UITests(unittest.TestCase):
         self.window.stop_button.click()
         self.assertEqual(self.window.send.call_args.args[0],dict(action='stop',source='ui_stop'))
 
+    def test_run_numbers_have_large_steps_editable_values_and_original_ranges(self):
+        from PySide6.QtTest import QTest
+        self.window.resize(*CONTRACT['minimum_client_size'])
+        self.window.send.reset_mock()
+        for name,maximum in (('minutes',10080),('upload_cap',10000)):
+            field=getattr(self.window,name)
+            decrease=getattr(self.window,name+'_decrease')
+            increase=getattr(self.window,name+'_increase')
+            self.assertEqual((field.minimum(),field.maximum()),(1,maximum))
+            self.assertEqual(field.buttonSymbols(),QSpinBox.NoButtons)
+            self.assertEqual((decrease.text(),increase.text()),('−','+'))
+            for control in (decrease,increase):
+                self.assertGreaterEqual(control.width(),28)
+                self.assertGreaterEqual(control.height(),30)
+                self.assertTrue(control.accessibleName())
+                control.setFocus()
+                QT.processEvents()
+                self.assertGreaterEqual(control.width(),28)
+                self.assertGreaterEqual(control.height(),30)
+            field.setValue(10)
+            increase.click()
+            self.assertEqual(field.value(),11)
+            decrease.click()
+            self.assertEqual(field.value(),10)
+            field.setFocus()
+            QTest.keyClick(field,Qt.Key_Up)
+            self.assertEqual(field.value(),11)
+            QTest.keyClick(field,Qt.Key_Down)
+            self.assertEqual(field.value(),10)
+            field.lineEdit().selectAll()
+            QTest.keyClicks(field,'125')
+            QTest.keyClick(field,Qt.Key_Return)
+            self.assertEqual(field.value(),125)
+            field.setValue(maximum)
+            QT.processEvents()
+            self.assertFalse(increase.isEnabled())
+            increase.click()
+            self.assertEqual(field.value(),maximum)
+            self.assertGreaterEqual(field.lineEdit().contentsRect().width(),
+                field.fontMetrics().horizontalAdvance(str(maximum)))
+            field.setValue(1)
+            self.assertFalse(decrease.isEnabled())
+            decrease.click()
+            self.assertEqual(field.value(),1)
+        self.window.send.assert_not_called()
+
     def test_motion_can_be_disabled_and_navigation_selected(self):
         self.window.reduce_motion.setChecked(True)
         self.window.navigate(1)
@@ -409,6 +455,8 @@ class UITests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+        self.window.deleteLater()
+        QT.sendPostedEvents(None,QEvent.DeferredDelete)
         QT.processEvents()
         self.tmp.cleanup()
 
@@ -460,7 +508,7 @@ class UITests(unittest.TestCase):
             self.assertEqual(label(key),value)
 
     def test_filter_is_read_only(self):
-        self.window.filters.setCurrentIndex(1)
+        self.window.filters.setCurrentIndex(self.window.filters.findData('missing_pdf'))
         self.assertEqual(self.window.send.call_args.args[0],dict(action='library_view',filter='missing_pdf',page=0))
 
     def test_explicit_zotero_selection(self):
@@ -602,7 +650,7 @@ class UITests(unittest.TestCase):
         self.assertNotIn('raw_evidence',self.window.logs[0][-1])
 
     def test_filter_ignores_stale_snapshot(self):
-        self.window.filters.setCurrentIndex(1)
+        self.window.filters.setCurrentIndex(self.window.filters.findData('missing_pdf'))
         self.window.handle_event(dict(type='library_tasks',filter='all',page=0,tasks=[dict(title='stale')]))
         self.assertEqual(self.window.task_model.rowCount(),0)
         self.window.handle_event(dict(type='library_tasks',filter='missing_pdf',page=0,tasks=[dict(title='current')]))
@@ -672,23 +720,26 @@ class UITests(unittest.TestCase):
         self.window.navigate(1)
         rows=[dict(id='A',title='<b>Plain title</b>',doi='10.1234/a',state='review',reason='identity_mismatch'),
               dict(id='B',title='Waiting title',doi='10.1234/b',state='awaiting_pdf',request_id='ABC123')]
-        self.window.handle_event(dict(type='library_tasks',filter='all',page=0,tasks=rows,filtered_total=2))
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,tasks=rows,filtered_total=2))
         QT.processEvents()
         first=self.window.task_list.cards['A']
         self.assertEqual(first.title.textFormat(),Qt.PlainText)
         self.assertTrue(first.notes.text())
-        self.assertTrue(first.buttons['library_retry'].isVisible())
+        self.assertFalse(first.notes.isVisible())
+        self.assertTrue(first.primary.isVisible())
         self.assertFalse(first.buttons['library_cancel'].isVisible())
         self.assertFalse(self.window.stack.widget(1).findChildren(QTableView))
         self.window.send.reset_mock()
-        first.buttons['library_retry'].click()
-        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_retry',task_id='A'))
-        self.window.task_list.cards['B'].buttons['library_cancel'].click()
+        first.primary.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_reconcile',task_ids=['A']))
+        second=self.window.task_list.cards['B']
+        second.details_toggle.click()
+        second.buttons['library_cancel'].click()
         self.assertEqual(self.window.send.call_args.args[0],dict(action='library_cancel',task_id='B'))
         self.window.task_model.replace(rows[::-1])
         self.assertIs(self.window.task_list.cards['A'],first)
-        first.buttons['library_retry'].click()
-        self.assertEqual(self.window.send.call_args.args[0]['task_id'],'A')
+        first.primary.click()
+        self.assertEqual(self.window.send.call_args.args[0]['task_ids'],['A'])
         self.window.task_model.replace(rows[1:])
         self.window.send.reset_mock()
         self.window.task_action('library_retry','A')
@@ -699,8 +750,9 @@ class UITests(unittest.TestCase):
         row=dict(id='done',title='Complete',state='complete',acceptance='confirmed')
         self.window.task_model.replace([row])
         card=self.window.task_list.cards['done']
+        card.details_toggle.click()
         self.assertFalse(card.buttons['library_cancel'].isVisible())
-        self.assertFalse(card.buttons['library_retry'].isVisible())
+        self.assertNotIn('library_retry',card.buttons)
         self.window.task_model.replace([dict(row,acceptance='pending')])
         QT.processEvents()
         self.assertTrue(card.buttons['library_cancel'].isVisible())
@@ -731,7 +783,9 @@ class UITests(unittest.TestCase):
             doi='10.1234/long-doi',reason='identity_mismatch')])
         QT.processEvents()
         card=self.window.task_list.cards['long']
-        for key in ('item','request','library_retry'):
+        card.details_toggle.click()
+        QT.processEvents()
+        for key in ('item','request'):
             control=card.buttons[key]
             rect=QRect(control.mapTo(card,control.rect().topLeft()),control.size())
             self.assertTrue(control.isVisible(),key)
@@ -739,6 +793,189 @@ class UITests(unittest.TestCase):
             self.assertGreaterEqual(control.width(),control.minimumSizeHint().width())
         self.assertEqual(self.window.task_list.horizontalScrollBar().maximum(),0)
         self.assertEqual(card.title.toolTip(),card.record['title'])
+
+    def test_current_history_pause_archive_and_restore_use_shared_actions(self):
+        self.assertEqual(self.window.filters.currentData(),'current')
+        self.window.select_task_view('history')
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_view',filter='history',page=0))
+        self.window.handle_event(dict(type='library_tasks',filter='history',page=0,
+            tasks=[dict(id='safe',state='complete',archived_at=123,can_archive=True),
+                   dict(id='uncertain',state='complete',acceptance='pending',can_archive=False)],
+            overview=dict(current=1,history=1,needs_action=1),followup_paused=True))
+        self.window.archive_tasks_button.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_restore',task_ids=['safe']))
+        self.window.followup_pause_button.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_pause',paused=False))
+        self.window.select_task_view('current')
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,
+            tasks=[dict(id='safe',state='complete',can_archive=True),
+                   dict(id='uncertain',state='complete',acceptance='pending',can_archive=False)]))
+        self.window.archive_tasks_button.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_archive',task_ids=['safe']))
+
+    def test_details_keep_old_error_real_timestamps_budget_and_copy_doi(self):
+        self.window.navigate(1)
+        self.window.task_model.replace([dict(id='detail',doi='10.1234/copy',state='review',
+            destination='/Users/example/Papers',reserved=10,point_cap=120,batch_cap=200,
+            last_error=dict(reason='identity_mismatch'),last_checked_at=1730000000,
+            attempt_version='0.5.6',next_action='details',action_label='查看详情')])
+        QT.processEvents()
+        card=self.window.task_list.cards['detail']
+        self.assertFalse(card.details.isVisible())
+        self.assertTrue(card.primary.isHidden())
+        card.details_toggle.click()
+        QT.processEvents()
+        self.assertTrue(card.details.isVisible())
+        self.assertIn('/Users/example/Papers',card.facts.text())
+        self.assertIn('单篇累计上限：120',card.facts.text())
+        self.assertIn('原批次总上限：200',card.facts.text())
+        self.assertIn('最近核对：',card.facts.text())
+        self.assertNotIn('历史错误：202',card.notes.text())
+        self.assertIn('历史错误：',card.notes.text())
+        card.copy_doi.click()
+        self.assertEqual(QApplication.clipboard().text(),'10.1234/copy')
+        card.details_toggle.setFocus()
+        self.assertTrue(card.details_toggle.hasFocus())
+
+    def test_help_workbench_uses_collapsed_cards_and_accessible_details(self):
+        self.window.handle_event(dict(type='snapshot',jobs=[dict(id='REQ123',title='Paper',doi='10.1234/help',state='uploaded')]))
+        QT.processEvents()
+        card=self.window.help_table.cards['REQ123']
+        self.assertFalse(card.details.isVisible())
+        card.details_toggle.click()
+        QT.processEvents()
+        self.assertTrue(card.doi.isVisible())
+        self.assertEqual(card.doi.text(),'10.1234/help')
+        self.window.help_search.setText('unmatched')
+        self.assertFalse(self.window.help_table.cards)
+
+    def test_close_to_tray_reopens_same_background_and_keeps_round_limits(self):
+        self.window.isolated_mode=False
+        self.window.tray=Mock()
+        self.window.tray.isVisible.return_value=True
+        before=(self.window.process,self.window.minutes.value(),self.window.upload_cap.value())
+        self.window.send.reset_mock()
+        self.window.close()
+        self.assertFalse(self.window.isVisible())
+        self.assertFalse(self.window.closing)
+        self.assertFalse(self.window.instance_lock.closed)
+        self.window.send.assert_not_called()
+        self.window.open_main_window()
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(before,(self.window.process,self.window.minutes.value(),self.window.upload_cap.value()))
+        self.window.isolated_mode=True
+
+    def test_tray_unavailable_minimizes_and_explicit_quit_safely_stops(self):
+        self.window.isolated_mode=False
+        self.window.tray=None
+        self.window.send.reset_mock()
+        self.window.close()
+        self.assertTrue(self.window.isMinimized())
+        self.window.send.assert_not_called()
+        self.window.finished=False
+        with patch.object(self.window.process,'closeWriteChannel') as closed:
+            self.window.request_exit()
+            self.window.send.assert_called_once_with(dict(action='shutdown',source='explicit_exit'))
+            closed.assert_called_once()
+            self.assertTrue(self.window.closing)
+            self.assertFalse(self.window.instance_lock.closed)
+            self.window.request_exit()
+            self.assertEqual(self.window.send.call_count,1)
+        self.window.isolated_mode=True
+        self.window.finished=True
+
+    def test_filter_preference_is_scoped_per_account(self):
+        self.window.current_account='A'
+        self.window.select_task_view('history')
+        self.window.current_account='B'
+        self.window.select_task_view('current')
+        self.assertEqual(self.window.prefs['task_views'],dict(A='history',B='current'))
+        self.window.handle_event(dict(type='state',state='ready',logged_in=True,account='A'))
+        self.assertEqual(self.window.filters.currentData(),'history')
+
+    def test_migration_observation_finishes_before_enabling_original_authorization(self):
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,tasks=[],
+            observation_pending=True,auto_resume_enabled=False,followup_paused=False))
+        self.assertFalse(self.window.followup_pause_button.isEnabled())
+        self.assertEqual(self.window.task_summary.text(),LABELS['followup_observing'])
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,tasks=[],
+            observation_pending=False,auto_resume_enabled=False,followup_paused=False))
+        self.assertTrue(self.window.followup_pause_button.isEnabled())
+        self.assertEqual(self.window.followup_pause_button.text(),LABELS['followup_start'])
+        self.window.followup_pause_button.click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_pause',paused=False))
+
+    def test_identical_blockers_have_one_readable_summary(self):
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,
+            tasks=[dict(id='one',state='review',category='review',reason='zotero_extension_required'),
+                   dict(id='two',state='review',category='review',reason='zotero_extension_required')],
+            overview=dict(current=2,history=0,needs_action=2)))
+        summary=self.window.task_summary.text()
+        self.assertIn('需你处理 2 条',summary)
+        self.assertIn('（2条）',summary)
+        self.assertNotIn('zotero_extension_required',summary)
+        self.assertEqual(self.window.tray_open.text(),LABELS['open_window']+' · 需处理 2')
+
+    def test_old_snapshot_does_not_invent_zero_view_counts(self):
+        self.window.handle_event(dict(type='library_tasks',filter='all',page=0,
+            tasks=[dict(id='one',state='review')],total=3,counts=dict(all=3,review=1)))
+        self.assertEqual(self.window.current_view.text(),LABELS['tasks_current'])
+        self.assertEqual(self.window.history_view.text(),LABELS['tasks_history'])
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,tasks=[],
+            overview=dict(current=0,history=3,needs_action=0)))
+        self.assertEqual(self.window.current_view.text(),LABELS['tasks_current']+' · 0')
+        self.assertEqual(self.window.history_view.text(),LABELS['tasks_history']+' · 3')
+
+    def test_current_blocker_summary_takes_priority_over_old_error(self):
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,
+            tasks=[dict(id='one',state='review',category='review',
+                pending_action='zotero_extension_required',reason='identity_mismatch')],
+            overview=dict(current=1,history=0,needs_action=1)))
+        from presentation import reason_label
+        self.assertIn(reason_label('zotero_extension_required'),self.window.task_summary.text())
+        self.assertNotIn(reason_label('identity_mismatch'),self.window.task_summary.text())
+
+    def test_resume_checks_once_without_restarting_help_round_or_catching_up(self):
+        self.window.logged_in=True
+        before=(self.window.minutes.value(),self.window.upload_cap.value())
+        self.window.send.reset_mock()
+        self.window.last_background_check=100
+        with patch('app.time.time',return_value=1000):
+            self.window.check_resume()
+            self.window.check_resume()
+        self.window.send.assert_called_once_with(dict(action='library_reconcile',observe_only=True))
+        self.assertEqual(before,(self.window.minutes.value(),self.window.upload_cap.value()))
+        self.window.logged_in=False
+        with patch('app.time.time',return_value=2000):
+            self.window.check_resume()
+        self.assertEqual(self.window.send.call_count,1)
+
+    def test_review_task_can_be_explicitly_stopped_before_auto_retry(self):
+        self.window.navigate(1)
+        self.window.task_model.replace([dict(id='review-stop',state='review',reason='network_timeout')])
+        QT.processEvents()
+        card=self.window.task_list.cards['review-stop']
+        card.details_toggle.click()
+        QT.processEvents()
+        self.assertTrue(card.buttons['library_cancel'].isVisible())
+        card.buttons['library_cancel'].click()
+        self.assertEqual(self.window.send.call_args.args[0],dict(action='library_cancel',task_id='review-stop'))
+
+    def test_existing_task_folder_action_keeps_original_destination(self):
+        self.window.navigate(1)
+        original=str(Path(self.tmp.name))
+        self.window.task_model.replace([dict(id='folder',state='review',destination=original,
+            next_action='choose_destination',action_label='检查保存目录')])
+        QT.processEvents()
+        selected=self.window.destination.text()
+        card=self.window.task_list.cards['folder']
+        self.window.send.reset_mock()
+        with patch('app.QDesktopServices.openUrl') as opened:
+            card.primary.click()
+            self.assertEqual(opened.call_args.args[0].toLocalFile(),original)
+        self.assertEqual(self.window.destination.text(),selected)
+        self.assertTrue(card.details_toggle.isChecked())
+        self.window.send.assert_not_called()
 
     def test_modal_fields_and_buttons_fit_without_scroll(self):
         self.window.resize(*CONTRACT['minimum_client_size'])

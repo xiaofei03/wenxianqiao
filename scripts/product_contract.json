@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "release": {
-    "product_version": "0.5.6",
-    "engine_version": "0.3.5",
+    "product_version": "0.6.0",
+    "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 63
+    "build": 64
   },
   "invitation": {
     "required": true,
@@ -22,8 +22,21 @@
     "ai_connection": "request_header",
     "request_options": "inline_disclosure",
     "sidebar_spacing": "distribute_surplus_between_groups",
-    "appearance_modes": ["system", "light", "dark"],
-    "help_table_columns": ["title", "doi", "state"]
+    "appearance_modes": [
+      "system",
+      "light",
+      "dark"
+    ],
+    "help_table_columns": [
+      "title",
+      "state",
+      "action"
+    ],
+    "task_view_default": "current",
+    "task_card_content": "title_status_action",
+    "task_details": "disclosure",
+    "close_behavior": "background",
+    "numeric_controls": "input_minus_plus"
   },
   "upload_celebration": {
     "particles": 96,
@@ -31,7 +44,12 @@
     "fps": 30,
     "region": "help_records",
     "max_bursts": 3,
-    "colors": ["#FCA443", "#D39236", "#F4C779", "#B97944"]
+    "colors": [
+      "#FCA443",
+      "#D39236",
+      "#F4C779",
+      "#B97944"
+    ]
   },
   "minimum_client_size": [
     1024,
@@ -57,7 +75,10 @@
     "retry_minutes": 5,
     "balance_idle_seconds": 60,
     "balance_busy_seconds": 120,
-    "max_dois": 30
+    "max_dois": 30,
+    "background_on_close": true,
+    "auto_followup": true,
+    "reconcile_interval_seconds": 600
   },
   "labels": {
     "help_workbench": "应助工作台",
@@ -76,7 +97,24 @@
     "local_fallback_action": "改为保存到本地",
     "local_fallback_notice": "已改为保存到本地。请选择或检查保存目录，再点击“加入检索队列”；尚未开始下载，也未导入 Zotero。",
     "batch_submitted": "已加入 {count} 条；尚不代表 PDF 已完成。",
-    "batch_rejected": "第 {number} 条未加入：{reason}"
+    "batch_rejected": "第 {number} 条未加入：{reason}",
+    "tasks_current": "当前待办",
+    "tasks_history": "历史记录",
+    "reconcile_now": "立即核对",
+    "task_details": "查看详情",
+    "copy_doi": "复制 DOI",
+    "followup_pause": "暂停自动跟进",
+    "followup_resume": "继续自动跟进",
+    "archive_finished": "归档已结束",
+    "restore_records": "恢复记录",
+    "open_window": "打开窗口",
+    "quit_app": "退出文献桥",
+    "followup_needs_action": "需你处理",
+    "followup_observing": "正在核对旧任务",
+    "followup_start": "开始自动跟进",
+    "followup_running": "自动跟进中",
+    "number_decrease": "减少",
+    "number_increase": "增加"
   },
   "design_tokens": {
     "accent": "#fca443",
@@ -385,7 +423,7 @@
     "zotero_metadata_extension_update": "请安装新版文献桥 Zotero 连接器，以补全文献资料；现有 PDF 不受影响。",
     "zotero_locator_conflict": "文章编号或页码存在冲突，已保留现有信息，请在 Zotero 中核对。",
     "request_settings_exceeded": "提交超出求助工作台的悬赏或预算上限，请检查求助设置。",
-    "request_settings_required": "请先检查求助设置，再开启 AI 连接。",
+    "request_settings_required": "请检查任务的原求助授权与预算设置。",
     "request_paid_disabled": "求助工作台已关闭科研通求助，仅允许免费检索。",
     "request_resource_not_article": "该 DOI 对应数据集或其他非论文资源，未发起正文求助。",
     "zotero_select_personal_library": "请先在 Zotero 中选中“我的文库”或其分类，再重试。暂不支持群组文库。",
@@ -428,7 +466,13 @@
     "page_schema_changed": "页面结构未通过核验，已暂停。不是密码错误，请查看解析日志。",
     "detail_schema_repeated": "连续3条求助详情解析异常，可能存在较大页面变化，已暂停本轮；请检查解析日志。",
     "engine_missing": "安装包缺少后台引擎，请重新安装完整应用。",
-    "protocol_error": "引擎通信异常，已要求停止。请重启应用。"
+    "protocol_error": "引擎通信异常，已要求停止。请重启应用。",
+    "request_external_cost_unknown": "原帖费用尚未核实，已暂停新增消费。",
+    "task_observation_required": "正在核对旧任务，完成后可开始自动跟进。",
+    "task_archive_blocked": "仍有待采纳或待核实操作，请先处理。",
+    "request_authorization_required": "原授权无法核实，请检查任务详情。",
+    "checking": "正在核对文件与原帖。",
+    "confirm_request": "请打开原帖核对准确的应助文件。"
   },
   "stage_labels": {
     "engine_started": "后台已启动",

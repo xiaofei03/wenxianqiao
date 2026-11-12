@@ -42,7 +42,12 @@ class ContractTests(unittest.TestCase):
     def test_sidebar_modes_and_help_columns_match_shared_spec(self):
         self.assertEqual(CONTRACT['layout']['appearance_modes'],['system','light','dark'])
         self.assertEqual(CONTRACT['layout']['sidebar_spacing'],'distribute_surplus_between_groups')
-        self.assertEqual(CONTRACT['layout']['help_table_columns'],['title','doi','state'])
+        self.assertEqual(CONTRACT['layout']['help_table_columns'],['title','state','action'])
+        self.assertEqual(CONTRACT['layout']['task_view_default'],'current')
+        self.assertEqual(CONTRACT['layout']['task_details'],'disclosure')
+        self.assertTrue(DEFAULTS['background_on_close'])
+        self.assertEqual(DEFAULTS['reconcile_interval_seconds'],600)
+        self.assertEqual(CONTRACT['layout']['numeric_controls'],'input_minus_plus')
         self.assertEqual(CONTRACT['design_tokens']['sidebar'],COLORS['side'])
         self.assertNotEqual(COLORS['side'],CONTRACT['dark_colors']['side'])
         mac=(ROOT/'desktop/HelperApp.swift').read_text()
@@ -106,6 +111,8 @@ class ContractTests(unittest.TestCase):
                                 ({'acceptance':'confirmed'},'已完成')]:
             self.assertEqual(library_task_label(dict(state='complete',**fields)),expected)
         self.assertEqual(library_task_label(dict(state='waiting',site_status='answered')),'已有应助，等待下载链接')
+        self.assertEqual(library_task_label(dict(state='complete',mode='local',acceptance='pending')),'已保存，待采纳')
+        self.assertEqual(library_task_label(dict(state='review',pending_action='checking')),'正在核对')
 
 
 if __name__ == '__main__':

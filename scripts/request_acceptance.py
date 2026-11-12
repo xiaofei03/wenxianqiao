@@ -29,6 +29,8 @@ def confirm(requests, task, file_id, digest):
         raise pd.DownloadError('request_identity_mismatch')
     if job['files'][file_id].get('token_uncertain'):
         raise pd.DownloadError('request_token_uncertain')
+    if task.get('mode')=='local' and job['files'][file_id].get('sha256')!=digest:
+        raise pd.DownloadError('request_acceptance_file_changed')
     old = job.get('acceptance', {})
     if old and (old.get('file_id') != file_id or old.get('sha256') != digest):
         raise pd.DownloadError('request_acceptance_file_changed')

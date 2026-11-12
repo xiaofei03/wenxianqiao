@@ -1,0 +1,256 @@
+"""Offline state-machine evidence; all sites, accounts and PDFs are fixtures."""
+import hashlib
+import json
+from pathlib import Path
+import threading
+import unittest
+from unittest.mock import Mock,patch
+
+import library_tasks as lt
+import personal_download as pd
+import request_download as rd
+import request_acceptance as ra
+from task_followup import LocalPDFIndex,OwnRequestIndex
+import test_library_tasks as fixtures
+from test_library_tasks import make_pdf
+from test_request_download import AUTH,DOI,META,detail
+
+
+class FollowupTests(unittest.TestCase):
+    setUp=fixtures.TasksTests.setUp
+    tearDown=fixtures.TasksTests.tearDown
+    job=fixtures.TasksTests.job
+    submit=fixtures.TasksTests.submit
+    seed=fixtures.TasksTests.seed
+    tick=fixtures.TasksTests.tick
+
+    def ledger(self,task,**values):
+        requests=rd.Requests(self.root/'accounts/owner1/personal-requests',self.site,'owner1',threading.Event())
+        job=dict(dict(doi=DOI,reserved=10,files={}),**values)
+        requests.save(job);requests.close()
+        return job
+
+    def observe(self,task,only=False):
+        return self.q._observe(task,self.site,'owner1',threading.Event(),only)
+
+    def test_legacy_observes_before_enabling_original_authorization(self):
+        task=self.seed('review');task.pop('authorization_version')
+        task.update(reason='request_form_changed:csrf',request_id='REQ123')
+        self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting')
+        self.q.close();(self.root/'followup-policy.json').write_text('{}',encoding='utf-8')
+        self.q=lt.LibraryTasks(self.root,lambda *a,**k:None,clock=lambda:self.clock,bridge=self.bridge)
+        self.assertTrue(self.q.status_summary('owner1')['paused'])
+        self.assertTrue(self.q.status_summary('owner1')['observation_pending'])
+        self.tick();self.assertEqual(self.job()['state'],'review')
+        self.tick();self.assertFalse(self.q.status_summary('owner1')['observation_pending'])
+        self.assertTrue(self.q.status_summary('owner1')['paused'])
+        self.assertFalse(any(fields is not None for _,fields in self.site.calls))
+        self.q.pause('owner1',False)
+        self.assertFalse(self.q.status_summary('owner1')['paused'])
+        self.assertEqual(self.job()['settings'],task['settings'])
+        self.assertEqual(self.job()['reserved'],10)
+
+    def test_doi_primary_index_links_manually_posted_changed_title(self):
+        task=self.seed('review');task['reason']='request_form_changed:csrf';self.q.store.save(task)
+        self.site.listing=AUTH+'<h1>我的文献求助</h1><a href="/assist/detail?id=REQ123">Old preprint title</a>'
+        self.site.html=detail(files=False).replace('Request Test Article','Revised publication title')+'悬赏 10 积分'
+        for _ in range(4):self.tick()
+        self.assertEqual(self.job()['request_id'],'REQ123')
+        self.assertEqual(self.job()['reserved'],10)
+        self.assertFalse(any(path=='/assist/create' and fields for path,fields in self.site.calls))
+        self.assertEqual(sum(path=='/my/assist-my' for path,_ in self.site.calls),1)
+
+    def test_unknown_external_cost_blocks_new_spending_account_wide(self):
+        task=self.seed('review');self.q.request_index.complete=True
+        self.q.request_index.details={'REQ123':dict(id='REQ123',doi=DOI)}
+        self.observe(task)
+        self.assertTrue(self.job()['external_cost_unknown'])
+        requests=rd.Requests(self.root/'accounts/owner1/personal-requests',self.site,'owner1',threading.Event())
+        try:
+            with self.assertRaisesRegex(pd.DownloadError,'request_external_cost_unknown'):
+                self.q._settings(dict(task,id='b'*32),requests)
+        finally:requests.close()
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_recovered_external_fee_clears_old_block(self):
+        task=self.seed('review');task.update(request_id='REQ123',external_cost_unknown=True)
+        self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting')
+        self.site.html=detail(files=False)+'悬赏 20 积分'
+        self.observe(task,True)
+        self.assertNotIn('external_cost_unknown',self.job())
+        self.assertEqual(self.job()['reserved'],20)
+
+    def test_known_reward_cannot_clear_untracked_external_download_cost(self):
+        task=self.seed('review');self.q.request_index.complete=True
+        self.q.request_index.details={'REQ123':dict(id='REQ123',doi=DOI)}
+        self.site.html=detail(files=True)+'悬赏 10 积分'
+        self.observe(task,True)
+        self.assertTrue(self.job()['external_cost_unknown'])
+        self.assertTrue(self.job()['external_download_untracked'])
+        # A later page hiding the file does not erase an unresolved past fee.
+        self.site.html=detail(files=False)+'悬赏 10 积分'
+        self.observe(self.job(),True)
+        self.assertTrue(self.job()['external_cost_unknown'])
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_multiple_original_posts_never_infers_absence_or_posts(self):
+        task=self.seed('review');self.q.request_index.complete=True
+        self.q.request_index.details={i:dict(id=i,doi=DOI) for i in ('REQ123','REQ456')}
+        with self.assertRaisesRegex(pd.DownloadError,'request_duplicate_review'):self.observe(task)
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_unknown_token_stays_get_only_and_does_not_replay(self):
+        task=self.seed('review');task['request_id']='REQ123';self.q.store.save(task)
+        self.ledger(task,request_id='REQ123',state='waiting',files={'FILE12':dict(token_uncertain=True)})
+        for _ in range(3):self.tick(600)
+        self.assertTrue(self.job()['write_uncertain'])
+        self.assertEqual(self.job()['state'],'review')
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_legacy_unknown_write_without_ledger_is_not_reset_by_empty_history(self):
+        task=self.seed('review');task.update(reason='request_post_uncertain',reserved=10)
+        self.q.store.save(task)
+        for _ in range(4):self.tick()
+        self.assertTrue(self.job()['write_uncertain'])
+        self.assertEqual(self.job()['state'],'review')
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_finished_post_with_other_file_accepted_does_not_settle_receipt(self):
+        task=self.seed('review');task.update(request_id='REQ123',source_file_id='FILE12',source_sha256='a'*64)
+        self.q.store.save(task)
+        self.ledger(task,request_id='REQ123',state='waiting',files={'FILE12':{}},
+                    acceptance=dict(state='confirming',file_id='FILE12',sha256='a'*64))
+        self.site.html=detail(files=False,waiting=False).replace('>status<','>已完结<')+'''<li>
+          <input class="assist-file-id" value="OTHER12"><span class="assistfile-badge">已采纳</span></li>'''
+        self.tick()
+        self.assertNotEqual(self.job().get('acceptance'),'confirmed')
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_cancel_review_returns_actual_change_and_is_not_revived(self):
+        task=self.seed('review');task['reason']='request_form_changed:csrf';self.q.store.save(task)
+        self.assertEqual(self.q.cancel(task['id'],'owner1')['changed'],[task['id']])
+        for _ in range(3):self.tick(600)
+        self.assertEqual(self.job()['state'],'cancelled');self.assertEqual(self.site.calls,[])
+        self.assertEqual(self.q.cancel(task['id'],'owner1')['changed'],[])
+
+    def test_pause_stops_continuation_and_archiving_keeps_receipts_and_pdf(self):
+        task=self.seed('review');self.q.pause('owner1',True);self.tick(600)
+        self.assertEqual(self.site.calls,[])
+        self.assertEqual(self.q.archive([task['id']],'owner1')['skipped'],[task['id']])
+        file=self.root/'saved.pdf';make_pdf(file)
+        task.update(state='complete',path=str(file),request_id='REQ123',reserved=32)
+        self.q.store.save(task)
+        self.assertEqual(self.q.archive([task['id']],'owner1')['changed'],[task['id']])
+        self.assertTrue(file.exists());self.assertEqual(self.job()['reserved'],32)
+        self.assertEqual(self.q.restore([task['id']],'owner1')['changed'],[task['id']])
+        self.assertEqual(self.job()['request_id'],'REQ123')
+
+    def test_pending_acceptance_and_unknown_writes_cannot_be_hidden(self):
+        task=self.seed('complete');task.update(request_id='REQ123',attachment_key='ATTACH01',acceptance='pending')
+        self.q.store.save(task)
+        self.assertTrue(self.q.current(task));self.assertFalse(self.q.can_archive(task))
+        self.assertEqual(len(self.q.list_tasks('owner1','current')),1)
+        task.update(state='cancelled',write_uncertain=True);self.q.store.save(task)
+        self.assertFalse(self.q.can_archive(task));self.assertTrue(self.q.current(task))
+
+    def test_poll_does_not_move_activity_sort_or_invent_legacy_error_time(self):
+        task=self.seed('review');task.update(reason='old_failure',last_error={'reason':'old_failure'})
+        self.q.store.save(task);before=self.job()['last_activity_at']
+        task=self.job();task['last_checked_at']=self.clock+600;self.q.store.save(task)
+        self.assertEqual(self.job()['last_activity_at'],before)
+        self.assertEqual(self.job()['last_error'],{'reason':'old_failure'})
+        presented=self.q.list_tasks('owner1')[0]
+        self.assertNotIn('settings',presented);self.assertNotIn('account',presented)
+        self.assertEqual(presented['point_cap'],50);self.assertEqual(presented['batch_cap'],200)
+
+    def test_recovered_connection_clears_acceptance_review_with_exact_evidence(self):
+        task=self.seed('complete');file=self.root/'managed.pdf';make_pdf(file)
+        digest=hashlib.sha256(file.read_bytes()).hexdigest()
+        task.update(path=str(file),source_sha256=digest,source_file_id='FILE12',request_id='REQ123',
+                    item_key='ITEMKEY1',attachment_key='ATTACH01',acceptance='review',
+                    acceptance_reason='zotero_extension_required')
+        self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting',files={'FILE12':{'sha256':digest}})
+        self.bridge.verify_receipt=Mock(return_value=digest)
+        self.observe(task,True)
+        self.assertEqual(self.job()['acceptance'],'pending')
+        self.assertEqual(self.job()['acceptance_reason'],'')
+        self.bridge.verify_receipt.assert_called_once()
+
+    def test_manual_reconcile_of_paused_task_observes_without_continuation(self):
+        task=self.seed('review');task.update(request_id='REQ123',automation_paused=True)
+        self.q.store.save(task);self.ledger(task,request_id='REQ123',state='waiting')
+        result=self.q.reconcile([task['id']],'owner1',True)
+        self.assertEqual(result['scheduled'],[task['id']])
+        self.tick();self.assertIn('last_checked_at',self.job())
+        self.assertEqual(self.job()['state'],'review')
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_local_delivery_records_exact_hash_and_requires_exact_ledger_file(self):
+        destination=self.root/'本地论文';destination.mkdir()
+        self.q.submit(dict(self.command,destination_mode='local',destination=str(destination)),'owner1',1200)
+        task=self.job();task.update(metadata=META,request_id='REQ123')
+        self.ledger(task,request_id='REQ123',state='waiting',files={'FILE12':{}})
+        source=self.q.stage(task)/'ablesci-FILE12.pdf';make_pdf(source)
+        self.q._deliver(task,dict(pdf=str(source),metadata=META))
+        task=self.job();self.assertTrue(self.q.needs_acceptance(task))
+        with patch.object(lt.ra,'confirm',return_value='confirmed') as confirm:
+            self.q.acceptance_step(task,self.site,'owner1',threading.Event())
+        self.assertEqual(self.job()['acceptance'],'confirmed');confirm.assert_called_once()
+        digest=hashlib.sha256(Path(task['path']).read_bytes()).hexdigest()
+        requests=rd.Requests(self.root/'accounts/owner1/personal-requests',self.site,'owner1',threading.Event())
+        try:self.assertEqual(requests.load(DOI)['files']['FILE12']['sha256'],digest)
+        finally:requests.close()
+
+    def test_arbitrary_same_paper_pdf_cannot_prove_local_acceptance(self):
+        destination=self.root/'local';destination.mkdir()
+        self.q.submit(dict(self.command,destination_mode='local',destination=str(destination)),'owner1',1200)
+        task=self.job();task.update(state='review',metadata=META,request_id='REQ123')
+        make_pdf(destination/'manual.pdf');self.ledger(task,request_id='REQ123',state='waiting',files={'FILE12':{}})
+        self.observe(task,True)
+        self.assertEqual(self.job()['state'],'complete')
+        self.assertEqual(self.job()['pending_action'],'confirm_request')
+        self.assertFalse(self.q.needs_acceptance(self.job()))
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+
+class IndexTests(unittest.TestCase):
+    def test_signed_in_wrong_page_is_not_empty_history(self):
+        site=Mock();site.call.return_value=AUTH+'<h1>首页</h1>'
+        index=OwnRequestIndex()
+        with self.assertRaisesRegex(pd.DownloadError,'request_history_incomplete'):
+            index.step(site,'owner1',1000,threading.Event())
+        self.assertFalse(index.complete)
+
+    def test_detail_without_doi_prevents_absence_even_with_changed_title(self):
+        site=Mock();site.call.side_effect=[AUTH+'<h1>我的文献求助</h1><a href="/assist/detail?id=REQ123">Changed title</a>',
+                                          detail(files=False).replace(DOI,'')]
+        index=OwnRequestIndex();index.step(site,'owner1',1000,threading.Event())
+        index.step(site,'owner1',1001,threading.Event())
+        self.assertFalse(index.complete);self.assertEqual(index.error,'request_identity_mismatch')
+
+    def test_unknown_numeric_pagination_cannot_prove_absence_and_recovers_after_backoff(self):
+        site=Mock();site.call.return_value=AUTH+'<h1>我的文献求助</h1><a href="/my/assist-my?page=2">2</a>'
+        index=OwnRequestIndex()
+        with self.assertRaisesRegex(pd.DownloadError,'request_history_incomplete'):
+            index.step(site,'owner1',1000,threading.Event())
+        index.error='request_history_incomplete'
+        self.assertEqual(index.error,'request_history_incomplete');self.assertFalse(index.complete)
+        site.call.return_value=AUTH+'<h1>我的文献求助</h1><div class="empty">暂无文献求助</div>'
+        index.step(site,'owner1',1599,threading.Event());self.assertEqual(site.call.call_count,1)
+        index.step(site,'owner1',1600,threading.Event());self.assertTrue(index.complete)
+        self.assertEqual(site.call.call_count,2)
+
+    def test_incremental_index_only_reads_explicit_directory(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root);bound=root/'bound';bound.mkdir();other=root/'unrelated';other.mkdir()
+            for n in range(5):make_pdf(bound/f'{n}.pdf')
+            make_pdf(other/'secret.pdf')
+            index=LocalPDFIndex();found,pending=index.candidates([bound],DOI,budget=2)
+            self.assertEqual(len(found),2);self.assertTrue(pending)
+            found,pending=index.candidates([bound],DOI,budget=4)
+            self.assertEqual(len(found),5);self.assertFalse(pending)
+            self.assertTrue(all(Path(path).parent==bound for path in index.entries))
+
+
+if __name__=='__main__':unittest.main()

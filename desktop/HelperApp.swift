@@ -1,5 +1,10 @@
 import AppKit
 import SwiftUI
+import Combine
+
+func workspaceLabel(_ key:String,_ fallback:String)->String {
+    (ProductContract.data["labels"] as? [String:String])?[key] ?? fallback
+}
 
 enum AppVersion {
     static func makeLabel(_ info:[String:Any]) -> String {
@@ -50,6 +55,7 @@ enum Theme {
     static let sideSelection = ProductContract.color("side_selection")
     static let sideSelectedInk = ProductContract.color("side_selected_ink")
     static let muted = Color.primary.opacity(0.72)
+    static let warning = Color(nsColor:.systemOrange)
 }
 
 struct WarmPrimaryButtonStyle: ButtonStyle {
@@ -380,8 +386,13 @@ final class AppModel: ObservableObject {
     @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
     @Published var enableRequest = ProductContract.flag("request_enabled")
     @Published var libraryJobs: [[String:Any]] = []
-    @Published var libraryFilter = "all"
+    @Published var libraryFilter = "current"
     @Published var libraryCounts: [String:Int] = [:]
+    @Published var libraryOverview: [String:Int] = [:]
+    @Published var followupPaused = false
+    @Published var observationPending = false
+    @Published var autoResumeEnabled = false
+    var libraryViewOwner = ""
     @Published var libraryPage = 0
     @Published var libraryFilteredTotal = 0
     @Published var librarySubmitting = false
@@ -577,8 +588,15 @@ final class AppModel: ObservableObject {
                 pendingLibraryView=nil
             }
             libraryJobs=object["tasks"] as? [[String:Any]] ?? []
-            libraryFilter=object["filter"] as? String ?? "all"
+            libraryFilter=object["filter"] as? String ?? "current"
             libraryCounts=object["counts"] as? [String:Int] ?? ["all":libraryJobs.count]
+            let overview=object["overview"] as? [String:Any] ?? [:]
+            libraryOverview=Dictionary(uniqueKeysWithValues:["current","history","needs_action","paused_tasks"].compactMap { key in
+                (overview[key] as? Int).map { (key,$0) }
+            })
+            followupPaused=object["followup_paused"] as? Bool ?? false
+            observationPending=object["observation_pending"] as? Bool ?? false
+            autoResumeEnabled=object["auto_resume_enabled"] as? Bool ?? !observationPending
             libraryPage=object["page"] as? Int ?? 0
             libraryFilteredTotal=object["filtered_total"] as? Int ?? libraryJobs.count
         case "library_submitted":
@@ -1116,6 +1134,7 @@ struct ContentView: View {
     @State private var showDetails=false
     @State private var followLogs=true
     @State private var searchText=""
+    @State private var selectedHelpJob:Job?
     var sidebarShown: Bool {
         if let scene=ProcessInfo.processInfo.environment["HELPER_TEST_SCENE"] { return !scene.hasPrefix("sidebar-hidden") }
         return sidebarVisible
@@ -1171,22 +1190,24 @@ struct ContentView: View {
                             .multilineTextAlignment(.center).foregroundStyle(Theme.muted)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
-                    Table(filteredJobs) {
-                        TableColumn("论文") { job in
-                            VStack(alignment:.leading,spacing:4) {
-                                Text(job.title.isEmpty ? job.id : job.title).font(.system(size:14,weight:.medium)).lineLimit(2)
-                                    .help(job.title)
-                            }.padding(.vertical,6)
-                        }.width(min:200,ideal:360)
-                        TableColumn("DOI") { job in
-                            Text(job.doi.isEmpty ? job.id : job.doi).font(.system(size:12,design:.monospaced))
-                                .foregroundStyle(Theme.muted).lineLimit(1).help(job.doi)
-                        }.width(210)
-                        TableColumn("处理状态") { job in
-                            Text(job.state == "ready" ? "待上传（PDF已核验）" : stateLabel(job.state)).font(.system(size:13)).lineLimit(2)
-                                .help(job.state == "upload_quarantined" ? "结果未确认，禁止重传该篇；其他论文继续处理。" :
-                                      job.reason.isEmpty ? stateLabel(job.state) : licenseReasonLabel(job.reason))
-                        }.width(130)
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:10) {
+                            ForEach(filteredJobs) { job in
+                                HStack(spacing:14) {
+                                    Text(job.title.isEmpty ? job.id : job.title).font(.callout.weight(.semibold))
+                                        .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading).help(job.title)
+                                    Text(job.state == "ready" ? "待上传" : stateLabel(job.state)).font(.callout)
+                                        .frame(maxWidth:150,alignment:.trailing)
+                                    if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
+                                        Button("核实未明",action:model.reconcile).disabled(!model.canReconcile)
+                                    } else if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") {
+                                        Link("查看求助",destination:url)
+                                    }
+                                    Button(workspaceLabel("task_details","查看详情")) { selectedHelpJob=job }
+                                }.padding(.vertical,8)
+                                Divider()
+                            }
+                        }.padding(.horizontal,24)
                     }.accessibilityIdentifier("jobs-table")
                 }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -1229,8 +1250,6 @@ struct ContentView: View {
                     }
                 } label: { Text("实时日志").font(.headline) }
                 .padding(16).accessibilityIdentifier("runtime-log")
-                Text(model.allowUnverifiedSharing ? "已允许上传未核查许可文件。上传成功不等于被采纳或获得积分。" : "仅上传已核实分享许可的文件。上传成功不等于被采纳或获得积分。")
-                    .font(.caption).foregroundStyle(Theme.muted).padding(.horizontal,16).padding(.bottom,12)
             }.frame(minWidth:550)
             }
             }
@@ -1242,6 +1261,7 @@ struct ContentView: View {
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
         .sheet(isPresented:$model.showInvitation) { InvitationView(model:model) }
+        .sheet(item:$selectedHelpJob) { job in HelpTaskDetails(job:job,model:model) }
         .alert("允许上传未核查许可文件？",isPresented:$model.showSharingWarning) {
             Button("取消",role:.cancel) { model.cancelSharingRisk() }
             Button("我已了解并承担风险，开启") { model.confirmSharingRisk() }
@@ -1318,14 +1338,12 @@ struct ContentView: View {
                         .accessibilityIdentifier("unverified-sharing-toggle")
                     HStack {
                         Text("运行时长")
-                        TextField("15",text:$model.minutesText).accessibilityLabel("运行时长，分钟")
-                            .accessibilityIdentifier("duration-input")
+                        AdjustableNumberControl(text:$model.minutesText,label:"运行时长，分钟",identifier:"duration-input",maximum:10080,fallback:Double(ProductContract.integer("help_minutes")),integer:false)
                         Text("分钟").foregroundStyle(Theme.muted)
                     }.textFieldStyle(.roundedBorder).disabled(model.busy)
                     HStack {
                         Text("上传上限")
-                        TextField("30",text:$model.uploadLimitText).accessibilityLabel("最多新增上传次数")
-                            .accessibilityIdentifier("upload-limit-input")
+                        AdjustableNumberControl(text:$model.uploadLimitText,label:"最多新增上传次数",identifier:"upload-limit-input",maximum:10000,fallback:Double(ProductContract.integer("upload_cap")),integer:true)
                         Text("次　").foregroundStyle(Theme.muted)
                     }.textFieldStyle(.roundedBorder).disabled(model.busy)
                     if let error=model.inputError {
@@ -1413,7 +1431,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                if !model.message.isEmpty {
+                if !model.message.isEmpty && (model.state == "needs_review" || model.state == "engine_exited" || model.state == "recovering") {
                     HStack(alignment:.top,spacing:6) {
                         Image(systemName:model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
                         Text(model.message).multilineTextAlignment(.trailing).textSelection(.enabled)
@@ -1465,6 +1483,90 @@ enum LayoutBounds {
     static func log(_ value:Double,total:Double)->Double { min(max(80,value),max(80,min(420,total-440))) }
 }
 
+enum NumberAdjustment {
+    static func adjusted(_ value:String, direction:Int, maximum:Double, fallback:Double, integer:Bool)->String {
+        let parsed=Double(value.trimmingCharacters(in:.whitespacesAndNewlines))
+        let valid=parsed.map { $0.isFinite && $0>0 && $0<=maximum && (!integer || $0.rounded()==$0) } ?? false
+        let current=valid ? parsed! : fallback
+        let next=min(maximum,current+Double(direction))
+        // Directly entered positive fractional minutes remain valid. A minus
+        // operation never turns a valid value into zero or changes a running job.
+        let result=next>0 ? next : current
+        return result.rounded()==result ? String(Int(result)) : String(format:"%g",result)
+    }
+}
+
+struct NumberEntry: NSViewRepresentable {
+    @Binding var text:String
+    let label:String
+    let identifier:String
+    let maximum:Double
+    let fallback:Double
+    let integer:Bool
+    @Environment(\.isEnabled) private var enabled
+    func makeCoordinator()->Coordinator { Coordinator(self) }
+    func makeNSView(context:Context)->NSTextField {
+        let field=NSTextField(string:text)
+        field.delegate=context.coordinator; field.bezelStyle = .roundedBezel
+        field.font=NSFont.systemFont(ofSize:13); field.setAccessibilityLabel(label)
+        field.setAccessibilityIdentifier(identifier)
+        field.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        return field
+    }
+    func updateNSView(_ field:NSTextField,context:Context) {
+        context.coordinator.parent=self; field.isEnabled=enabled
+        if field.stringValue != text { field.stringValue=text }
+    }
+    final class Coordinator:NSObject,NSTextFieldDelegate {
+        var parent:NumberEntry
+        init(_ parent:NumberEntry) { self.parent=parent }
+        func controlTextDidChange(_ notification:Notification) {
+            if let field=notification.object as? NSTextField { parent.text=field.stringValue }
+        }
+        func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool {
+            let direction:Int
+            if commandSelector == #selector(NSResponder.moveUp(_:)) { direction=1 }
+            else if commandSelector == #selector(NSResponder.moveDown(_:)) { direction = -1 }
+            else { return false }
+            guard control.isEnabled else { return false }
+            let value=NumberAdjustment.adjusted(parent.text,direction:direction,maximum:parent.maximum,fallback:parent.fallback,integer:parent.integer)
+            parent.text=value; (control as? NSTextField)?.stringValue=value; textView.string=value
+            return true
+        }
+    }
+}
+
+struct AdjustableNumberControl:View {
+    @Binding var text:String
+    let label:String
+    let identifier:String
+    let maximum:Double
+    let fallback:Double
+    let integer:Bool
+    var height:CGFloat { CGFloat(ProductContract.tokens["control_height"] as? Double ?? 30) }
+    func adjust(_ direction:Int) { text=NumberAdjustment.adjusted(text,direction:direction,maximum:maximum,fallback:fallback,integer:integer) }
+    func button(_ direction:Int)->some View {
+        let title=ProductContract.label(direction<0 ? "number_decrease" : "number_increase")
+        return Button { adjust(direction) } label: {
+            Text(direction<0 ? "−" : "+").font(.system(size:16,weight:.medium))
+                .frame(width:28,height:height)
+                .background(ProductContract.color("subtle"))
+                .clipShape(RoundedRectangle(cornerRadius:CGFloat(ProductContract.tokens["corner_radius"] as? Double ?? 6)))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(title+label)
+            .accessibilityLabel(title+label).accessibilityIdentifier(identifier+(direction<0 ? "-decrease" : "-increase"))
+    }
+    var body:some View {
+        HStack(spacing:4) {
+            button(-1)
+            NumberEntry(text:$text,label:label,identifier:identifier,maximum:maximum,fallback:fallback,integer:integer)
+                .frame(minWidth:40).frame(height:height)
+            button(1)
+        }
+    }
+}
+
 struct ProviderSettingsView: View {
     @ObservedObject var model: AppModel
     @State private var email = ""
@@ -1473,6 +1575,7 @@ struct ProviderSettingsView: View {
     @State private var coreAPI = ""
     @State private var semanticScholarAPI = ""
     @State private var remember = false
+    @State private var details = false
     var body: some View {
         VStack(alignment:.leading,spacing:18) {
             Text("免费渠道配置").font(.title2.bold())
@@ -1485,15 +1588,15 @@ struct ProviderSettingsView: View {
                 SecureField("CORE API key（选填）",text:$coreAPI).accessibilityIdentifier("core-api-key")
                 SecureField("Semantic Scholar API key（选填）",text:$semanticScholarAPI).accessibilityIdentifier("semantic-scholar-api-key")
             }.textFieldStyle(.roundedBorder)
-            Text("CORE 补充仓储全文；自动复用查询与控制频率，限流时其他渠道继续。")
-                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
-            Link("数据来源：Semantic Scholar · 密钥调用间隔至少2秒",destination:URL(string:"https://www.semanticscholar.org/product/api")!)
-                .font(.caption)
             Toggle("记住配置",isOn:$remember).accessibilityIdentifier("remember-providers")
-            Text("仅保存到本机，下次自动恢复，无需钥匙串。取消勾选并应用后清除。加密密钥也在本机，同一账户下的程序仍可能读取。")
-                .font(.caption).foregroundStyle(Theme.muted)
-            Text("分享许可开关在左侧本轮任务中设置。API访问权限不代表分享授权。")
-                .font(.caption).foregroundStyle(Theme.muted)
+            DisclosureGroup("配置详情",isExpanded:$details) {
+                VStack(alignment:.leading,spacing:8) {
+                    Text("CORE 补充仓储全文；查询与频率由后台管理。")
+                    Link("Semantic Scholar 数据来源",destination:URL(string:"https://www.semanticscholar.org/product/api")!)
+                    Text("配置仅存本机并自动恢复；取消记住并应用后清除。本机账户内的其他程序可能读取。")
+                    Text("API访问权限不代表分享授权。分享许可在本轮任务中设置。")
+                }.font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
+            }
             if email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil { Text("请填写有效的联系邮箱后应用，才能启动应助或求助。")
                 .font(.caption).foregroundStyle(.red) }
             if !model.providerError.isEmpty { Text(model.providerError).foregroundStyle(.red).font(.caption) }
@@ -1651,7 +1754,6 @@ struct PersonalDownloadView: View {
                     if model.enableRequest {
                         Text("悬赏 \(model.requestReward) · 单篇上限 \(model.requestCap)" + (model.doiCount > 1 || accountModel.aiEnabled ? " · 整批上限 \(model.batchCap) 分" : " 分"))
                             .font(.callout).fixedSize(horizontal:false,vertical:true)
-                        Text("加入即授权限额内发帖与下载；核验并导入 Zotero 后自动确认原帖文件。").font(.caption).foregroundStyle(Theme.muted)
                     } else { Text("仅免费渠道，不发帖、不消耗积分。").font(.callout).foregroundStyle(Theme.muted) }
                 }
                 Spacer(minLength:8)
@@ -1663,6 +1765,7 @@ struct PersonalDownloadView: View {
                     Button(model.librarySubmitting ? "正在加入…" : "加入检索队列",action:begin)
                         .buttonStyle(WarmPrimaryButtonStyle())
                         .disabled(!canBegin).accessibilityIdentifier("personal-download-start")
+                        .help("按显示的目标与预算检索；缺少全文时按本次授权求助，核验后保存并确认对应原帖。")
                 }
             }
             if model.enableRequest && !accountModel.loggedIn { Text("请先登录科研通，或关闭科研通求助。").font(.caption).foregroundStyle(.red) }
@@ -1673,7 +1776,9 @@ struct PersonalDownloadView: View {
             if model.doiCount > 30 { Text("本次最多加入30篇，请分批输入。").font(.caption).foregroundStyle(.red) }
             Divider()
             LibraryQueueView(model:model, accountModel:accountModel).frame(maxHeight:.infinity,alignment:.top)
-            if !active.message.isEmpty { Text(active.message).font(.callout).lineLimit(3).textSelection(.enabled).help(active.message) }
+            if !active.message.isEmpty && (active.state == "needs_review" || active.state == "engine_exited" || active.zoteroFallbackAvailable) {
+                Text(active.message).font(.callout).lineLimit(3).textSelection(.enabled).help(active.message)
+            }
             DisclosureGroup("下载结果与任务日志",isExpanded:$resultExpanded) {
                 ScrollView { downloadResults }.frame(height:100)
             }
@@ -1690,11 +1795,14 @@ struct PersonalDownloadView: View {
     var doiInput: some View {
             VStack(alignment:.leading,spacing:8) {
                 HStack { Text("论文 DOI").font(.headline); Spacer(); Text("\(model.doiCount) / 30 篇").font(.callout).foregroundStyle(Theme.muted) }
-                TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
-                    .frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))
-                    .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
-                Text(ProductContract.label("request_input_help")).font(.caption).foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal:false,vertical:true)
+                ZStack(alignment:.topLeading) {
+                    TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
+                        .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
+                    if model.downloadDOI.isEmpty {
+                        Text("每行一个 DOI 或论文链接，最多 30 篇").font(.system(size:13)).foregroundStyle(Theme.muted)
+                            .padding(.horizontal,5).padding(.top,8).allowsHitTesting(false)
+                    }
+                }.frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))
             }
     }
     var titleSearch: some View {
@@ -1751,10 +1859,9 @@ struct PersonalDownloadView: View {
                 HStack {
                     TextField("绝对路径",text:$model.downloadDirectory).textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("personal-directory-input")
+                        .help("支持中文路径；已有文件不会被覆盖。")
                     Button("选择文件夹…",action:model.chooseDownloadDirectory)
                 }.disabled(active.busy)
-                Text("支持中文路径；已有文件不会被覆盖。")
-                    .font(.caption).foregroundStyle(Theme.muted)
                 } else {
                     HStack {
                         Text(model.zoteroStatus).font(.callout).textSelection(.enabled).help(model.zoteroAppPath)
@@ -1797,15 +1904,8 @@ struct PersonalDownloadView: View {
                     Toggle("优先高速下载（最多额外 2 积分，计入本篇上限）",isOn:$model.requestFast).disabled(active.busy)
                     Toggle("允许按网站最低要求提高悬赏（不超过本篇累计上限）",isOn:$model.requestAutoReward)
                         .disabled(active.busy).accessibilityIdentifier("auto-request-reward")
-                    Text("短等待期间目标每3秒检查；默认5分钟，之后每10分钟检查。网络慢或限流时退避；重启后恢复，不重复发帖。")
-                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
                     if !requestValid { Text("悬赏至少10分；单篇上限最多120分，并需覆盖悬赏及高速下载预留2分。等待时间须大于0、不超过1440分钟。").font(.caption).foregroundStyle(.red) }
-                    if accountModel.runActive {
-                        Text("免费检索并发运行；网站操作在应助安全节点穿插，等待期间不持续占用账号。").font(.caption).foregroundStyle(Theme.muted)
                     }
-                    }
-                } else {
-                    Text("仅免费及已授权渠道，无需登录，不发帖、不消耗积分。").font(.caption).foregroundStyle(Theme.muted)
                 }
             }
     }
@@ -1872,86 +1972,241 @@ struct LibraryRowIdentity: Identifiable {
     var id: String { data["id"] as? String ?? "" }
 }
 
+struct HelpTaskDetails: View {
+    let job:Job
+    @ObservedObject var model:AppModel
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack { Text(workspaceLabel("task_details","查看详情")).font(.title2.bold()); Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
+            Text(job.title.isEmpty ? job.id : job.title).font(.headline).textSelection(.enabled)
+            LabeledContent("当前状态",value:stateLabel(job.state))
+            HStack {
+                Text("DOI"); Text(job.doi).textSelection(.enabled); Spacer()
+                Button(workspaceLabel("copy_doi","复制 DOI")) {
+                    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(job.doi,forType:.string)
+                }
+            }
+            if !job.reason.isEmpty { Text(licenseReasonLabel(job.reason)).textSelection(.enabled) }
+            if !job.acceptance.isEmpty { LabeledContent("确认状态",value:stateLabel(job.acceptance)) }
+            if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") { Link("查看原求助",destination:url) }
+            if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
+                Button("核实未明",action:model.reconcile).disabled(!model.canReconcile)
+            }
+            Spacer()
+        }.padding(24).frame(width:600,height:420).accessibilityIdentifier("help-task-details")
+    }
+}
+
+enum TaskCardPresentation {
+    static func status(_ job:[String:Any])->String {
+        if let value=job["display_state"] as? String, !value.isEmpty { return value }
+        let state=job["state"] as? String ?? ""
+        if state == "complete" {
+            if job["tracking_acceptance"] as? Bool == true { return "已导入，待采纳" }
+            if job["acceptance"] as? String == "pending" { return "已保存，待确认" }
+            if job["acceptance"] as? String == "review" { return "已保存，需确认应助" }
+            return "已完成"
+        }
+        return ["queued":"等待检索","retrieving":"检索中","waiting":"等待全文","awaiting_pdf":"等待全文",
+                "review":"需你处理","cancelled":"已停止跟踪","closed":"已关闭","importing":"保存中"] [state] ?? "正在跟进"
+    }
+    static func archiveable(_ job:[String:Any])->Bool { job["can_archive"] as? Bool == true }
+    static func archived(_ job:[String:Any])->Bool { (job["archived_at"] as? Double ?? 0) > 0 }
+    static func time(_ value:Any?)->String {
+        guard let seconds=value as? Double, seconds > 0 else { return "未记录" }
+        let formatter=DateFormatter(); formatter.dateStyle = .medium; formatter.timeStyle = .short
+        return formatter.string(from:Date(timeIntervalSince1970:seconds))
+    }
+}
+
+struct LibraryTaskDetails: View {
+    let job:[String:Any]
+    @ObservedObject var accountModel:AppModel
+    @Environment(\.dismiss) private var dismiss
+    var id:String { job["id"] as? String ?? "" }
+    func command(_ action:String) { accountModel.send(["action":action,"task_ids":[id]]) }
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack { Text(workspaceLabel("task_details","查看详情")).font(.title2.bold()); Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
+            ScrollView {
+                VStack(alignment:.leading,spacing:14) {
+                    Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.headline).textSelection(.enabled)
+                    LabeledContent("当前状态",value:TaskCardPresentation.status(job))
+                    HStack(alignment:.top) {
+                        Text("DOI").frame(width:90,alignment:.leading)
+                        Text(job["doi"] as? String ?? "").textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                        Button(workspaceLabel("copy_doi","复制 DOI")) {
+                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(job["doi"] as? String ?? "",forType:.string)
+                        }.accessibilityIdentifier("task-copy-doi")
+                    }
+                    if let path=job["path"] as? String ?? job["destination"] as? String, !path.isEmpty {
+                        LabeledContent("保存位置") { Text(path).textSelection(.enabled) }
+                        Button("在 Finder 中查看") {
+                            let url=URL(fileURLWithPath:path)
+                            if FileManager.default.fileExists(atPath:path) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                            else { NSWorkspace.shared.open(url.deletingLastPathComponent()) }
+                        }
+                    }
+                    if let key=job["collection"] as? String, !key.isEmpty, job["mode"] as? String == "zotero" { LabeledContent("Zotero 分类",value:key) }
+                    if let ident=job["request_id"] as? String, let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)") {
+                        Link("查看原求助",destination:url)
+                    }
+                    if let key=job["item_key"] as? String, let url=URL(string:"zotero://select/library/items/\(key)") { Link("查看 Zotero 条目",destination:url) }
+                    Divider()
+                    LabeledContent("最近核对",value:TaskCardPresentation.time(job["last_checked_at"]))
+                    LabeledContent("最近尝试",value:TaskCardPresentation.time(job["last_attempt_at"]))
+                    if let version=job["attempt_version"] as? String, !version.isEmpty { LabeledContent("尝试版本",value:version) }
+                    if let amount=job["reserved"] as? Int { LabeledContent("累计预留",value:"\(amount) 积分") }
+                    if let error=job["last_error"] as? [String:Any], let reason=error["reason"] as? String, !reason.isEmpty {
+                        VStack(alignment:.leading,spacing:5) {
+                            Text("上次尝试").font(.headline)
+                            Text(reasonLabel(reason)).textSelection(.enabled)
+                            Text([TaskCardPresentation.time(error["at"]),error["version"] as? String].compactMap{$0}.joined(separator:" · ")).foregroundStyle(Theme.muted)
+                        }
+                    } else if let reason=job["reason"] as? String, !reason.isEmpty {
+                        LabeledContent("历史记录") { Text(reasonLabel(reason)).textSelection(.enabled) }
+                    }
+                    ForEach(["acceptance_reason","metadata_reason"],id:\.self) { key in
+                        if let reason=job[key] as? String, !reason.isEmpty { Text(reasonLabel(reason)).textSelection(.enabled) }
+                    }
+                    if let note=job["pending_action"] as? String, !note.isEmpty { LabeledContent("下一步") { Text(reasonLabel(note)).textSelection(.enabled) } }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+            HStack {
+                Button(workspaceLabel("reconcile_now","立即核对")) { command("library_reconcile"); dismiss() }
+                if TaskCardPresentation.archived(job) {
+                    Button(workspaceLabel("restore_records","恢复记录")) { command("library_restore"); dismiss() }
+                } else if TaskCardPresentation.archiveable(job) {
+                    Button("归档记录") { command("library_archive"); dismiss() }
+                }
+                Spacer()
+                if !["cancelled","closed"].contains(job["state"] as? String ?? "") {
+                    Button("停止跟踪") { accountModel.send(["action":"library_cancel","task_id":id]); dismiss() }
+                }
+            }
+        }.padding(24).frame(width:640,height:620).accessibilityIdentifier("task-details")
+    }
+}
+
 struct LibraryQueueView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var accountModel: AppModel
-    let labels = ["queued":"等待检索","retrieving":"检索免费全文","free_miss":"等待科研通补缺","posting":"核对 / 发布原帖", "waiting":"等待应助", "awaiting_pdf":"已入库元数据，等待全文", "importing":"补入原条目", "complete":"已完成", "cancelled":"已停止跟踪", "closed":"求助已关闭", "review":"需要核对"]
-    let filters = [("all","全部"),("missing_pdf","缺少 PDF"),("processing","处理中"),("waiting","待全文"),("acceptance","待采纳"),
-                   ("complete","已完成"),("review","需处理"),("stopped","已停止"),("closed","已关闭")]
-    func changeView(_ filter: String, page: Int = 0) {
-        model.pendingLibraryView=(filter,page)
-        model.libraryFilter=filter
+    @State private var selectedTask:LibraryRowIdentity?
+    let filters = [("all","全部记录"),("missing_pdf","缺少 PDF"),("processing","处理中"),("waiting","待全文"),("acceptance","待确认"),
+                   ("complete","已完成"),("review","需你处理"),("stopped","已停止"),("closed","已关闭")]
+    func changeView(_ filter:String,page:Int=0) {
+        model.pendingLibraryView=(filter,page); model.libraryFilter=filter
+        if !CommandLine.arguments.contains("--self-test"), !accountModel.account.isEmpty {
+            UserDefaults.standard.set(filter,forKey:"libraryView."+accountModel.account)
+        }
         accountModel.send(["action":"library_view","filter":filter,"page":page])
     }
-    static func completionLabel(_ job: [String:Any]) -> String? {
-        guard job["state"] as? String == "complete" else { return nil }
-        if job["acceptance_reason"] as? String == "request_acceptance_stopped" { return "已导入，已停止采纳" }
-        if job["acceptance"] as? String == "review" { return "已导入，采纳需处理" }
-        if job["category"] as? String == "acceptance" || job["acceptance"] as? String == "pending" { return "已导入，待采纳" }
-        return "已完成"
+    func restoreView() {
+        guard !CommandLine.arguments.contains("--self-test"), !accountModel.account.isEmpty,
+              model.libraryViewOwner != accountModel.account else { return }
+        model.libraryViewOwner=accountModel.account
+        let saved=UserDefaults.standard.string(forKey:"libraryView."+accountModel.account) ?? "current"
+        let supported=["current","history"]+filters.map{$0.0}
+        changeView(supported.contains(saved) ? saved : "current")
     }
-    var body: some View {
+    var pauseTitle:String {
+        if !model.followupPaused { return workspaceLabel("followup_pause","暂停自动跟进") }
+        return model.autoResumeEnabled ? workspaceLabel("followup_resume","继续自动跟进") : workspaceLabel("followup_start","开始自动跟进")
+    }
+    var repeatedFailure:(String,Int)? {
+        let reasons=model.libraryJobs.compactMap { row -> String? in
+            guard row["category"] as? String == "review", let reason=row["reason"] as? String, !reason.isEmpty else { return nil }
+            return reason
+        }
+        let groups=Dictionary(grouping:reasons,by:{$0}).map{($0.key,$0.value.count)}.filter{$0.1>1}.sorted{$0.1>$1.1}
+        return groups.first
+    }
+    func primary(_ job:[String:Any]) {
+        let id=job["id"] as? String ?? ""
+        switch job["next_action"] as? String ?? "reconcile" {
+        case "open_file":
+            if let path=job["path"] as? String, FileManager.default.fileExists(atPath:path) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)])
+            } else { selectedTask=LibraryRowIdentity(data:job) }
+        case "open_request":
+            if let ident=job["request_id"] as? String, let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)") { NSWorkspace.shared.open(url) }
+            else { selectedTask=LibraryRowIdentity(data:job) }
+        case "connect_zotero": model.connectZotero(); selectedTask=LibraryRowIdentity(data:job)
+        case "choose_destination": selectedTask=LibraryRowIdentity(data:job)
+        case "resume": accountModel.send(["action":"library_pause","paused":false,"task_ids":[id]])
+        case "archive": accountModel.send(["action":"library_archive","task_ids":[id]])
+        case "none","details": selectedTask=LibraryRowIdentity(data:job)
+        default: accountModel.send(["action":"library_reconcile","task_ids":[id],"observe_only":model.observationPending])
+        }
+    }
+    static func completionLabel(_ job:[String:Any])->String? {
+        job["state"] as? String == "complete" ? TaskCardPresentation.status(job) : nil
+    }
+    var body:some View {
         VStack(alignment:.leading,spacing:12) {
             HStack(spacing:12) {
                 Text("文献任务").font(.headline)
-                Picker("任务状态",selection:Binding(get:{model.libraryFilter},set:{changeView($0)})) {
-                    ForEach(filters,id:\.0) { key,label in Text("\(label) · \(model.libraryCounts[key] ?? 0)").tag(key) }
-                }.labelsHidden().frame(width:155).accessibilityLabel("按任务状态筛选")
+                Picker("任务视图",selection:Binding(get:{model.libraryFilter == "history" ? "history" : "current"},set:{changeView($0)})) {
+                    Text(workspaceLabel("tasks_current","当前待办")).tag("current")
+                    Text(workspaceLabel("tasks_history","历史记录")).tag("history")
+                }.pickerStyle(.segmented).frame(width:230).accessibilityIdentifier("task-view-picker")
                 Spacer()
                 Text("\(model.libraryFilteredTotal) 条").foregroundStyle(Theme.muted)
             }
-            if model.libraryFilteredTotal > 100 {
+            HStack {
+                Text(model.observationPending ? workspaceLabel("followup_observing","正在核对旧任务") :
+                    model.followupPaused ? "自动跟进已暂停" : workspaceLabel("followup_running","自动跟进中"))
+                if let count=model.libraryOverview["needs_action"], count>0 { Text("需你处理 \(count)").foregroundStyle(Theme.warning) }
+                Spacer()
+                Button(pauseTitle) { accountModel.send(["action":"library_pause","paused":!model.followupPaused]) }
+                    .disabled(model.observationPending && model.followupPaused).accessibilityIdentifier("followup-pause")
+                Menu("更多") {
+                    Button(workspaceLabel("reconcile_now","立即核对")) { accountModel.send(["action":"library_reconcile","observe_only":model.observationPending]) }
+                    let safe=model.libraryJobs.filter{TaskCardPresentation.archiveable($0)}.compactMap{$0["id"] as? String}
+                    Button(workspaceLabel("archive_finished","归档已结束")) { accountModel.send(["action":"library_archive","task_ids":safe]) }.disabled(safe.isEmpty)
+                    let archived=model.libraryJobs.filter{TaskCardPresentation.archived($0)}.compactMap{$0["id"] as? String}
+                    Button(workspaceLabel("restore_records","恢复记录")) { accountModel.send(["action":"library_restore","task_ids":archived]) }.disabled(archived.isEmpty)
+                    Divider()
+                    ForEach(filters,id:\.0) { filter,label in Button("\(label) · \(model.libraryCounts[filter] ?? 0)") { changeView(filter) } }
+                }
+            }.font(.callout)
+            if !model.observationPending, let group=repeatedFailure {
+                Text("\(group.1) 项需处理：" + String(reasonLabel(group.0).split(separator:"。").first ?? "请查看任务详情"))
+                    .font(.callout).foregroundStyle(Theme.warning).lineLimit(1).help(reasonLabel(group.0))
+            }
+            if model.libraryFilteredTotal>100 {
                 HStack {
-                    Text("第 \(model.libraryPage + 1) / \((model.libraryFilteredTotal + 99)/100) 页").foregroundStyle(Theme.muted)
+                    Text("第 \(model.libraryPage+1) / \((model.libraryFilteredTotal+99)/100) 页")
                     Spacer()
-                    Button("上一页") { changeView(model.libraryFilter,page:model.libraryPage-1) }.disabled(model.libraryPage == 0)
-                    Button("下一页") { changeView(model.libraryFilter,page:model.libraryPage+1) }.disabled((model.libraryPage+1)*100 >= model.libraryFilteredTotal)
-                }.font(.caption)
+                    Button("上一页") { changeView(model.libraryFilter,page:model.libraryPage-1) }.disabled(model.libraryPage==0)
+                    Button("下一页") { changeView(model.libraryFilter,page:model.libraryPage+1) }.disabled((model.libraryPage+1)*100>=model.libraryFilteredTotal)
+                }
             }
-            if model.libraryJobs.isEmpty {
-                Text(model.libraryFilter == "all" ? "任务会保留进度；登录后继续跟踪全文与采纳。" : "此状态暂无任务；可切换为全部查看。").font(.callout).foregroundStyle(Theme.muted)
-            }
+            if model.libraryJobs.isEmpty { Text(model.libraryFilter == "history" ? "暂无历史记录" : "当前没有待办").foregroundStyle(Theme.muted) }
             else {
                 ScrollView {
-                    // Bounded at 100 by the engine; eager layout prevents the
-                    // lazy row/selection prefetch feedback seen in live sampling.
-                    VStack(alignment:.leading,spacing:12) {
-                        ForEach(model.libraryJobs.map { LibraryRowIdentity(data:$0) }) { row in
+                    VStack(alignment:.leading,spacing:10) {
+                        ForEach(model.libraryJobs.map{LibraryRowIdentity(data:$0)}) { row in
                             let job=row.data
-                            VStack(alignment:.leading,spacing:6) {
-                                HStack(alignment:.top) {
-                                    Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.bold()).lineLimit(2)
-                                        .help(job["title"] as? String ?? job["doi"] as? String ?? "")
-                                    Spacer()
-                                    Text(job["display_state"] as? String ?? Self.completionLabel(job) ?? (job["site_status"] as? String == "answered" && ["waiting","awaiting_pdf"].contains(job["state"] as? String ?? "")
-                                         ? "已有应助，等待下载链接" : labels[job["state"] as? String ?? ""] ?? "等待核对")).font(.callout)
+                            HStack(alignment:.center,spacing:14) {
+                                Text(job["title"] as? String ?? job["doi"] as? String ?? "").font(.callout.weight(.semibold))
+                                    .lineLimit(2).frame(maxWidth:.infinity,alignment:.leading).help(job["title"] as? String ?? "")
+                                Text(TaskCardPresentation.status(job)).font(.callout).frame(maxWidth:150,alignment:.trailing)
+                                if !["none","details"].contains(job["next_action"] as? String ?? "reconcile") {
+                                    Button(job["action_label"] as? String ?? workspaceLabel("reconcile_now","立即核对")) { primary(job) }
                                 }
-                                SelectableDOILine(text:job["doi"] as? String ?? "").frame(height:18)
-                                if let accepted=job["acceptance"] as? String {
-                                    Text(accepted == "confirmed" ? "已导入，网站已确认" : accepted == "pending" ? "已导入，等待网站确认" : "已导入，网站确认需核对")
-                                        .font(.caption).foregroundStyle(Theme.muted)
-                                }
-                                if let reason=job["acceptance_reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
-                                if let reason=job["reason"] as? String, !reason.isEmpty { Text(reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
-                                if let reason=job["metadata_reason"] as? String, !reason.isEmpty { Text("资料补全：" + reasonLabel(reason)).font(.caption).foregroundStyle(Theme.muted) }
-                                HStack {
-                                    if let key=job["item_key"] as? String { Link("查看 Zotero 条目",destination:URL(string:"zotero://select/library/items/\(key)")!) }
-                                    if let ident=job["request_id"] as? String { Link("查看求助",destination:URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)")!) }
-                                    Spacer()
-                                    if ["review","cancelled","closed"].contains(job["state"] as? String ?? "") {
-                                        Button("重新核对") { accountModel.send(["action":"library_retry","task_id":job["id"] as? String ?? ""]) }
-                                    }
-                                    if !["complete","cancelled","closed","review"].contains(job["state"] as? String ?? "") || job["tracking_acceptance"] as? Bool == true || job["acceptance"] as? String == "pending" {
-                                        Button("停止跟踪") { accountModel.send(["action":"library_cancel","task_id":job["id"] as? String ?? ""]) }
-                                    }
-                                }.font(.caption)
-                                Divider()
-                            }
+                                Button(workspaceLabel("task_details","查看详情")) { selectedTask=row }.accessibilityIdentifier("task-details-"+row.id)
+                            }.padding(.vertical,8)
+                            Divider()
                         }
                     }
                 }.frame(maxHeight:.infinity)
             }
         }
+        .onAppear(perform:restoreView)
+        .onChange(of:accountModel.account) { _,_ in restoreView() }
+        .sheet(item:$selectedTask) { row in LibraryTaskDetails(job:row.data,accountModel:accountModel) }
     }
 }
 
@@ -1959,6 +2214,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: AppModel!
     var personalModel: AppModel!
     var window: NSWindow!
+    private var statusItem:NSStatusItem?
+    private var subscriptions=Set<AnyCancellable>()
+    private var wakeObserver:NSObjectProtocol?
+    private var sleepObserver:NSObjectProtocol?
+    private var statusUpdateQueued=false
     func applicationDidFinishLaunching(_ notification: Notification) {
         model=AppModel()
         personalModel=AppModel(personal:true)
@@ -1984,11 +2244,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentMinSize=NSSize(width:ProductContract.minimum[0],height:ProductContract.minimum[1])
         window.delegate=self
         window.center()
+        installLifecycleObservers()
         if CommandLine.arguments.contains("--self-test"), ProcessInfo.processInfo.environment["HELPER_TEST_PRESENT"] == "offscreen" {
             window.setFrameOrigin(NSPoint(x:-20000,y:-20000))
             window.orderBack(nil)
         }
         if !CommandLine.arguments.contains("--self-test") {
+            installBackgroundControls()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps:true)
         }
@@ -2004,8 +2266,81 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return .terminateCancel
     }
     func windowShouldClose(_ sender:NSWindow)->Bool {
-        NSApp.terminate(nil); return false
+        model.savePreferences(); personalModel.savePreferences()
+        if ProductContract.flag("background_on_close") { sender.orderOut(nil) }
+        else { NSApp.terminate(nil) }
+        return false
     }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool { false }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool {
+        openMainWindow(); return true
+    }
+    func applicationWillTerminate(_ notification:Notification) {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        subscriptions.removeAll()
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+    }
+    private func installBackgroundControls() {
+        // The existing engines stay alive when the window is hidden. LaunchServices
+        // reopens this same application; no second worker is started here.
+        statusItem=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
+        personalModel.objectWillChange.sink { [weak self] _ in self?.scheduleStatusUpdate() }.store(in:&subscriptions)
+        model.objectWillChange.sink { [weak self] _ in self?.scheduleStatusUpdate() }.store(in:&subscriptions)
+        updateStatusItem()
+    }
+    private func installLifecycleObservers() {
+        wakeObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] _ in
+            guard let self, !self.model.terminating, self.model.engineRunning else { return }
+            // A single reconciliation request coalesces missed intervals. It never
+            // starts a new help round or changes its deadline/upload allowance.
+            self.model.send(["action":"library_reconcile","observe_only":self.personalModel.observationPending])
+            self.scheduleStatusUpdate()
+        }
+        sleepObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.willSleepNotification,object:nil,queue:.main) { [weak self] _ in
+            self?.model.savePreferences(); self?.personalModel.savePreferences()
+        }
+    }
+    private func scheduleStatusUpdate() {
+        guard !statusUpdateQueued else { return }
+        statusUpdateQueued=true
+        DispatchQueue.main.async { [weak self] in
+            self?.statusUpdateQueued=false; self?.updateStatusItem()
+        }
+    }
+    private func updateStatusItem() {
+        guard let statusItem else { return }
+        let count=personalModel.libraryOverview["needs_action"] ?? 0
+        statusItem.button?.image=NSImage(systemSymbolName:"books.vertical",accessibilityDescription:"文献桥")
+        statusItem.button?.title=count>0 ? " \(count)" : ""
+        statusItem.button?.toolTip=count>0 ? "文献桥 · \(count) 项需你处理" : "文献桥 · 自动跟进"
+        let menu=NSMenu()
+        let summary=personalModel.observationPending ? workspaceLabel("followup_observing","正在核对旧任务") :
+            personalModel.followupPaused ? "自动跟进已暂停" : workspaceLabel("followup_running","自动跟进中")
+        let state=NSMenuItem(title:summary,action:nil,keyEquivalent:""); state.isEnabled=false; menu.addItem(state)
+        if count>0 {
+            let todo=NSMenuItem(title:"需你处理 \(count) 项",action:#selector(openMainWindow),keyEquivalent:"")
+            todo.target=self; menu.addItem(todo)
+        }
+        let open=NSMenuItem(title:workspaceLabel("open_window","打开窗口"),action:#selector(openMainWindow),keyEquivalent:"")
+        open.target=self; menu.addItem(open)
+        let pauseTitle=personalModel.followupPaused ? (personalModel.autoResumeEnabled ? workspaceLabel("followup_resume","继续自动跟进") : workspaceLabel("followup_start","开始自动跟进")) : workspaceLabel("followup_pause","暂停自动跟进")
+        let pause=NSMenuItem(title:pauseTitle,action:#selector(toggleFollowup),keyEquivalent:"")
+        pause.target=self; pause.isEnabled = !model.terminating && !(personalModel.observationPending && personalModel.followupPaused)
+        menu.addItem(pause); menu.addItem(.separator())
+        let quit=NSMenuItem(title:workspaceLabel("quit_app","退出文献桥"),action:#selector(quitApplication),keyEquivalent:"q")
+        quit.target=self; menu.addItem(quit)
+        statusItem.menu=menu
+    }
+    @objc func openMainWindow() {
+        guard !CommandLine.arguments.contains("--self-test") else { return }
+        window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+    }
+    @objc private func toggleFollowup() {
+        guard !model.terminating, !(personalModel.observationPending && personalModel.followupPaused) else { return }
+        model.send(["action":"library_pause","paused":!personalModel.followupPaused])
+    }
+    @objc private func quitApplication() { NSApp.terminate(nil) }
     func selfTest() {
         var vaultCallbackOnMain=false
         var vaultReadOffMain=false
@@ -2017,6 +2352,24 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let vaultNonblocking=Date().timeIntervalSince(vaultStart) < 0.1
         DispatchQueue.main.asyncAfter(deadline:.now()+3) { [self] in
             var checks:[String:Bool]=[:]
+            let enginesBeforeClose=[model.engineRunning,personalModel.engineRunning]
+            checks["window_close_is_background"] = !windowShouldClose(window) && !model.terminating && !personalModel.terminating
+                && enginesBeforeClose == [model.engineRunning,personalModel.engineRunning]
+            checks["self_test_has_no_menu_bar_item"] = statusItem == nil
+            checks["last_window_does_not_terminate"] = !applicationShouldTerminateAfterLastWindowClosed(NSApp)
+            checks["archived_null_is_current"] = !TaskCardPresentation.archived(["archived_at":NSNull()])
+            checks["archived_record_is_history"] = TaskCardPresentation.archived(["archived_at":1000.0])
+            checks["archive_uses_backend_evidence"] = !TaskCardPresentation.archiveable(["state":"complete"])
+                && TaskCardPresentation.archiveable(["can_archive":true])
+            var wakeCommands:[[String:Any]]=[]
+            model.testCommandObserver={ wakeCommands.append($0) }
+            let helpSettingsBeforeWake=[model.minutesText,model.uploadLimitText]
+            let helpStartedBeforeWake=model.started
+            NSWorkspace.shared.notificationCenter.post(name:NSWorkspace.didWakeNotification,object:nil)
+            checks["wake_reconciles_once"] = wakeCommands.count == 1 && wakeCommands.first?["action"] as? String == "library_reconcile"
+            checks["wake_preserves_help_run"] = helpSettingsBeforeWake == [model.minutesText,model.uploadLimitText]
+                && helpStartedBeforeWake == model.started && !wakeCommands.contains { $0["action"] as? String == "start" }
+            model.testCommandObserver=nil
             let celebrationModel=AppModel(launch:false)
             var celebrationCommands=0
             celebrationModel.testCommandObserver={ _ in celebrationCommands += 1 }
@@ -2316,6 +2669,30 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             model.minutesText="15"; model.uploadLimitText="30"
             checks["manual_limits_restored"] = model.canStart
+            let numberModel=AppModel(launch:false)
+            let minuteBinding=Binding<String>(get:{numberModel.minutesText},set:{numberModel.minutesText=$0})
+            let capBinding=Binding<String>(get:{numberModel.uploadLimitText},set:{numberModel.uploadLimitText=$0})
+            let minuteControl=AdjustableNumberControl(text:minuteBinding,label:"运行时长，分钟",identifier:"duration-input",maximum:10080,fallback:15,integer:false)
+            let capControl=AdjustableNumberControl(text:capBinding,label:"最多新增上传次数",identifier:"upload-limit-input",maximum:10000,fallback:30,integer:true)
+            minuteControl.adjust(1); capControl.adjust(-1)
+            checks["numeric_buttons_adjust"] = numberModel.minutesText=="16" && numberModel.uploadLimitText=="29"
+            numberModel.minutesText="10080"; numberModel.uploadLimitText="1"
+            minuteControl.adjust(1); capControl.adjust(-1)
+            checks["numeric_buttons_respect_range"] = numberModel.minutesText=="10080" && numberModel.uploadLimitText=="1"
+            numberModel.minutesText="0.5"; minuteControl.adjust(-1)
+            checks["numeric_fractional_minutes_preserved"] = numberModel.minutesText=="0.5"
+            let nativeEntry=NumberEntry(text:minuteBinding,label:"运行时长，分钟",identifier:"duration-input",maximum:10080,fallback:15,integer:false)
+            let numericCoordinator=NumberEntry.Coordinator(nativeEntry), numericField=NSTextField(string:"18"), numericEditor=NSTextView()
+            numericCoordinator.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:numericField))
+            checks["numeric_direct_input_preserved"] = numberModel.minutesText=="18"
+            let handledUp=numericCoordinator.control(numericField,textView:numericEditor,doCommandBy:#selector(NSResponder.moveUp(_:)))
+            let increased=numberModel.minutesText=="19"
+            let handledDown=numericCoordinator.control(numericField,textView:numericEditor,doCommandBy:#selector(NSResponder.moveDown(_:)))
+            checks["numeric_native_arrow_keys"] = handledUp && increased && handledDown && numberModel.minutesText=="18"
+            checks["numeric_text_edit_keys_preserved"] = !numericCoordinator.control(numericField,textView:numericEditor,doCommandBy:#selector(NSResponder.moveLeft(_:)))
+            numericField.isEnabled=false
+            checks["numeric_disabled_while_busy"] = !numericCoordinator.control(numericField,textView:numericEditor,doCommandBy:#selector(NSResponder.moveUp(_:))) && numberModel.minutesText=="18"
+            checks["numeric_button_hit_height"] = minuteControl.height>=30 && capControl.height>=30
             checks["seconds_two_decimal_places"] = logValue("seconds",9.73199999999999) == "耗时 9.73 秒"
             checks["license_status_distinguishes_missing_conditional"] = stateLabel("license_metadata_missing") != stateLabel("license_conditional")
             model.receive(["type":"state","state":"signed_out","logged_in":false])
