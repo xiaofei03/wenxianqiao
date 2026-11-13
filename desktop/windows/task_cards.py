@@ -18,6 +18,32 @@ def task_check_label(record):
     return '等待核对' if record.get('check_status') == 'queued' else '正在核对'
 
 
+def task_requires_user_action(record):
+    """Use the engine decision; older snapshots fall back to concrete blockers."""
+    explicit=record.get('requires_user_action')
+    if type(explicit) is bool:
+        return explicit
+    if record.get('check_status') in ('queued','checking','waiting') or record.get('pending_action') == 'checking':
+        return False
+    reason=record.get('pending_action') or record.get('acceptance_reason') or record.get('reason','')
+    return str(reason).startswith('zotero_') or reason in {
+        'browser_verification_required','verification_required','request_browser_download_required',
+        'request_identity_mismatch','request_duplicate_review','request_external_cost_unknown',
+        'request_acceptance_file_changed','request_budget_exceeded','request_insufficient_points',
+        'invalid_download_directory','download_filesystem_error','confirm_request','request_settings_required'}
+
+
+def task_human_failure_counts(rows):
+    counts={}
+    for record in rows:
+        if not task_requires_user_action(record):
+            continue
+        reason=record.get('pending_action') or record.get('acceptance_reason') or record.get('reason')
+        if reason:
+            counts[reason]=counts.get(reason,0)+1
+    return counts
+
+
 class TaskTitle(QLabel):
     """Two visible lines, with the original title kept for access and tooltips."""
     def __init__(self):
@@ -163,7 +189,8 @@ class TaskCard(QFrame):
         self.title.setToolTip(title)
         self.title.setAccessibleName(title)
         checking=self.mode == 'request' and task_checking(record)
-        self.state.setText(task_check_label(record) if checking else record.get('display_state') or library_task_label(record))
+        waiting=self.mode == 'request' and record.get('check_status') == 'waiting' and bool(record.get('pending_action'))
+        self.state.setText(task_check_label(record) if checking else '等待自动核对' if waiting else record.get('display_state') or library_task_label(record))
         self.state.setToolTip(self.state.text())
         self.doi.setText(str(record.get('doi') or ''))
         notes = []

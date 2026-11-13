@@ -181,6 +181,9 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(self.job()['reason'],'request_form_changed:csrf')
         task.update(state='complete',mode='local',delivery_missing=True,path='/missing.pdf',pending_action='')
         self.q.store.save(task)
+        self.assertEqual(self.q.list_tasks('owner1')[0]['next_action'],'none')
+        task['pending_action']='invalid_download_directory'
+        self.q.store.save(task)
         self.assertEqual(self.q.list_tasks('owner1')[0]['next_action'],'choose_destination')
 
     def test_poll_does_not_move_activity_sort_or_invent_legacy_error_time(self):

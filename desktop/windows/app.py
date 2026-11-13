@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
-from task_cards import TaskCards, TitleCards, task_checking
+from task_cards import TaskCards, TitleCards, task_checking, task_requires_user_action, task_human_failure_counts
 from celebration import UploadCelebrationGate, UploadConfetti
 
 from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
@@ -301,7 +301,7 @@ class Window(QMainWindow):
         self.followup_overview = overview
         current = overview.get('current',event.get('counts',{}).get('current'))
         history = overview.get('history',event.get('counts',{}).get('history'))
-        attention = overview.get('needs_action',event.get('counts',{}).get('review',0))
+        attention = overview.get('needs_action',sum(task_requires_user_action(task) for task in event.get('tasks',[])))
         self.current_view.setText(LABELS['tasks_current'] + (f' · {current}' if type(current) is int and current >= 0 else ''))
         self.history_view.setText(LABELS['tasks_history'] + (f' · {history}' if type(history) is int and history >= 0 else ''))
         self.tray_open.setText(LABELS['open_window'] + (f' · 需处理 {attention}' if attention else ''))
@@ -320,11 +320,7 @@ class Window(QMainWindow):
         else:
             summary = f'需你处理 {attention} 条' if attention else ''
         # Collapse identical blockers; the full reasons remain per-task details.
-        reasons = {}
-        for task in event.get('tasks',[]):
-            key = task.get('pending_action') or task.get('acceptance_reason') or task.get('reason')
-            if key and task.get('category') == 'review':
-                reasons[key] = reasons.get(key,0)+1
+        reasons = task_human_failure_counts(event.get('tasks',[]))
         if reasons and self.auto_resume_enabled and not self.observation_pending and not self.followup_paused:
             groups = ' · '.join(f'{reason_label(key)}（{count}条）' for key,count in list(reasons.items())[:2])
             summary = summary + (' · ' if summary else '') + groups

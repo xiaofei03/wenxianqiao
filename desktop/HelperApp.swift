@@ -2134,6 +2134,26 @@ struct HelpTaskDetails: View {
 }
 
 enum TaskCardPresentation {
+    static func currentReason(_ job:[String:Any])->String {
+        ["pending_action","acceptance_reason","reason"].compactMap { job[$0] as? String }.first { !$0.isEmpty } ?? ""
+    }
+    static func requiresUserAction(_ job:[String:Any])->Bool {
+        if let explicit=job["requires_user_action"] as? Bool { return explicit }
+        if ["queued","checking","waiting"].contains(job["check_status"] as? String ?? "") || job["pending_action"] as? String == "checking" { return false }
+        let reason=currentReason(job)
+        return reason.hasPrefix("zotero_") || ["browser_verification_required","verification_required","request_browser_download_required",
+            "request_identity_mismatch","request_duplicate_review","request_external_cost_unknown","request_acceptance_file_changed",
+            "request_budget_exceeded","request_insufficient_points","invalid_download_directory","download_filesystem_error",
+            "confirm_request","request_settings_required"].contains(reason)
+    }
+    static func repeatedHumanFailure(_ rows:[[String:Any]])->(String,Int)? {
+        let reasons=rows.compactMap { row -> String? in
+            guard requiresUserAction(row) else { return nil }
+            let reason=currentReason(row)
+            return reason.isEmpty ? nil : reason
+        }
+        return Dictionary(grouping:reasons,by:{$0}).map{($0.key,$0.value.count)}.filter{$0.1>1}.sorted{$0.1>$1.1}.first
+    }
     static func checking(_ job:[String:Any])->Bool {
         ["queued","checking"].contains(job["check_status"] as? String ?? "") || job["pending_action"] as? String == "checking"
     }
@@ -2142,6 +2162,7 @@ enum TaskCardPresentation {
     }
     static func status(_ job:[String:Any])->String {
         if checking(job) { return checkLabel(job) }
+        if job["check_status"] as? String == "waiting", let pending=job["pending_action"] as? String, !pending.isEmpty { return "等待自动核对" }
         if let value=job["display_state"] as? String, !value.isEmpty { return value }
         let state=job["state"] as? String ?? ""
         if state == "complete" {
@@ -2265,12 +2286,7 @@ struct LibraryQueueView: View {
         return model.autoResumeEnabled ? workspaceLabel("followup_resume","继续自动跟进") : workspaceLabel("followup_start","开始自动跟进")
     }
     var repeatedFailure:(String,Int)? {
-        let reasons=model.libraryJobs.compactMap { row -> String? in
-            guard row["category"] as? String == "review", let reason=row["reason"] as? String, !reason.isEmpty else { return nil }
-            return reason
-        }
-        let groups=Dictionary(grouping:reasons,by:{$0}).map{($0.key,$0.value.count)}.filter{$0.1>1}.sorted{$0.1>$1.1}
-        return groups.first
+        TaskCardPresentation.repeatedHumanFailure(model.libraryJobs)
     }
     func primary(_ job:[String:Any]) {
         let id=job["id"] as? String ?? ""
@@ -2522,6 +2538,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["library_queued_feedback_overrides_old_state"] = TaskCardPresentation.status(["display_state":"需要核对","check_status":"queued"]) == "等待核对"
             checks["library_checking_feedback_overrides_old_state"] = TaskCardPresentation.status(["display_state":"需要核对","check_status":"checking"]) == "正在核对"
             checks["library_legacy_checking_feedback"] = TaskCardPresentation.checking(["pending_action":"checking"])
+            let automaticRows=(0..<17).map { ["id":"CHECK\($0)","state":"review","category":"review","pending_action":"checking",
+                "reason":"checking","check_status":"checking","requires_user_action":false] as [String:Any] }
+            let humanRows=(0..<2).map { ["id":"HUMAN\($0)","state":"review","category":"review","reason":"zotero_item_missing",
+                "check_status":"needs_action","requires_user_action":true] as [String:Any] }
+            checks["library_automatic_checks_have_no_human_failure_banner"] = TaskCardPresentation.repeatedHumanFailure(automaticRows) == nil
+            let humanGroup=TaskCardPresentation.repeatedHumanFailure(automaticRows+humanRows)
+            checks["library_failure_banner_keeps_actual_missing_item"] = humanGroup?.0 == "zotero_item_missing" && humanGroup?.1 == 2
+            checks["library_explicit_no_human_action_overrides_old_reason"] = !TaskCardPresentation.requiresUserAction(["reason":"zotero_item_missing","requires_user_action":false])
+            checks["library_legacy_waiting_is_not_human_action"] = ["queued","checking","waiting"].allSatisfy {
+                !TaskCardPresentation.requiresUserAction(["reason":"zotero_connection_failed","check_status":$0])
+            }
+            checks["library_waiting_feedback_is_automatic"] = TaskCardPresentation.status(["display_state":"需你处理","check_status":"waiting","pending_action":"request_history_incomplete"]) == "等待自动核对"
             let reconcileAccount=AppModel(launch:false), reconcilePersonal=AppModel(launch:false,personal:true)
             reconcileAccount.providerPeer=reconcilePersonal; reconcilePersonal.providerPeer=reconcileAccount
             let originalLibraryRow:[String:Any]=["id":"RECON1","state":"review","display_state":"需要核对"]

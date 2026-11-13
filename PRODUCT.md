@@ -1,5 +1,23 @@
 # AbleSci Helper
 
+## Automatic completion repair (2026-11-13, build64)
+
+Ordinary Zotero jobs retrieve, validate and attach their PDFs automatically in the
+original collection. Queued checks and automatic retries are progress, not human
+action items. Check results update open details even when a completed job moves
+to history. Existing verified free PDFs can finish without waiting for website
+history; incomplete history never authorizes a duplicate paid request.
+
+File checks use a bounded cancellable child process and prioritize an existing
+task's exact saved file. Relocated Zotero libraries require the same original
+item key, DOI, collection and personal-library evidence; original bindings stay
+intact. The connector includes Zotero 10 compatibility.
+
+The upload observation queue rotates one record about every five seconds, with
+at least two minutes between reads of the same record. Server cooldowns override
+this pace and survive restart. No uncertain upload is replayed or marked as a
+success merely because its original post ended.
+
 ## Automatic follow-up candidate (2026-11-12, build64)
 
 Version 0.6.0 / engine 0.4.0 keeps authorized request follow-up running when the

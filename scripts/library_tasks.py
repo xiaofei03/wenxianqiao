@@ -215,7 +215,7 @@ class LibraryTasks:
     @staticmethod
     def needs_user_action(task):
         reason=task.get('pending_action') or task.get('acceptance_reason') or task.get('reason','')
-        return (task.get('check_status') not in ('queued','checking') and
+        return (task.get('check_status') not in ('queued','checking','waiting') and
                 (reason in HUMAN_REASONS | {'download_filesystem_error','confirm_request',
                     'request_settings_required','zotero_connection_failed'} or reason.startswith('zotero_')))
 
@@ -293,6 +293,29 @@ class LibraryTasks:
         task['check_status']='needs_action' if self.needs_user_action(dict(task,check_status='')) else 'checked'
         self.store.save(task)
 
+    def _verified_free_completion(self,task,evidence,stop):
+        """A delivered OA file needs no search for a post we never created."""
+        if (task.get('state')!='complete' or not evidence or task.get('delivery_missing')
+                or task.get('request_id') or task.get('source_file_id')
+                or task.get('write_uncertain') or task.get('external_cost_unknown')
+                or task.get('external_download_untracked') or task.get('reserved',0)
+                or task.get('acceptance') or task.get('acceptance_reason')
+                or task.get('pending_action') in ('confirm_request','resolve_receipt')
+                or task.get('reason') in UNCERTAIN_REASONS-{'request_history_incomplete'}):
+            return False
+        account=task.get('account') or 'local'
+        requests=rd.Requests(self.root/'accounts'/account/'personal-requests',None,account,stop)
+        try:journal=requests.load(task['doi'])
+        finally:requests.close()
+        # Even an incomplete fee/write receipt requires the normal readback lane.
+        if any(journal.get(key) for key in ('request_id','state','reserved','actual_reward','files','acceptance')):
+            return False
+        task.update(reason='',last_checked_at=self.clock(),
+                    reconcile_next_check=self.clock()+RECONCILE_SECONDS)
+        task.pop('pending_action',None)
+        self._observation_done(task)
+        return True
+
     def _observe(self, task, site, owner, stop, observe_only):
         """Observe file and website facts. Never call poll_once/ensure/attach."""
         now=self.clock()
@@ -313,7 +336,9 @@ class LibraryTasks:
         if len(distinct)>1:raise pd.DownloadError('download_identity_failed')
         if verified:evidence=verified[0]
         if pending_files and not evidence:
-            task.update(reconcile_next_check=now+1,pending_action='checking')
+            task.update(reconcile_next_check=now+1,check_status='checking')
+            if task.get('pending_action') not in ('confirm_request','resolve_receipt'):
+                task['pending_action']='checking'
             self.store.save(task);return False
         if not evidence and task.get('mode')=='zotero' and task.get('item_key'):
             # Observation is restricted to this task's original target item.
@@ -342,6 +367,8 @@ class LibraryTasks:
                 self._binding(task)
                 if self.bridge.verify_receipt(task)==evidence['sha256']:
                     task.pop('delivery_missing',None)
+        if self._verified_free_completion(task,evidence,stop):
+            return True
         request=None
         request_html=None
         requests=None
@@ -376,7 +403,9 @@ class LibraryTasks:
                     if index.error and not finished_incomplete:
                         raise pd.DownloadError(index.error)
                     if not index.complete and not finished_incomplete:
-                        task.update(reconcile_next_check=now+1,pending_action='checking')
+                        task.update(reconcile_next_check=now+1,check_status='checking')
+                        if task.get('pending_action') not in ('confirm_request','resolve_receipt'):
+                            task['pending_action']='checking'
                         self.store.save(task);return False
                     matches=index.matches(task['doi'])
                     if len(matches)>1: raise pd.DownloadError('request_duplicate_review')
@@ -438,6 +467,11 @@ class LibraryTasks:
                     raise pd.DownloadError('request_post_uncertain')
         finally:
             if requests:requests.close()
+        if task.get('free_recovery_only') and (request or
+                self.request_index.complete and self.request_index.owner==task['account']):
+            # Only complete, identity-checked website observation can return a
+            # recovery job to its original paid lane. A free miss cannot do so.
+            task.pop('free_recovery_only',None)
         task.update(last_checked_at=now,reconcile_next_check=now+RECONCILE_SECONDS)
         task.pop('pending_action',None)
         if task.get('delivery_missing'):
@@ -487,6 +521,36 @@ class LibraryTasks:
         self._observation_done(task)
         return True
 
+    def _queue_free_recovery(self,task,stop):
+        """An incomplete website index must not block authorized OA retrieval."""
+        recoverable=(task.get('state')=='review' or
+                     task.get('state')=='complete' and task.get('delivery_missing'))
+        if (not recoverable or task['id'] in self.futures or not self._may_execute(task)
+                or task.get('request_id') or task.get('source_file_id') or task.get('reserved',0)
+                or task.get('write_uncertain') or task.get('external_cost_unknown')
+                or task.get('external_download_untracked') or task.get('acceptance')
+                or task.get('acceptance_reason')
+                or task.get('pending_action') in ('confirm_request','resolve_receipt')
+                or task.get('reason') in UNCERTAIN_REASONS-{'request_history_incomplete'}):
+            return False
+        account=task['account']
+        requests=rd.Requests(self.root/'accounts'/account/'personal-requests',None,account,stop)
+        try:journal=requests.load(task['doi'])
+        finally:requests.close()
+        if any(journal.get(key) for key in ('request_id','state','reserved','actual_reward','files','acceptance')):
+            return False
+        task.update(state='queued',free_recovery_only=True,reason='request_history_incomplete',
+                    pending_action='checking',check_status='queued',next_check=self.clock(),
+                    reconcile_next_check=self.clock()+RECONCILE_SECONDS,
+                    check_completed_at=self.clock(),check_result_reason='request_history_incomplete')
+        self.store.save(task)
+        return True
+
+    def _free_recovery_wait(self,task):
+        task.update(state='review',reason='request_history_incomplete',next_check=self.clock()+RECONCILE_SECONDS)
+        self._observation_error(task,'request_history_incomplete')
+        self.emit('library_check_result',scope='request',task=self._presentation(task))
+
     def _followup_tick(self,site,owner,stop):
         account=owner or 'local'
         policy=self._policy(account)
@@ -523,7 +587,9 @@ class LibraryTasks:
             if complete is False and explicitly_requested:self.reconcile_requests[task['id']]=observe_only
         except Exception as exc:
             reason=str(exc) if isinstance(exc,(pd.DownloadError,bot.Halt)) else 'request_status_unconfirmed'
-            self._observation_error(task,reason)
+            recovered=(reason=='request_history_incomplete' and not observe_only
+                       and self._queue_free_recovery(task,stop))
+            if not recovered:self._observation_error(task,reason)
             complete=True
         if complete is not False:
             self.emit('library_check_result',scope='request',task=self._presentation(self.store.get(task['id'])))
@@ -690,6 +756,10 @@ class LibraryTasks:
             action,label='none','正在核对'
         elif row.get('automation_paused'):
             action,label='resume','继续自动跟进'
+        elif row.get('state') in ('cancelled','closed','complete') and not self.current(row):
+            action,label='details','查看详情'
+        elif not self.needs_user_action(row):
+            action,label='none','自动跟进中'
         elif reason in ('invalid_download_directory','download_filesystem_error'):
             action,label='choose_destination','检查保存目录'
         elif reason.startswith('zotero_'):
@@ -705,6 +775,7 @@ class LibraryTasks:
         else:
             action,label='reconcile','立即核对'
         result.update(category=self.category(row),tracking_acceptance=bool(self.needs_acceptance(row)),
+                      requires_user_action=self.needs_user_action(row),
                       next_action=action,action_label=label,can_archive=self.can_archive(row))
         for key,value in (('point_cap',row.get('settings',{}).get('cap')),('batch_cap',row.get('batch_cap'))):
             if type(value) is int:result[key]=value
@@ -885,8 +956,62 @@ class LibraryTasks:
 
     def _binding(self, task):
         current = self.bridge.probe(task['collection'])
-        if current.get('instance') != task['binding'].get('instance'):
+        original=task['binding']
+        old_instance,new_instance=original.get('instance'),current.get('instance')
+        if ('library_id' in original and current.get('library_id')!=original['library_id']):
             raise pd.DownloadError('zotero_item_changed')
+        if old_instance==new_instance:return
+        try:
+            if (not isinstance(old_instance,str) or not isinstance(new_instance,str)
+                    or not old_instance or not new_instance):raise ValueError()
+            old_path,new_path=Path(old_instance),Path(new_instance)
+            if not old_path.is_absolute() or not new_path.is_absolute():raise ValueError()
+            if old_path.resolve()==new_path.resolve():return
+            if old_path.exists() or not new_path.is_dir():raise ValueError()
+            key,collection=task.get('item_key'),task.get('collection')
+            doi=doi_normalize(task.get('doi',''))
+            if (not isinstance(key,str) or not re.fullmatch(r'[A-Z0-9]{8}',key)
+                    or not isinstance(collection,str) or not re.fullmatch(r'[A-Z0-9]{8}',collection)
+                    or type(current.get('library_id')) is not int or current['library_id']<1):
+                raise ValueError()
+            identity=dict(instance=new_instance,original_instance=old_instance,
+                          original_item_key=key,doi=doi,collection=collection,
+                          library_id=current['library_id'])
+            prior=task.get('binding_relocation')
+            if (isinstance(prior,dict) and all(prior.get(k)==v for k,v in identity.items())
+                    and type(prior.get('api_library_id')) is int and prior['api_library_id']>0
+                    and type(prior.get('confirmed_at')) in (int,float) and prior['confirmed_at']>0):
+                return
+            if not hasattr(self.bridge,'client'):raise ValueError()
+            # The local API exposes the personal library's web user ID, while
+            # the extension exposes its internal library ID. Compare those
+            # namespaces separately; an item and its original collection must
+            # belong to the same current personal library.
+            item=self.bridge.client.call('/api/users/0/items/'+key)
+            target=self.bridge.client.call('/api/users/0/collections/'+collection)
+            data=item.get('data',{});library=item.get('library',{})
+            target_data=target.get('data',{});target_library=target.get('library',{})
+            if (item.get('key')!=key or data.get('key')!=key or data.get('deleted')
+                    or doi_normalize(data.get('DOI',''))!=doi
+                    or collection not in data.get('collections',[])
+                    or target.get('key')!=collection or target_data.get('key')!=collection
+                    or target_data.get('deleted') or library.get('type')!='user'
+                    or target_library.get('type')!='user'
+                    or type(library.get('id')) is not int or library['id']<1
+                    or target_library.get('id')!=library['id']):
+                raise ValueError()
+            # Preserve the immutable original binding, target and task fields.
+            # Record only the new observation on this existing owned task.
+            stored=self.store.get(task['id'])
+            if any(stored.get(k)!=task.get(k) for k in
+                   ('account','doi','mode','collection','item_key','binding')):
+                raise ValueError()
+            proof=dict(identity,api_library_id=library['id'],confirmed_at=self.clock())
+            stored['binding_relocation']=proof
+            self.store.save(stored)
+            task['binding_relocation']=proof
+        except (ValueError,TypeError,KeyError,OSError,pd.DownloadError,AttributeError):
+            raise pd.DownloadError('zotero_item_changed') from None
 
     def _ensure_metadata(self, task):
         if task['mode'] == 'zotero':
@@ -957,9 +1082,14 @@ class LibraryTasks:
             target, _ = pd.save_verified(source, Path(task['destination']), task['doi'], validation['sha256'])
             task['path'] = str(target)
         task.update(state='complete', reason='', pages=validation['pages'])
+        task.pop('free_recovery_only',None)
+        task.pop('pending_action',None)
+        task.pop('delivery_missing',None)
+        task.update(check_status='checked',check_completed_at=self.clock(),check_result_reason='')
         if task.get('request_id'):
             task.update(acceptance='pending', acceptance_next_check=self.clock())
         self.store.save(task)  # Commit destination receipt BEFORE removing staging.
+        self.emit('library_check_result',scope='request',task=self._presentation(task))
         self._cleanup(task)
 
     def _cleanup(self, task):
@@ -982,6 +1112,9 @@ class LibraryTasks:
         return settings
 
     def _site_step(self, task, site, owner, stop):
+        if task.get('free_recovery_only'):
+            self._free_recovery_wait(task)
+            return
         if not site or owner != task['account']:
             raise pd.DownloadError('request_login_required')
         if task['state'] in ('free_miss','posting') and not task.get('request_id'):
@@ -1114,6 +1247,8 @@ class LibraryTasks:
                     else:
                         task.update(state='importing',pdf=outcome['result']['pdf'])
                         self.store.save(task)
+                elif task.get('free_recovery_only'):
+                    self._free_recovery_wait(task)
                 elif task['paid']:
                     task.update(state='free_miss', next_check=self.clock())
                     self.store.save(task)
@@ -1138,6 +1273,7 @@ class LibraryTasks:
                 self._error(task, pd.DownloadError('zotero_recovery_full'))
                 continue
             task['state'] = 'retrieving'
+            if task.get('free_recovery_only'):task['check_status']='checking'
             self.store.save(task)
             event = threading.Event()
             self.futures[task['id']] = (self.pool.submit(self._lookup, task, event), event)

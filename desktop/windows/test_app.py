@@ -1089,6 +1089,37 @@ class UITests(unittest.TestCase):
         self.assertNotIn('zotero_extension_required',summary)
         self.assertEqual(self.window.tray_open.text(),LABELS['open_window']+' · 需处理 2')
 
+    def test_automatic_checks_do_not_become_human_blocker_summary_or_counts(self):
+        from presentation import reason_label
+        automatic=[dict(id=f'check-{i}',state='review',category='review',reason='checking',
+                        pending_action='checking',check_status='checking',requires_user_action=False) for i in range(17)]
+        manual=[dict(id=f'zotero-{i}',state='review',category='review',reason='zotero_item_missing',
+                     check_status='needs_action',requires_user_action=True) for i in range(2)]
+        self.window.handle_event(dict(type='library_tasks',filter='current',page=0,tasks=automatic+manual,
+            filtered_total=19,counts=dict(all=19,review=2,processing=17),overview=dict(current=19,history=0,needs_action=2)))
+        summary=self.window.task_summary.text()
+        self.assertIn('需你处理 2 条',summary)
+        self.assertIn('（2条）',summary)
+        self.assertNotIn(reason_label('checking'),summary)
+        self.assertNotIn('17',summary)
+        self.assertEqual(self.window.count.text(),'19 条')
+        index=self.window.filters.findData('processing')
+        self.assertEqual(self.window.filters.itemText(index),'处理中 · 17')
+        self.assertEqual(self.window.tray_open.text(),LABELS['open_window']+' · 需处理 2')
+
+    def test_legacy_automatic_waiting_is_not_human_action(self):
+        from task_cards import task_requires_user_action, task_human_failure_counts
+        for status in ('queued','checking','waiting'):
+            row=dict(id='legacy',state='review',category='review',reason='zotero_connection_failed',check_status=status)
+            self.assertFalse(task_requires_user_action(row))
+            self.assertEqual(task_human_failure_counts([row]*17),{})
+        self.assertFalse(task_requires_user_action(dict(reason='zotero_item_missing',requires_user_action=False)))
+        self.assertTrue(task_requires_user_action(dict(reason='zotero_item_missing',requires_user_action=True)))
+        self.window.handle_event(dict(type='library_tasks',filter='current',tasks=[dict(id='legacy',state='review',
+            display_state='需你处理',check_status='waiting',pending_action='request_history_incomplete')]*1,counts=dict(review=17)))
+        self.assertEqual(self.window.task_summary.text(),'')
+        self.assertEqual(self.window.task_list.cards['legacy'].state.text(),'等待自动核对')
+
     def test_old_snapshot_does_not_invent_zero_view_counts(self):
         self.window.handle_event(dict(type='library_tasks',filter='all',page=0,
             tasks=[dict(id='one',state='review')],total=3,counts=dict(all=3,review=1)))

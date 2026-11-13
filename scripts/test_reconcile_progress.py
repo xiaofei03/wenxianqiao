@@ -39,12 +39,23 @@ class ProgressTests(unittest.TestCase):
             self.q._followup_tick(self.site,'owner1',threading.Event())
         self.assertEqual(observe.call_args.args[0]['id'],chosen['id'])
         row=self.q.store.get(chosen['id'])
-        self.assertEqual(row['check_status'],'waiting')
+        self.assertEqual(row['check_status'],'queued')
+        self.assertTrue(row['free_recovery_only'])
         self.assertEqual(row['check_completed_at'],self.clock)
         self.assertFalse(self.q.needs_user_action(row))
         result=[kw['task'] for args,kw in self.events if args==('library_check_result',)]
         self.assertEqual(result[-1]['id'],chosen['id'])
         self.assertEqual(result[-1]['check_result_reason'],'request_history_incomplete')
+        self.assertEqual(result[-1]['next_action'],'none')
+        self.assertFalse(result[-1]['requires_user_action'])
+
+    def test_automatic_retry_does_not_present_an_instruction_to_check_manually(self):
+        task=self.seed('review')
+        task.update(check_status='waiting',pending_action='request_history_incomplete')
+        row=self.q._presentation(task)
+        self.assertEqual(row['display_state'],'等待自动核对')
+        self.assertEqual(row['next_action'],'none')
+        self.assertFalse(row['requires_user_action'])
 
     def test_incomplete_history_can_link_positive_original_without_claiming_absence(self):
         task=self.seed('review')
