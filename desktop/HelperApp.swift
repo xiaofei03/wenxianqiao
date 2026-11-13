@@ -386,6 +386,7 @@ final class AppModel: ObservableObject {
     @Published var downloadPhase = "输入 DOI，选择文献去向，然后开始检索。"
     @Published var enableRequest = ProductContract.flag("request_enabled")
     @Published var libraryJobs: [[String:Any]] = []
+    @Published var libraryTaskCache: [String:[String:Any]] = [:]
     @Published var libraryFilter = "current"
     @Published var libraryCounts: [String:Int] = [:]
     @Published var libraryOverview: [String:Int] = [:]
@@ -588,6 +589,7 @@ final class AppModel: ObservableObject {
                 pendingLibraryView=nil
             }
             libraryJobs=object["tasks"] as? [[String:Any]] ?? []
+            for row in libraryJobs { if let id=row["id"] as? String { libraryTaskCache[id]=row } }
             libraryFilter=object["filter"] as? String ?? "current"
             libraryCounts=object["counts"] as? [String:Int] ?? ["all":libraryJobs.count]
             let overview=object["overview"] as? [String:Any] ?? [:]
@@ -599,12 +601,26 @@ final class AppModel: ObservableObject {
             autoResumeEnabled=object["auto_resume_enabled"] as? Bool ?? !observationPending
             libraryPage=object["page"] as? Int ?? 0
             libraryFilteredTotal=object["filtered_total"] as? Int ?? libraryJobs.count
+        case "library_check_result":
+            if let row=object["task"] as? [String:Any], let id=row["id"] as? String, !id.isEmpty {
+                libraryTaskCache[id]=row
+                libraryJobs=libraryJobs.map { $0["id"] as? String == id ? row : $0 }
+            }
+        case "library_command_result":
+            if object["action"] as? String == "library_reconcile" {
+                if let error=object["error"] as? String {
+                    clearPendingReconcile(taskIDs:object["task_ids"] as? [String]); message=reasonLabel(error)
+                } else if let skipped=object["skipped"] as? [String], !skipped.isEmpty {
+                    clearPendingReconcile(taskIDs:skipped)
+                }
+            }
         case "library_submitted":
             librarySubmitting=false; zoteroFallbackAvailable=false
             message=Self.submissionSummary(object)
             downloadPhase=message
         case "library_error":
             librarySubmitting=false
+            clearPendingReconcile()
             let reason=object["reason"] as? String ?? "unknown"
             zoteroFallbackAvailable=reason == "zotero_extension_required"
             message=reasonLabel(reason)
@@ -620,6 +636,9 @@ final class AppModel: ObservableObject {
             appendLog("本地引擎已连接，无需 AI 或浏览器标签页")
         case "state":
             let next=object["state"] as? String ?? "needs_review"
+            if object["account"] as? String != account {
+                libraryTaskCache=[:]; providerPeer?.libraryTaskCache=[:]
+            }
             if object["account"] as? String != account || object["logged_in"] as? Bool != true {
                 currentPoints=nil; pendingPoints=nil; pointsTimes=[:]; pointsFailures=[]
             }
@@ -797,7 +816,39 @@ final class AppModel: ObservableObject {
             catch { DispatchQueue.main.async {
                 guard let self else { return }
                 self.message="引擎通信已断开，请重启应用。"; self.state="engine_exited"; self.loggedIn=false
+                self.clearPendingReconcile(); self.providerPeer?.clearPendingReconcile()
             } }
+        }
+    }
+    func reconcileLibrary(taskIDs:[String]?=nil,observeOnly:Bool=false) {
+        let display=isPersonal ? self : (providerPeer ?? self)
+        guard engineRunning || CommandLine.arguments.contains("--self-test") else {
+            display.message="后台未连接，请重新打开软件后自动继续核对。"; return
+        }
+        let requested=taskIDs.map{Set($0)}
+        let selected=display.libraryJobs.filter { requested == nil || requested!.contains($0["id"] as? String ?? "") }
+        if !selected.isEmpty && selected.allSatisfy({TaskCardPresentation.checking($0)}) { return }
+        display.libraryJobs=display.libraryJobs.map { row in
+            guard requested == nil || requested!.contains(row["id"] as? String ?? "") else { return row }
+            var pending=row; pending["check_status"]="queued"; pending["ui_reconcile_pending"]=true
+            return pending
+        }
+        for row in display.libraryJobs { if let id=row["id"] as? String { display.libraryTaskCache[id]=row } }
+        var command:[String:Any]=["action":"library_reconcile","observe_only":observeOnly]
+        if let taskIDs { command["task_ids"]=taskIDs }
+        send(command)
+    }
+    func clearPendingReconcile(taskIDs:[String]?=nil) {
+        let requested=taskIDs.map{Set($0)}
+        libraryJobs=libraryJobs.map { row in
+            guard row["ui_reconcile_pending"] as? Bool == true,
+                  requested == nil || requested!.contains(row["id"] as? String ?? "") else { return row }
+            var cleared=row; cleared.removeValue(forKey:"ui_reconcile_pending"); cleared.removeValue(forKey:"check_status")
+            return cleared
+        }
+        for (id,row) in libraryTaskCache where row["ui_reconcile_pending"] as? Bool == true && (requested == nil || requested!.contains(id)) {
+            var cleared=row; cleared.removeValue(forKey:"ui_reconcile_pending"); cleared.removeValue(forKey:"check_status")
+            libraryTaskCache[id]=cleared
         }
     }
     func login() {
@@ -2083,7 +2134,14 @@ struct HelpTaskDetails: View {
 }
 
 enum TaskCardPresentation {
+    static func checking(_ job:[String:Any])->Bool {
+        ["queued","checking"].contains(job["check_status"] as? String ?? "") || job["pending_action"] as? String == "checking"
+    }
+    static func checkLabel(_ job:[String:Any])->String {
+        job["check_status"] as? String == "queued" ? "等待核对" : "正在核对"
+    }
     static func status(_ job:[String:Any])->String {
+        if checking(job) { return checkLabel(job) }
         if let value=job["display_state"] as? String, !value.isEmpty { return value }
         let state=job["state"] as? String ?? ""
         if state == "complete" {
@@ -2105,10 +2163,12 @@ enum TaskCardPresentation {
 }
 
 struct LibraryTaskDetails: View {
-    let job:[String:Any]
+    let initialJob:[String:Any]
+    @ObservedObject var model:AppModel
     @ObservedObject var accountModel:AppModel
     @Environment(\.dismiss) private var dismiss
-    var id:String { job["id"] as? String ?? "" }
+    var id:String { initialJob["id"] as? String ?? "" }
+    var job:[String:Any] { model.libraryTaskCache[id] ?? model.libraryJobs.first { $0["id"] as? String == id } ?? initialJob }
     func command(_ action:String) { accountModel.send(["action":action,"task_ids":[id]]) }
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
@@ -2139,6 +2199,10 @@ struct LibraryTaskDetails: View {
                     if let key=job["item_key"] as? String, let url=URL(string:"zotero://select/library/items/\(key)") { Link("查看 Zotero 条目",destination:url) }
                     Divider()
                     LabeledContent("最近核对",value:TaskCardPresentation.time(job["last_checked_at"]))
+                    if job["check_completed_at"] != nil { LabeledContent("核对完成",value:TaskCardPresentation.time(job["check_completed_at"])) }
+                    if let result=job["check_result_reason"] as? String, !result.isEmpty {
+                        LabeledContent("核对结果") { Text(reasonLabel(result)).textSelection(.enabled) }
+                    }
                     LabeledContent("最近尝试",value:TaskCardPresentation.time(job["last_attempt_at"]))
                     if let version=job["attempt_version"] as? String, !version.isEmpty { LabeledContent("尝试版本",value:version) }
                     if let amount=job["reserved"] as? Int { LabeledContent("累计预留",value:"\(amount) 积分") }
@@ -2158,7 +2222,9 @@ struct LibraryTaskDetails: View {
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }
             HStack {
-                Button(workspaceLabel("reconcile_now","立即核对")) { command("library_reconcile"); dismiss() }
+                Button(TaskCardPresentation.checking(job) ? TaskCardPresentation.checkLabel(job) : workspaceLabel("reconcile_now","立即核对")) {
+                    accountModel.reconcileLibrary(taskIDs:[id],observeOnly:model.observationPending)
+                }.disabled(TaskCardPresentation.checking(job))
                 if TaskCardPresentation.archived(job) {
                     Button(workspaceLabel("restore_records","恢复记录")) { command("library_restore"); dismiss() }
                 } else if TaskCardPresentation.archiveable(job) {
@@ -2221,7 +2287,7 @@ struct LibraryQueueView: View {
         case "resume": accountModel.send(["action":"library_pause","paused":false,"task_ids":[id]])
         case "archive": accountModel.send(["action":"library_archive","task_ids":[id]])
         case "none","details": selectedTask=LibraryRowIdentity(data:job)
-        default: accountModel.send(["action":"library_reconcile","task_ids":[id],"observe_only":model.observationPending])
+        default: accountModel.reconcileLibrary(taskIDs:[id],observeOnly:model.observationPending)
         }
     }
     static func completionLabel(_ job:[String:Any])->String? {
@@ -2246,7 +2312,7 @@ struct LibraryQueueView: View {
                 Button(pauseTitle) { accountModel.send(["action":"library_pause","paused":!model.followupPaused]) }
                     .disabled(model.observationPending && model.followupPaused).accessibilityIdentifier("followup-pause")
                 Menu("更多") {
-                    Button(workspaceLabel("reconcile_now","立即核对")) { accountModel.send(["action":"library_reconcile","observe_only":model.observationPending]) }
+                    Button(workspaceLabel("reconcile_now","立即核对")) { accountModel.reconcileLibrary(observeOnly:model.observationPending) }
                     let safe=model.libraryJobs.filter{TaskCardPresentation.archiveable($0)}.compactMap{$0["id"] as? String}
                     Button(workspaceLabel("archive_finished","归档已结束")) { accountModel.send(["action":"library_archive","task_ids":safe]) }.disabled(safe.isEmpty)
                     let archived=model.libraryJobs.filter{TaskCardPresentation.archived($0)}.compactMap{$0["id"] as? String}
@@ -2280,10 +2346,10 @@ struct LibraryQueueView: View {
                                     .lineLimit(TaskColumnsLayout.lineLimit).frame(maxWidth:.infinity,alignment:.leading).help(job["title"] as? String ?? "")
                                 Text(TaskCardPresentation.status(job)).font(.callout).lineLimit(2).frame(maxWidth:.infinity,alignment:.leading)
                                 Group {
-                                    if !["none","details"].contains(job["next_action"] as? String ?? "reconcile") {
+                                    if TaskCardPresentation.checking(job) || !["none","details","open_file"].contains(job["next_action"] as? String ?? "reconcile") {
                                         Button { primary(job) } label: {
-                                            Text(job["action_label"] as? String ?? workspaceLabel("reconcile_now","立即核对")).frame(maxWidth:.infinity)
-                                        }
+                                            Text(TaskCardPresentation.checking(job) ? TaskCardPresentation.checkLabel(job) : job["action_label"] as? String ?? workspaceLabel("reconcile_now","立即核对")).frame(maxWidth:.infinity)
+                                        }.disabled(TaskCardPresentation.checking(job))
                                     } else { Color.clear.frame(height:1) }
                                 }.frame(maxWidth:.infinity,alignment:.leading)
                                 Button { selectedTask=row } label: {
@@ -2298,7 +2364,7 @@ struct LibraryQueueView: View {
         }
         .onAppear(perform:restoreView)
         .onChange(of:accountModel.account) { _,_ in restoreView() }
-        .sheet(item:$selectedTask) { row in LibraryTaskDetails(job:row.data,accountModel:accountModel) }
+        .sheet(item:$selectedTask) { row in LibraryTaskDetails(initialJob:row.data,model:model,accountModel:accountModel) }
     }
 }
 
@@ -2453,6 +2519,33 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["archived_record_is_history"] = TaskCardPresentation.archived(["archived_at":1000.0])
             checks["archive_uses_backend_evidence"] = !TaskCardPresentation.archiveable(["state":"complete"])
                 && TaskCardPresentation.archiveable(["can_archive":true])
+            checks["library_queued_feedback_overrides_old_state"] = TaskCardPresentation.status(["display_state":"需要核对","check_status":"queued"]) == "等待核对"
+            checks["library_checking_feedback_overrides_old_state"] = TaskCardPresentation.status(["display_state":"需要核对","check_status":"checking"]) == "正在核对"
+            checks["library_legacy_checking_feedback"] = TaskCardPresentation.checking(["pending_action":"checking"])
+            let reconcileAccount=AppModel(launch:false), reconcilePersonal=AppModel(launch:false,personal:true)
+            reconcileAccount.providerPeer=reconcilePersonal; reconcilePersonal.providerPeer=reconcileAccount
+            let originalLibraryRow:[String:Any]=["id":"RECON1","state":"review","display_state":"需要核对"]
+            reconcilePersonal.libraryJobs=[originalLibraryRow,["id":"OTHER","state":"waiting"]]
+            var libraryReconcileCommands:[[String:Any]]=[]
+            reconcileAccount.testCommandObserver={ libraryReconcileCommands.append($0) }
+            let liveLibraryDetail=LibraryTaskDetails(initialJob:originalLibraryRow,model:reconcilePersonal,accountModel:reconcileAccount)
+            reconcileAccount.reconcileLibrary(taskIDs:["RECON1"])
+            checks["library_click_shows_pending_immediately"] = TaskCardPresentation.checking(liveLibraryDetail.job)
+                && !TaskCardPresentation.checking(reconcilePersonal.libraryJobs[1])
+            reconcileAccount.reconcileLibrary(taskIDs:["RECON1"])
+            checks["library_pending_click_does_not_duplicate_command"] = libraryReconcileCommands.count == 1
+                && libraryReconcileCommands[0]["task_ids"] as? [String] == ["RECON1"]
+            reconcilePersonal.receive(["type":"library_tasks","tasks":[["id":"RECON1","state":"review","check_status":"needs_action",
+                "check_completed_at":1730000000.0,"check_result_reason":"zotero_extension_required"]]])
+            checks["library_open_details_receive_latest_check_result"] = !TaskCardPresentation.checking(liveLibraryDetail.job)
+                && liveLibraryDetail.job["check_result_reason"] as? String == "zotero_extension_required"
+                && liveLibraryDetail.job["check_completed_at"] as? Double == 1730000000.0
+            reconcilePersonal.receive(["type":"library_check_result","task":["id":"RECON1","state":"complete","check_status":"checked",
+                "check_completed_at":1730000010.0,"check_result_reason":""]])
+            reconcilePersonal.receive(["type":"library_tasks","tasks":[]])
+            checks["library_detail_result_survives_move_to_history"] = liveLibraryDetail.job["state"] as? String == "complete"
+                && liveLibraryDetail.job["check_status"] as? String == "checked"
+                && liveLibraryDetail.job["check_completed_at"] as? Double == 1730000010.0
             checks["help_unknown_upload_hides_requester_review"] = ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].allSatisfy {
                 HelpUploadPresentation.requesterReview(state:$0,acceptance:"not_verified") == nil
                     && HelpUploadPresentation.requesterReview(state:$0,acceptance:"pending") == nil

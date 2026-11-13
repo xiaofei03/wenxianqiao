@@ -32,6 +32,29 @@ import urllib.error
 import urllib.parse as urlparse
 import urllib.request as request
 import uuid
+from product_contract import CONTRACT
+
+UPLOAD_FOLLOWUP = CONTRACT['upload_followup']
+
+
+def upload_reconcile_delay(error, failures=1):
+    """Separate queue rotation from a record's retry and server cooldown."""
+    delay = min(UPLOAD_FOLLOWUP['error_max_retry_seconds'],
+                UPLOAD_FOLLOWUP['error_retry_seconds'] * 2**min(max(0, failures-1), 4))
+    if str(error) in ('site_http_429', 'site_rate_limited'):
+        delay = max(delay, UPLOAD_FOLLOWUP['rate_limit_retry_seconds'])
+    server_delay = getattr(error, 'retry_after', 0)
+    if isinstance(server_delay, (int, float)) and math.isfinite(server_delay):
+        delay = max(delay, server_delay)
+    return delay
+
+
+def with_retry_after(error, raw):
+    """Keep only a parsed delay, never a response header or response body."""
+    if raw:
+        from lookup_state import retry_delay
+        error.retry_after = retry_delay(raw)
+    return error
 
 BASE = 'https://www.ablesci.com'
 # Exact buckets observed in the authenticated site's upload tickets. No wildcard.
@@ -461,9 +484,15 @@ class Site:
         self.jar = http.cookiejar.CookieJar()  # memory only; never browser cookie export
         self.opener = request.build_opener(NoRedirect(), request.HTTPCookieProcessor(self.jar))
         self.interval, self.last = interval, 0.0
+        self.rate_limit_until = 0.0
         self.response_diagnostic = {}
 
     def call(self, path, fields=None):
+        remaining = getattr(self, 'rate_limit_until', 0.0)-time.monotonic()
+        if remaining > 0:
+            error = Halt('site_rate_limited')
+            error.retry_after = remaining
+            raise error
         route = urlparse.urlsplit(path).path
         method = 'GET' if fields is None else 'POST'
         for attempt in range(1, 3 if fields is None else 2):
@@ -472,6 +501,8 @@ class Site:
             try:
                 result = self._call_once(path, fields)
             except Halt as error:
+                if str(error) in ('site_http_429', 'site_rate_limited'):
+                    self.hold_rate_limit(error)
                 if fields is None and attempt == 1 and str(error) in ('site_http_502', 'site_http_503', 'site_http_504'):
                     progress('read_server_retry', method=method, route=route, delay_seconds=3)
                     if STOP.wait(3):
@@ -501,6 +532,12 @@ class Site:
                      seconds=round(time.monotonic() - started, 2),
                      **getattr(self, 'response_diagnostic', {}))
             return result
+
+    def hold_rate_limit(self, error):
+        # Fail subsequent requests promptly rather than blocking the owner/UI
+        # thread through a multi-minute server cooldown. No request is replayed.
+        self.rate_limit_until = max(getattr(self, 'rate_limit_until', 0.0),
+                                    time.monotonic()+upload_reconcile_delay(error))
 
     def _call_once(self, path, fields=None):
         self.response_diagnostic = {}
@@ -552,8 +589,9 @@ class Site:
                 e.close()
                 raise Halt(reason) from None
             progress('site_access_rejected', http_status=e.code, reason='site_http_' + str(e.code))
+            error = with_retry_after(Halt('site_http_' + str(e.code)), e.headers.get('Retry-After'))
             e.close()
-            raise Halt('site_http_' + str(e.code)) from None
+            raise error from None
         text = raw.decode('utf-8')
         if '<title>Just a moment' in text or 'cf-chl-' in text:
             raise Halt('browser_verification_required')
@@ -634,6 +672,7 @@ class BrowserSite(Site):
     """
     def __init__(self, tab_url=None, interval=3):
         self.interval, self.last = interval, 0.0
+        self.rate_limit_until = 0.0
         self.tab_url, self.target = tab_url, None
         p = urlparse.urlsplit(tab_url or BASE + '/')
         if p.scheme != 'https' or p.netloc != 'www.ablesci.com' or p.username or p.password:
@@ -802,7 +841,7 @@ const opts = {credentials:"same-origin", redirect:"error", signal:ac.signal};
 if (c.fields !== null) Object.assign(opts,{method:"POST", body:new URLSearchParams(c.fields),
 headers:{"Content-Type":"application/x-www-form-urlencoded", "X-Requested-With":"XMLHttpRequest"}});
 const r = await fetch(c.path, opts);
-if (!r.ok) {slot.error="site_http_"+r.status; return;}
+if (!r.ok) {slot.error="site_http_"+r.status; slot.retryAfter=r.headers.get("Retry-After"); return;}
 if (r.headers.get("cf-mitigated") === "challenge") {slot.error="browser_verification_required"; return;}
 const reader=r.body.getReader(), chunks=[]; let size=0;
 while(true){const part=await reader.read();if(part.done)break;
@@ -823,7 +862,7 @@ finally {clearTimeout(timer); slot.done=true;}
                 if STOP.wait(0.4):
                     raise StopRequested('stopped')
                 raw = self.chrome('JSON.stringify((() => {const s=window[' + json.dumps(key) +
-                                  '];return s ? {done:s.done,error:s.error,text:s.text} : {error:"browser_context_lost",done:true};})())')
+                                  '];return s ? {done:s.done,error:s.error,text:s.text,retryAfter:s.retryAfter} : {error:"browser_context_lost",done:true};})())')
                 try:
                     result = json.loads(raw)
                 except ValueError:
@@ -833,7 +872,7 @@ finally {clearTimeout(timer); slot.done=true;}
                 if result.get('error') == 'timeout':
                     raise TimeoutError()
                 if result.get('error'):
-                    raise Halt(result['error'])
+                    raise with_retry_after(Halt(result['error']), result.get('retryAfter'))
                 text = result.get('text', '')
                 if '<title>Just a moment' in text or 'cf-chl-' in text:
                     raise Halt('browser_verification_required')
@@ -1078,11 +1117,31 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
     return {'id': ident, 'local_state': state, **observation}
 
 
+def upload_rate_limit_remaining(ledger):
+    """Account-wide observed server cooldown survives process restarts."""
+    if not isinstance(ledger, Ledger):
+        return 0
+    row=ledger.db.execute(
+        "SELECT MAX(json_extract(data,'$.reconcile_next_at')) FROM jobs WHERE"
+        " json_extract(data,'$.upload_followup_reason') IN ('site_http_429','site_rate_limited')"
+        " AND json_type(data,'$.reconcile_next_at') IN ('integer','real')").fetchone()
+    until=row[0] if row else 0
+    return max(0,until-time.time()) if isinstance(until,(int,float)) and math.isfinite(until) else 0
+
+
 def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False, request_ids=None):
     """Observe existing writes only. A closed request does not prove our acceptance."""
     states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
-    due = " AND COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=?" if due_only else ""
-    values=[time.time()] if due_only else []
+    # Upgrade only ordinary unchanged observations from the old ten-minute
+    # record interval. Explicit read-failure / server cooldowns remain intact.
+    due = (" AND (COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=? OR ("
+           " COALESCE(json_extract(data,'$.upload_read_failures'),0)=0"
+           " AND COALESCE(json_extract(data,'$.upload_checked_at'),0)>0"
+           " AND COALESCE(json_extract(data,'$.upload_followup_reason'),'') IN"
+           " ('','upload_attribution_unconfirmed','upload_identity_missing')"
+           " AND json_extract(data,'$.upload_checked_at')+?<=?))") if due_only else ""
+    now=time.time()
+    values=[now,UPLOAD_FOLLOWUP['record_interval_seconds'],now] if due_only else []
     selected=''
     if request_ids is not None:
         if (not isinstance(request_ids,list) or not 1<=len(request_ids)<=30
@@ -1092,6 +1151,10 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
         ids=list(dict.fromkeys(request_ids))
         selected=' AND id IN ('+','.join('?' for _ in ids)+')'
         values.extend(ids)
+    cooldown=upload_rate_limit_remaining(ledger)
+    if cooldown:
+        error=Halt('site_rate_limited'); error.retry_after=cooldown
+        raise error
     values.append(limit)
     rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due + selected +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,"
@@ -1105,18 +1168,20 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
         # Every observation rotates the queue, including incomplete legacy
         # evidence. Persist before IO so restart cannot replay a missed round.
         record.update(reconcile_attempts=record.get('reconcile_attempts',0)+1,
-                      upload_checked_at=time.time(),reconcile_next_at=time.time()+600)
+                      upload_checked_at=time.time(),
+                      reconcile_next_at=time.time()+UPLOAD_FOLLOWUP['record_interval_seconds'])
         ledger.save(ident,state,record)
         try:
             observation=reconcile_record(site, ledger, ident, state, record, own_id)
-            record.update(upload_read_failures=0,reconcile_next_at=time.time()+600)
+            record.update(upload_read_failures=0,
+                          reconcile_next_at=time.time()+UPLOAD_FOLLOWUP['record_interval_seconds'])
             ledger.save(ident,observation['local_state'],record)
             result.append(observation)
-        except WrongDetailPage:
+        except WrongDetailPage as exc:
             failures=record.get('upload_read_failures',0)+1
             record.update(upload_read_failures=failures,
                           upload_followup_reason='site_wrong_detail_page',
-                          reconcile_next_at=time.time()+min(3600,600*2**min(failures-1,3)),
+                          reconcile_next_at=time.time()+upload_reconcile_delay(exc,failures),
                           detail_readback_attempts=record.get('detail_readback_attempts',0)+1)
             ledger.save(ident,state,record)
             if not getattr(site, 'defer_wrong_detail', False):
@@ -1126,9 +1191,11 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
             result.append({'id':ident, 'local_state':state, 'reason':'site_wrong_detail_page'})
         except Exception as exc:
             failures=record.get('upload_read_failures',0)+1
+            if isinstance(site, Site) and str(exc) in ('site_http_429', 'site_rate_limited'):
+                site.hold_rate_limit(exc)
             record.update(upload_read_failures=failures,
                           upload_followup_reason=str(exc) if isinstance(exc,Halt) else type(exc).__name__,
-                          reconcile_next_at=time.time()+min(3600,600*2**min(failures-1,3)))
+                          reconcile_next_at=time.time()+upload_reconcile_delay(exc,failures))
             ledger.save(ident,state,record)
             raise
     return result
@@ -1155,6 +1222,9 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
     """Bound observation overhead without weakening per-upload revalidation."""
     if time.monotonic() < next_at:
         return next_at
+    cooldown=upload_rate_limit_remaining(ledger)
+    if cooldown:
+        return time.monotonic()+cooldown
     progress('reconcile_started')
     rows = reconcile(site, ledger, limit, own_id=own_id, uncertain_only=True, due_only=True)
     progress('reconcile_finished', inspected=len(rows))
@@ -1162,8 +1232,10 @@ def reconcile_due(site, ledger, limit, own_id, next_at, interval):
     return time.monotonic() + interval
 
 
-def reconcile_background(site, ledger, own_id, next_at, interval=600):
+def reconcile_background(site, ledger, own_id, next_at, interval=None):
     """One GET-only readback after a round ends; never start or resume uploads."""
+    if interval is None:
+        interval=UPLOAD_FOLLOWUP['queue_interval_seconds']
     if STOP.is_set():
         return time.monotonic()+interval
     return reconcile_due(site,ledger,1,own_id,next_at,interval)

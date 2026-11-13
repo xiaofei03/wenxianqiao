@@ -20,7 +20,7 @@ class UploadFollowupTests(unittest.TestCase):
     def test_idle_readback_preserves_help_run_and_uses_one_bounded_helper(self):
         with patch('desktop_worker.bot.reconcile_background',return_value=1234) as check:
             self.w.upload_followup_tick()
-        check.assert_called_once_with(self.w.site,self.w.ledger,'ME',0,600)
+        check.assert_called_once_with(self.w.site,self.w.ledger,'ME',0,5)
         self.assertEqual(self.w.state,'ready');self.assertIsNone(self.w.run_started)
         self.assertIsNone(self.w.run_initial_attempts);self.assertFalse(self.w.busy.is_set())
         self.w.snapshot.assert_called_once();self.w.site.call.assert_not_called()
@@ -39,9 +39,20 @@ class UploadFollowupTests(unittest.TestCase):
         before=time.monotonic()
         with patch('desktop_worker.bot.reconcile_background',side_effect=bot.Halt('site_timeout')):
             self.w.upload_followup_tick()
-        self.assertGreaterEqual(self.w.upload_reconcile_next,before+600)
+        self.assertGreaterEqual(self.w.upload_reconcile_next,before+60)
         self.assertEqual(self.w.state,'ready');self.assertIsNotNone(self.w.site)
         self.w.log.assert_called_once()
+
+    def test_rate_limit_applies_to_whole_upload_readback_queue_and_honors_server_delay(self):
+        error=bot.Halt('site_http_429'); error.retry_after=1800
+        with patch('desktop_worker.time.monotonic',return_value=1000), \
+             patch('desktop_worker.bot.reconcile_background',side_effect=error):
+            self.w.upload_followup_tick()
+        self.assertEqual(self.w.upload_reconcile_next,2800)
+        with patch('desktop_worker.time.monotonic',return_value=1005), \
+             patch('desktop_worker.bot.reconcile_background') as check:
+            self.w.upload_followup_tick()
+        check.assert_not_called(); self.w.site.call.assert_not_called()
 
     def test_manual_card_readback_targets_only_selected_request(self):
         self.w.status=Mock();self.w.has_uncertain=Mock(return_value=True)

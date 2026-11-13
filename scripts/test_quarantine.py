@@ -115,12 +115,12 @@ class QuarantineTests(unittest.TestCase):
             saved=json.loads(ledger.db.execute("SELECT data FROM jobs WHERE id='ID'").fetchone()[0])
             self.assertEqual(saved['artifact'],record['artifact'])
             self.assertFalse(ledger.runnable('ID',True))
-            self.assertEqual(saved['reconcile_next_at'],1601)
-            for now in (1601,2201):
+            self.assertEqual(saved['reconcile_next_at'],1121)
+            for now in (1121,1241):
                 with patch('assist_bot.time.time',return_value=now):
                     bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True)
             saved=json.loads(ledger.db.execute("SELECT data FROM jobs WHERE id='ID'").fetchone()[0])
-            self.assertEqual(saved['reconcile_next_at'],2801)
+            self.assertEqual(saved['reconcile_next_at'],1361)
             ledger.db.close()
 
     def test_user_archived_record_is_hidden_and_never_reuploaded(self):

@@ -45,6 +45,13 @@
     "close_behavior": "background",
     "numeric_controls": "input_minus_plus"
   },
+  "upload_followup": {
+    "queue_interval_seconds": 5,
+    "record_interval_seconds": 120,
+    "error_retry_seconds": 60,
+    "error_max_retry_seconds": 600,
+    "rate_limit_retry_seconds": 600
+  },
   "upload_celebration": {
     "particles": 96,
     "duration_ms": 5000,
@@ -77,7 +84,7 @@
     "max_dois": 30,
     "background_on_close": true,
     "auto_followup": true,
-    "reconcile_interval_seconds": 600
+    "reconcile_interval_seconds": 120
   },
   "labels": {
     "help_workbench": "应助工作台",

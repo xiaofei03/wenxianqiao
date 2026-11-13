@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from theme import apply_theme, StatusDelegate, PALETTE, tone, system_motion
 from brand_icon import render_brand_image
 from presentation import STATE_LABELS, REASON_LABELS, state_label, reason_label, format_log
-from task_cards import TaskCards, TitleCards
+from task_cards import TaskCards, TitleCards, task_checking
 from celebration import UploadCelebrationGate, UploadConfetti
 
 from product_contract import CONTRACT, RELEASE, DEFAULTS, LABELS, TOKENS
@@ -837,7 +837,7 @@ class Window(QMainWindow):
         task_heading.layout().addStretch()
         task_heading.layout().addWidget(self.count)
         layout.addWidget(task_heading)
-        self.reconcile_tasks_button = button('立即核对',lambda:self.send(dict(action='library_reconcile')))
+        self.reconcile_tasks_button = button('立即核对',lambda:self.reconcile_library())
         self.archive_tasks_button = button('归档已结束',self.archive_visible)
         self.followup_pause_button = button('暂停自动跟进',self.toggle_followup)
         self.task_summary = QLabel()
@@ -1129,6 +1129,7 @@ class Window(QMainWindow):
                 account = str(event.get('account',''))
                 if account != self.current_account:
                     self.current_account = account
+                    self.task_result_cache = {}
                     views = self.prefs.get('task_views',{})
                     category = views.get(account,'current') if isinstance(views,dict) else 'current'
                     self.select_task_view(category if category in ('current','history') else 'current',refresh=False)
@@ -1168,6 +1169,20 @@ class Window(QMainWindow):
                 return f'{value:,}' if type(value) is int and value >= 0 else '—'
             uploaded = counts.get('uploaded',0) if isinstance(counts,dict) else None
             self.help_stats.setText(f"累计已上传 {number(uploaded)} 篇 · 本轮尝试 {number(event.get('run_attempts'))} 次")
+        elif kind == 'library_command_result':
+            if event.get('action') == 'library_reconcile':
+                if event.get('error'):
+                    self.clear_pending_reconcile(event.get('task_ids'))
+                    self.notice(event['error'])
+                elif event.get('skipped'):
+                    self.clear_pending_reconcile(event['skipped'])
+        elif kind == 'library_check_result':
+            task=event.get('task')
+            if isinstance(task,dict) and isinstance(task.get('id'),str) and task['id']:
+                cache=getattr(self,'task_result_cache',{})
+                cache[task['id']]=dict(task)
+                self.task_result_cache=dict(list(cache.items())[-200:])
+                self.task_model.replace([dict(task) if row.get('id')==task['id'] else row for row in self.task_model.rows])
         elif kind == 'library_tasks':
             if self.pending_view is not None:
                 if (event.get('filter'),event.get('page',0)) != self.pending_view:
@@ -1206,6 +1221,7 @@ class Window(QMainWindow):
         elif kind in ('library_error','error'):
             self.notice(event.get('reason','操作未完成'))
             if kind == 'library_error':
+                self.clear_pending_reconcile()
                 self.request_status.setText(reason_label(event.get('reason','')))
                 self.zotero_fallback_available = event.get('reason') == 'zotero_extension_required'
                 self.zotero_local_fallback.setVisible(self.zotero_fallback_available and self.destination_mode.currentData() == 'zotero')
@@ -1496,6 +1512,28 @@ class Window(QMainWindow):
         self.pending_view = (self.filters.currentData(),page)
         self.send(dict(action='library_view',filter=self.filters.currentData(),page=page))
 
+    def reconcile_library(self, task_ids=None):
+        requested=set(task_ids) if task_ids is not None else None
+        selected=[row for row in self.task_model.rows if requested is None or row.get('id') in requested]
+        if selected and all(task_checking(row) for row in selected):
+            return False
+        command=dict(action='library_reconcile')
+        if task_ids is not None:
+            command['task_ids']=task_ids
+        if not self.send(command):
+            return False
+        self.task_model.replace([dict(row,check_status='queued',ui_reconcile_pending=True)
+            if requested is None or row.get('id') in requested else row for row in self.task_model.rows])
+        return True
+
+    def clear_pending_reconcile(self, task_ids=None):
+        requested=set(task_ids) if task_ids is not None else None
+        def clear(row):
+            if not row.get('ui_reconcile_pending') or requested is not None and row.get('id') not in requested:
+                return row
+            return {key:value for key,value in row.items() if key not in ('ui_reconcile_pending','check_status')}
+        self.task_model.replace([clear(row) for row in self.task_model.rows])
+
     def task_action(self, action, task_id):
         # Bind to the clicked card, never a previous selection or row position.
         task = next((r for r in self.task_model.rows if r.get('id') == task_id),None)
@@ -1503,7 +1541,9 @@ class Window(QMainWindow):
             return
         if action in ('library_retry','library_cancel'):
             self.send(dict(action=action,task_id=task_id))
-        elif action in ('library_reconcile','library_archive','library_restore'):
+        elif action == 'library_reconcile':
+            self.reconcile_library([task_id])
+        elif action in ('library_archive','library_restore'):
             self.send(dict(action=action,task_ids=[task_id]))
         elif action == 'task_resume':
             self.send(dict(action='library_pause',task_ids=[task_id],paused=False))
@@ -1517,7 +1557,7 @@ class Window(QMainWindow):
             if path.is_absolute() and path.is_file():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
             else:
-                self.send(dict(action='library_reconcile',task_ids=[task_id]))
+                self.reconcile_library([task_id])
         elif action == 'connect_zotero':
             self.open_extension()
         elif action == 'choose_destination':

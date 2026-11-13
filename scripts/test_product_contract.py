@@ -46,7 +46,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(CONTRACT['layout']['task_view_default'],'current')
         self.assertEqual(CONTRACT['layout']['task_details'],'disclosure')
         self.assertTrue(DEFAULTS['background_on_close'])
-        self.assertEqual(DEFAULTS['reconcile_interval_seconds'],600)
+        self.assertEqual(DEFAULTS['reconcile_interval_seconds'],120)
         self.assertEqual(CONTRACT['layout']['numeric_controls'],'input_minus_plus')
         self.assertEqual(CONTRACT['design_tokens']['sidebar'],COLORS['side'])
         self.assertNotEqual(COLORS['side'],CONTRACT['dark_colors']['side'])
@@ -66,6 +66,15 @@ class ContractTests(unittest.TestCase):
         self.assertGreaterEqual(title_width,300)
         self.assertGreaterEqual(columns['action_width'],13*7+32)
         self.assertGreaterEqual(columns['row_min_height'],columns['title_line_limit']*18+16)
+
+    def test_upload_followup_pacing_matches_shared_spec(self):
+        spec=json.loads((ROOT/'desktop/parity/product-spec.json').read_text())
+        self.assertEqual(CONTRACT['upload_followup'],spec['upload_followup'])
+        policy=CONTRACT['upload_followup']
+        self.assertEqual(policy['queue_interval_seconds'],5)
+        self.assertEqual(policy['record_interval_seconds'],120)
+        self.assertGreaterEqual(policy['rate_limit_retry_seconds'],600)
+        self.assertLessEqual(policy['error_retry_seconds'],policy['error_max_retry_seconds'])
 
     def test_action_text_is_readable_on_warm_surfaces_in_both_themes(self):
         def luminance(hex_color):

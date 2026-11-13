@@ -10,6 +10,14 @@ from product_contract import RELEASE, LABELS, CONTRACT
 COLUMNS = CONTRACT['layout']['task_columns']
 
 
+def task_checking(record):
+    return record.get('check_status') in ('queued','checking') or record.get('pending_action') == 'checking'
+
+
+def task_check_label(record):
+    return '等待核对' if record.get('check_status') == 'queued' else '正在核对'
+
+
 class TaskTitle(QLabel):
     """Two visible lines, with the original title kept for access and tooltips."""
     def __init__(self):
@@ -124,7 +132,7 @@ class TaskCard(QFrame):
         self.facts.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         details_layout.addWidget(self.facts)
         self.buttons = {}
-        for key, text in [('item', '查看 Zotero 条目'), ('request', '查看求助'),
+        for key, text in [('open_file', '查看已保存 PDF'), ('item', '查看 Zotero 条目'), ('request', '查看求助'),
                           ('library_cancel', '停止跟踪'),('library_archive','归档记录'),('library_restore','恢复记录')]:
             button = QPushButton(text)
             button.setObjectName('taskAction' if key.startswith('library_') else 'taskLink')
@@ -154,10 +162,13 @@ class TaskCard(QFrame):
         self.title.setText(title)
         self.title.setToolTip(title)
         self.title.setAccessibleName(title)
-        self.state.setText(record.get('display_state') or library_task_label(record))
+        checking=self.mode == 'request' and task_checking(record)
+        self.state.setText(task_check_label(record) if checking else record.get('display_state') or library_task_label(record))
         self.state.setToolTip(self.state.text())
         self.doi.setText(str(record.get('doi') or ''))
         notes = []
+        if self.mode == 'request' and record.get('check_result_reason'):
+            notes.append('核对结果：'+reason_label(record['check_result_reason']))
         acceptance = record.get('acceptance')
         if self.mode == 'help':
             if record.get('state') == 'uploaded':
@@ -185,7 +196,7 @@ class TaskCard(QFrame):
                          ('reserved','已预留积分'),('point_cap','单篇累计上限'),('batch_cap','原批次总上限')):
             if record.get(key) not in (None,''):
                 facts.append(f'{name}：{record[key]}')
-        for key,name in (('last_checked_at','最近核对'),('last_activity_at','最近有效活动'),
+        for key,name in (('last_checked_at','最近核对'),('check_completed_at','核对完成'),('last_activity_at','最近有效活动'),
                          ('last_attempt_at','最近尝试'),('archived_at','归档时间')):
             if record.get(key):
                 facts.append(f'{name}：{self.timestamp(record[key])}')
@@ -203,7 +214,7 @@ class TaskCard(QFrame):
             if record.get('next_action') == 'open_request':
                 self.primary_action = 'request'
             elif record.get('next_action') == 'open_file':
-                self.primary_action = 'open_file'
+                self.primary_action = 'details'
             elif record.get('next_action') == 'connect_zotero':
                 self.primary_action = 'connect_zotero'
             elif record.get('next_action') == 'choose_destination':
@@ -213,12 +224,16 @@ class TaskCard(QFrame):
             elif record.get('next_action') == 'resume' or record.get('automation_paused'):
                 self.primary_action = 'task_resume'
                 self.primary.setText('继续自动跟进')
+            if checking:
+                self.primary_action = 'library_reconcile'
+                self.primary.setText(task_check_label(record))
         # The disclosure is the sole action when the task only needs details.
         self.primary.setVisible(self.primary_action != 'details')
         import re
+        self.buttons['open_file'].setVisible(self.mode=='request' and bool(record.get('path')))
         self.buttons['item'].setVisible(bool(re.fullmatch(r'[A-Z0-9]{8}', str(record.get('item_key', '')))))
         self.buttons['request'].setVisible(bool(re.fullmatch(r'[A-Za-z0-9]{1,40}', str(record.get('request_id', '')))))
-        self.primary.setEnabled(self.primary_action != 'request' or bool(re.fullmatch(r'[A-Za-z0-9]{1,40}',str(record.get('request_id',record.get('id','') if self.mode=='help' else '')))))
+        self.primary.setEnabled(not checking and (self.primary_action != 'request' or bool(re.fullmatch(r'[A-Za-z0-9]{1,40}',str(record.get('request_id',record.get('id','') if self.mode=='help' else ''))))))
         self.buttons['library_cancel'].setVisible(self.mode=='request' and (record.get('state') not in ('complete', 'cancelled', 'closed')
             or record.get('tracking_acceptance') is True or acceptance == 'pending'))
         self.buttons['library_archive'].setVisible(self.mode=='request' and bool(record.get('can_archive')) and not record.get('archived_at'))

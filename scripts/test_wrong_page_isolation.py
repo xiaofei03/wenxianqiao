@@ -242,7 +242,8 @@ class IsolationTests(unittest.TestCase):
             bot.reconcile(self.site,self.ledger,own_id='ME',due_only=True)
             data=self.record('BAD001')
             self.assertEqual(data['detail_readback_attempts'],attempt)
-            self.assertGreaterEqual(data['reconcile_next_at'],before+300)
+            delay=bot.upload_reconcile_delay(bot.WrongDetailPage(),attempt)
+            self.assertGreaterEqual(data['reconcile_next_at'],before+delay)
             self.assertEqual(data['filename'],'proof.pdf')
             self.assertEqual(self.ledger.state('BAD001')[0],'posting_uncertain')
             data['reconcile_next_at']=0
@@ -251,7 +252,7 @@ class IsolationTests(unittest.TestCase):
         bot.reconcile(self.site,self.ledger,own_id='ME',due_only=True)
         self.assertEqual(self.site.detail.call_count,count+1)
         self.assertEqual(self.record('BAD001')['detail_readback_attempts'],7)
-        self.assertGreaterEqual(self.record('BAD001')['reconcile_next_at'],time.time()+3500)
+        self.assertGreaterEqual(self.record('BAD001')['reconcile_next_at'],time.time()+599)
         bot.reconcile(self.site,self.ledger,own_id='ME',due_only=True)
         self.assertEqual(self.site.detail.call_count,count+1)
         self.assertIn('remote_observation',self.record('GOOD01'))

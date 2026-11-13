@@ -211,6 +211,7 @@ class DesktopWorker:
             elif action == 'library_reconcile':
                 result = self.library_engine().reconcile(command.get('task_ids'),self.owner,
                                                         command.get('observe_only',False))
+                self.emit('library_command_result',scope='request',action=action,**result)
             elif action == 'library_archive':
                 result = self.library_engine().archive(command.get('task_ids',[]),self.owner)
             elif action == 'library_restore':
@@ -259,6 +260,10 @@ class DesktopWorker:
                 response.put_nowait(dict(error=reason))
             else:
                 self.emit('library_error', scope='request', reason=reason)
+                if command.get('action')=='library_reconcile':
+                    self.emit('library_command_result',scope='request',action='library_reconcile',
+                              error=reason,task_ids=command.get('task_ids'))
+                    if self.library is not None:self.library.snapshot(self.owner or 'local')
 
     def mcp_submission(self, args):
         if not self.mcp_request_settings:
@@ -600,10 +605,11 @@ class DesktopWorker:
             return
         try:
             self.upload_reconcile_next=bot.reconcile_background(
-                self.site,self.ledger,self.owner,self.upload_reconcile_next,600)
+                self.site,self.ledger,self.owner,self.upload_reconcile_next,
+                bot.UPLOAD_FOLLOWUP['queue_interval_seconds'])
             self.snapshot()
         except Exception as exc:
-            self.upload_reconcile_next=time.monotonic()+600
+            self.upload_reconcile_next=time.monotonic()+bot.upload_reconcile_delay(exc)
             reason=str(exc) if isinstance(exc,bot.Halt) else type(exc).__name__
             self.log(dict(stage='upload_readback_failed',reason=reason))
             if reason in LOGIN_EXPIRED:
@@ -750,7 +756,8 @@ class DesktopWorker:
             self.service_request()
             self.maintenance_tick(should_yield)
             if live and not should_yield():
-                next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile, 300)
+                next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile,
+                                                  bot.UPLOAD_FOLLOWUP['queue_interval_seconds'])
             args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
         args.maintenance = maintenance
         failures = 0
@@ -767,7 +774,8 @@ class DesktopWorker:
                     break
                 args.max_daily_uploads = self.ledger.attempted_today() + remaining
                 if live and scheduler.next_fast_delay() is None:
-                    next_reconcile = bot.reconcile_due(self.site, self.ledger, 3, self.owner, next_reconcile, 300)
+                    next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile,
+                                                      bot.UPLOAD_FOLLOWUP['queue_interval_seconds'])
                 scheduler.tick(history=True)
                 candidates = scheduler.take(3)
                 bot.process_candidates(self.site, self.ledger, candidates, end, args)
@@ -1157,6 +1165,9 @@ class DesktopWorker:
 
 
 def main():
+    if sys.argv[1:] == ['--file-index-scan']:
+        from task_followup import file_index_main
+        return file_index_main()
     configure_tls()
     if sys.argv[1:] == ['--tls-probe']:
         result = tls_diagnostics()

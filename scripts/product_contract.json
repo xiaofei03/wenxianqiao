@@ -51,6 +51,13 @@
     "close_behavior": "background",
     "numeric_controls": "input_minus_plus"
   },
+  "upload_followup": {
+    "queue_interval_seconds": 5,
+    "record_interval_seconds": 120,
+    "error_retry_seconds": 60,
+    "error_max_retry_seconds": 600,
+    "rate_limit_retry_seconds": 600
+  },
   "upload_celebration": {
     "particles": 96,
     "duration_ms": 5000,
@@ -91,7 +98,7 @@
     "max_dois": 30,
     "background_on_close": true,
     "auto_followup": true,
-    "reconcile_interval_seconds": 600
+    "reconcile_interval_seconds": 120
   },
   "labels": {
     "help_workbench": "应助工作台",
@@ -385,6 +392,7 @@
     "upload_host_not_approved": "上传地址未获准，未发送文件。",
     "invalid_doi": "请输入有效 DOI 或 doi.org 链接。",
     "invalid_download_directory": "保存目录不可用，请重新选择文件夹。",
+    "local_pdf_check_timeout": "文件核对超时，程序会自动重试。",
     "invalid_destination_mode": "请选择保存到本地文件夹或 Zotero 分类，只填写对应的目标信息。",
     "request_browser_download_required": "该文件要求通过科研通官网在浏览器中下载，请打开原求助页面处理。",
     "request_form_changed": "求助表单无法核实，尚未发帖。",

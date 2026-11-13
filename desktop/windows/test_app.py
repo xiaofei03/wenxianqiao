@@ -853,6 +853,71 @@ class UITests(unittest.TestCase):
         self.window.archive_tasks_button.click()
         self.assertEqual(self.window.send.call_args.args[0],dict(action='library_archive',task_ids=['safe']))
 
+    def test_reconcile_feedback_is_immediate_then_tracks_authoritative_progress_and_result(self):
+        self.window.navigate(1)
+        rows=[dict(id='A',title='First paper',state='review',display_state='需要核对',next_action='reconcile'),
+              dict(id='B',title='Second paper',state='complete',next_action='open_file',path='/Users/example/paper.pdf')]
+        self.window.handle_event(dict(type='library_tasks',filter='current',tasks=rows,filtered_total=2))
+        QT.processEvents()
+        first=self.window.task_list.cards['A']; saved=self.window.task_list.cards['B']
+        self.assertTrue(saved.primary.isHidden())
+        saved.details_toggle.click()
+        QT.processEvents()
+        self.assertTrue(saved.buttons['open_file'].isVisible())
+        self.window.send.reset_mock()
+        first.primary.click()
+        self.assertEqual(first.state.text(),'等待核对')
+        self.assertEqual(first.primary.text(),'等待核对')
+        self.assertFalse(first.primary.isEnabled())
+        self.window.task_action('library_reconcile','A')
+        self.window.send.assert_called_once_with(dict(action='library_reconcile',task_ids=['A']))
+        first.details_toggle.click()
+        for status in ('queued','checking'):
+            self.window.handle_event(dict(type='library_tasks',filter='current',tasks=[dict(rows[0],check_status=status)],filtered_total=1))
+            self.assertFalse(first.primary.isEnabled())
+            self.assertEqual(first.state.text(),'等待核对' if status=='queued' else '正在核对')
+        self.window.handle_event(dict(type='library_tasks',filter='current',tasks=[dict(rows[0],
+            check_status='needs_action',check_result_reason='zotero_extension_required',check_completed_at=1730000000)],filtered_total=1))
+        self.assertTrue(first.primary.isEnabled())
+        self.assertTrue(first.details.isVisible())
+        self.assertIn('核对结果：',first.notes.text())
+        self.assertIn('Zotero',first.notes.text())
+        self.assertIn('核对完成：',first.facts.text())
+
+    def test_reconcile_send_failure_does_not_leave_fake_busy_state(self):
+        self.window.task_model.replace([dict(id='A',title='First paper',state='review')])
+        self.window.send.return_value=False
+        self.assertFalse(self.window.reconcile_library(['A']))
+        self.assertNotIn('check_status',self.window.task_model.rows[0])
+
+    def test_authoritative_check_result_updates_details_and_survives_history_move(self):
+        self.window.navigate(1)
+        original=dict(id='A',title='First paper',state='review',check_status='checking')
+        self.window.handle_event(dict(type='library_tasks',filter='current',tasks=[original]))
+        card=self.window.task_list.cards['A']
+        card.details_toggle.click()
+        result=dict(original,state='complete',display_state='已完成',next_action='details',check_status='checked',
+                    check_completed_at=1730000010,check_result_reason='')
+        self.window.handle_event(dict(type='library_check_result',task=result))
+        self.assertEqual(card.state.text(),'已完成')
+        self.assertIn('核对完成：',card.facts.text())
+        self.window.handle_event(dict(type='library_tasks',filter='current',tasks=[]))
+        self.assertEqual(self.window.task_result_cache['A'],result)
+
+    def test_reconcile_error_clears_only_unacknowledged_ui_feedback(self):
+        self.window.task_model.replace([dict(id='A',state='review'),dict(id='B',state='review',check_status='checking')])
+        self.window.reconcile_library(['A'])
+        self.window.handle_event(dict(type='library_error',reason='login_required'))
+        self.assertNotIn('check_status',self.window.task_model.rows[0])
+        self.assertEqual(self.window.task_model.rows[1]['check_status'],'checking')
+
+    def test_reconcile_skipped_ack_clears_only_selected_queued_row(self):
+        self.window.task_model.replace([dict(id='A',state='review'),dict(id='B',state='review')])
+        self.window.reconcile_library()
+        self.window.handle_event(dict(type='library_command_result',action='library_reconcile',scheduled=['B'],skipped=['A']))
+        self.assertNotIn('check_status',self.window.task_model.rows[0])
+        self.assertEqual(self.window.task_model.rows[1]['check_status'],'queued')
+
     def test_details_keep_old_error_real_timestamps_budget_and_copy_doi(self):
         self.window.navigate(1)
         self.window.task_model.replace([dict(id='detail',doi='10.1234/copy',state='review',

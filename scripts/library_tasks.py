@@ -34,7 +34,8 @@ MAX_RETRY_SECONDS = 300
 LOGIN_ERRORS = {'request_login_required', 'login_required', 'saved_login_expired'}
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
-             'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed'}
+             'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed',
+             'local_pdf_check_timeout'}
 
 
 def parse_dois(value):
@@ -205,20 +206,27 @@ class LibraryTasks:
     def _summary(self,rows,policy):
         return dict(current=sum(self.current(t) for t in rows),
             history=sum(not self.current(t) for t in rows),
-            needs_action=sum((bool(t.get('pending_action')) or self.category(t)=='review')
-                             and t.get('pending_action')!='checking' for t in rows if self.current(t)),
+            needs_action=sum(self.needs_user_action(t) for t in rows if self.current(t)),
             paused=bool(policy.get('paused') or not policy.get('auto_resume_enabled')),
             paused_tasks=sum(bool(t.get('automation_paused')) for t in rows),
             auto_resume_enabled=bool(policy.get('auto_resume_enabled')),
             observation_pending=bool(policy.get('observation_pending')))
+
+    @staticmethod
+    def needs_user_action(task):
+        reason=task.get('pending_action') or task.get('acceptance_reason') or task.get('reason','')
+        return (task.get('check_status') not in ('queued','checking') and
+                (reason in HUMAN_REASONS | {'download_filesystem_error','confirm_request',
+                    'request_settings_required','zotero_connection_failed'} or reason.startswith('zotero_')))
 
     def reconcile(self, task_ids=None, owner=None, observe_only=False):
         rows = self._owned(task_ids, owner)
         selected = [t for t in rows if t['state'] not in ('cancelled','closed') and not t.get('archived_at')]
         for task in selected:
             self.reconcile_requests[task['id']] = bool(observe_only)
-            task['reconcile_next_check'] = self.clock()
+            task.update(reconcile_next_check=self.clock(),check_status='queued')
             self.store.save(task)
+        self.next_tick=0
         self.snapshot(owner or 'local')
         return dict(scheduled=[t['id'] for t in selected],
                     skipped=[t['id'] for t in rows if t not in selected], observe_only=bool(observe_only))
@@ -275,6 +283,14 @@ class LibraryTasks:
         task['pending_action'] = reason
         task['reconcile_next_check'] = self.clock()+RECONCILE_SECONDS
         task['last_checked_at'] = self.clock()
+        task.update(check_completed_at=self.clock(),check_result_reason=reason)
+        task['check_status']='needs_action' if self.needs_user_action(dict(task,check_status='')) else 'waiting'
+        self.store.save(task)
+
+    def _observation_done(self,task):
+        task.update(check_completed_at=self.clock(),check_result_reason=task.get('pending_action')
+            or task.get('acceptance_reason') or task.get('reason',''))
+        task['check_status']='needs_action' if self.needs_user_action(dict(task,check_status='')) else 'checked'
         self.store.save(task)
 
     def _observe(self, task, site, owner, stop, observe_only):
@@ -353,8 +369,13 @@ class LibraryTasks:
                     request=observed_request(request_html,ident,owner,task['doi'])
                 else:
                     index=self.request_index
-                    if index.error: raise pd.DownloadError(index.error)
-                    if not index.complete:
+                    # Finish enumerating known originals before selecting one:
+                    # a second same-DOI post must not be hidden by an early hit.
+                    finished_incomplete=(index.error=='request_history_incomplete'
+                        and index.list_complete and len(index.details)==len(index.ids))
+                    if index.error and not finished_incomplete:
+                        raise pd.DownloadError(index.error)
+                    if not index.complete and not finished_incomplete:
                         task.update(reconcile_next_check=now+1,pending_action='checking')
                         self.store.save(task);return False
                     matches=index.matches(task['doi'])
@@ -364,6 +385,7 @@ class LibraryTasks:
                         ident=item['id']
                         request_html=site.call('/assist/detail?id='+ident)
                         request=observed_request(request_html,ident,owner,task['doi'])
+                    elif index.error: raise pd.DownloadError(index.error)
                 if request:
                     task.update(request_id=ident, site_status=request['site_status'],
                                 site_badge=request['site_badge'],closure_verified=request['site_status'] in ('closed','finished'))
@@ -449,7 +471,7 @@ class LibraryTasks:
                 if task.get('source_file_id') and not task.get('source_sha256'):
                     task.update(pending_action='confirm_request',acceptance='review',
                                 acceptance_reason='request_acceptance_file_changed')
-                    self.store.save(task);return True
+                    self._observation_done(task);return True
                 target=self.stage(task)/'observed.pdf'
                 if source!=target:shutil.copyfile(source,target)
                 task.update(pdf=str(target),state='importing',reason='')
@@ -462,7 +484,7 @@ class LibraryTasks:
                 task.update(state='queued',reason='',next_check=now)
             else:
                 task['pending_action']='request_settings_required'
-        self.store.save(task)
+        self._observation_done(task)
         return True
 
     def _followup_tick(self,site,owner,stop):
@@ -484,21 +506,27 @@ class LibraryTasks:
                 try:index.step(site,owner,self.clock(),stop)
                 except Exception as exc:
                     index.error=str(exc) if isinstance(exc,(pd.DownloadError,bot.Halt)) else 'request_history_incomplete'
-                return
         if not due:
             if policy.get('observation_pending'):
                 policy.update(observation_pending=False,observation_completed_at=self.clock())
                 atomic_json(self.followup_path,self.followup_policy)
             return
-        task=min(due,key=lambda t:(t.get('last_checked_at',0),t.get('created',0)))
+        task=min(due,key=lambda t:(t['id'] not in self.reconcile_requests,
+            t.get('reconcile_attempt_at',0),t.get('last_checked_at',0),t.get('created',0)))
         explicitly_requested=task['id'] in self.reconcile_requests
         observe_only=self.reconcile_requests.pop(task['id'],False) or policy.get('observation_pending',False)
+        task.update(check_status='checking',reconcile_attempt_at=self.clock())
+        self.store.save(task);self.snapshot(account)
+        complete=False
         try:
             complete=self._observe(task,site,owner,stop,observe_only)
             if complete is False and explicitly_requested:self.reconcile_requests[task['id']]=observe_only
         except Exception as exc:
             reason=str(exc) if isinstance(exc,(pd.DownloadError,bot.Halt)) else 'request_status_unconfirmed'
             self._observation_error(task,reason)
+            complete=True
+        if complete is not False:
+            self.emit('library_check_result',scope='request',task=self._presentation(self.store.get(task['id'])))
 
     @staticmethod
     def needs_acceptance(task):
@@ -654,10 +682,13 @@ class LibraryTasks:
               'site_status','site_badge','acceptance','acceptance_reason','metadata_reason','failure_stage',
               'path','mode','collection','destination','delivery_missing','pending_action','last_checked_at','last_activity_at',
               'last_attempt_at','attempt_version','last_error','archived_at','automation_paused','history')
+        keys+=('check_status','check_result_reason','check_completed_at')
         result={k:row[k] for k in keys if k in row}
         reason=row.get('pending_action') or row.get('acceptance_reason') or row.get('reason','')
         result['reason']=reason
-        if row.get('automation_paused'):
+        if row.get('check_status') in ('queued','checking'):
+            action,label='none','正在核对'
+        elif row.get('automation_paused'):
             action,label='resume','继续自动跟进'
         elif reason in ('invalid_download_directory','download_filesystem_error'):
             action,label='choose_destination','检查保存目录'
@@ -668,7 +699,7 @@ class LibraryTasks:
         elif row.get('delivery_missing'):
             action,label=('connect_zotero','检查 Zotero 连接') if row.get('mode')=='zotero' else ('choose_destination','检查保存目录')
         elif row.get('state')=='complete' and row.get('path') and not self.critical(row):
-            action,label='open_file','打开文件'
+            action,label='details','查看详情'
         elif row.get('state') in ('cancelled','closed'):
             action,label='details','查看详情'
         else:

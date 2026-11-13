@@ -1,6 +1,7 @@
 /* Personal-library bridge. No source code execution, remote fetching or deletion. */
 var Zotero;
 var bridgeToken;
+var bridgeVersion;
 var sequence = Promise.resolve();
 var endpoint = '/wenxianqiao/v1';
 var appRoot;
@@ -104,7 +105,7 @@ async function execute(data) {
     const libraryID = Zotero.Libraries.userLibraryID;
     const collection = await Zotero.Collections.getByLibraryAndKeyAsync(libraryID, data.collection);
     if (!collection || collection.deleted || !collection.isEditable()) fail('zotero_collection_changed');
-    if (data.action === 'probe') return {version: '0.2.4', metadata_schema:3, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
+    if (data.action === 'probe') return {version: bridgeVersion, metadata_schema:3, zotero_version: Zotero.version, library_id: libraryID, instance:Zotero.DataDirectory.dir};
     if (data.action === 'repair' && !data.item_key) fail('zotero_item_changed');
     const meta = data.metadata || {};
     const doi = normalizeDOI(meta.doi);
@@ -153,6 +154,7 @@ async function execute(data) {
     return {item_key:item.key, attachment_key:attachment.key};
 }
 async function startup({ id, version, rootURI }) {
+    bridgeVersion = version;
     Zotero = ChromeUtils.importESModule('chrome://zotero/content/zotero.mjs').Zotero;
     await Zotero.initializationPromise;
     if (Zotero.isWin) {

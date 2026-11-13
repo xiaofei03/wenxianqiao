@@ -25,7 +25,7 @@ class ExtensionPackageTests(unittest.TestCase):
                     self.assertEqual(png[:8], b'\x89PNG\r\n\x1a\n')
                     self.assertEqual(int.from_bytes(png[16:20], 'big'), int(size))
                     self.assertEqual(int.from_bytes(png[20:24], 'big'), int(size))
-                self.assertEqual(manifest['applications']['zotero']['strict_max_version'], '9.*')
+                self.assertEqual(manifest['applications']['zotero']['strict_max_version'], '10.*')
                 self.assertTrue(manifest['applications']['zotero']['update_url'].startswith('https://'))
 
     def test_missing_update_url_fails_before_packaging(self):

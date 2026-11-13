@@ -300,44 +300,48 @@ class FollowupTests(unittest.TestCase):
         self.assertIsNone(self.q.cached_tasks('other'));self.assertIsNone(self.q.cached_summary('other'))
 
     def test_tick_pause_and_shutdown_do_not_wait_for_directory_permission_prompt(self):
+        import sys
         task=self.seed('review');task.update(mode='local',paid=False,destination=str(self.root))
         self.q.store.save(task)
-        started=threading.Event();release=threading.Event();original=Path.iterdir
-        def blocked(path):
-            if path==self.root:started.set();release.wait(3)
-            return original(path)
-        with patch.object(Path,'iterdir',blocked):
+        # A kernel/cloud-volume read is isolated in a child now. Patches to
+        # this interpreter's Path methods must not stand in for that boundary.
+        with patch.object(self.q.file_index,'_command',return_value=[
+                sys.executable,'-c','import time;time.sleep(20)']):
             before=time.monotonic();self.q.tick(self.site,'owner1')
-            self.assertLess(time.monotonic()-before,.2);self.assertTrue(started.wait(.2))
+            self.assertLess(time.monotonic()-before,.2)
+            deadline=time.monotonic()+1
+            while self.q.file_index.child is None and time.monotonic()<deadline:time.sleep(.005)
+            child=self.q.file_index.child;self.assertIsNotNone(child)
             before=time.monotonic();self.q.pause('owner1',True)
             self.assertLess(time.monotonic()-before,.2)
             self.assertTrue(self.q.cached_summary('owner1')['paused'])
             before=time.monotonic();self.q.close();self.assertLess(time.monotonic()-before,.2)
-            release.set();self.q.file_index.thread.join(timeout=1)
+            self.q.file_index.thread.join(timeout=2)
+            self.assertFalse(self.q.file_index.thread.is_alive())
+            self.assertIsNotNone(child.poll())
 
 
 class IndexTests(unittest.TestCase):
     def test_blocked_directory_does_not_block_owner_and_has_one_daemon_and_timeout(self):
-        import tempfile
+        import tempfile,sys
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);release=threading.Event();started=threading.Event();clock=[0.]
-            original=Path.iterdir
-            def blocked(path):
-                started.set();release.wait(3);return original(path)
-            index=LocalPDFIndex(clock=lambda:clock[0])
-            with patch.object(Path,'iterdir',blocked):
+            root=Path(temp);index=LocalPDFIndex(timeout=.2)
+            with patch.object(index,'_command',return_value=[
+                    sys.executable,'-c','import time;time.sleep(20)']):
                 before=time.monotonic();self.assertEqual(index.candidates([root],DOI),([],True))
-                self.assertLess(time.monotonic()-before,.2);self.assertTrue(started.wait(.2))
+                self.assertLess(time.monotonic()-before,.2)
+                deadline=time.monotonic()+1
+                while index.child is None and time.monotonic()<deadline:time.sleep(.005)
+                child=index.child;self.assertIsNotNone(child)
                 daemon=index.thread;self.assertTrue(daemon.daemon)
                 for _ in range(5):self.assertEqual(index.candidates([root],DOI),([],True))
                 self.assertIs(index.thread,daemon)
-                clock[0]=10
-                with self.assertRaisesRegex(pd.DownloadError,'invalid_download_directory'):
+                daemon.join(timeout=2)
+                self.assertFalse(daemon.is_alive());self.assertIsNotNone(child.poll())
+                with self.assertRaisesRegex(pd.DownloadError,'local_pdf_check_timeout'):
                     index.candidates([root],DOI)
                 before=time.monotonic();index.close();self.assertLess(time.monotonic()-before,.2)
-                self.assertTrue(daemon.is_alive())
-                release.set();daemon.join(timeout=1)
-                self.assertEqual(index.candidates([root],DOI),([],False))
+                self.assertIsNone(index.child)
 
     def test_signed_in_wrong_page_is_not_empty_history(self):
         site=Mock();site.call.return_value=AUTH+'<h1>首页</h1>'
@@ -361,8 +365,9 @@ class IndexTests(unittest.TestCase):
         index.error='request_history_incomplete'
         self.assertEqual(index.error,'request_history_incomplete');self.assertFalse(index.complete)
         site.call.return_value=AUTH+'<h1>我的文献求助</h1><div class="empty">暂无文献求助</div>'
-        index.step(site,'owner1',1599,threading.Event());self.assertEqual(site.call.call_count,1)
-        index.step(site,'owner1',1600,threading.Event());self.assertTrue(index.complete)
+        from task_followup import RECONCILE_SECONDS
+        index.step(site,'owner1',1000+RECONCILE_SECONDS-1,threading.Event());self.assertEqual(site.call.call_count,1)
+        index.step(site,'owner1',1000+RECONCILE_SECONDS,threading.Event());self.assertTrue(index.complete)
         self.assertEqual(site.call.call_count,2)
 
     def test_incremental_index_only_reads_explicit_directory(self):

@@ -161,9 +161,9 @@ class UploadRecoveryTests(unittest.TestCase):
                                                            upload_observation=self.observation('ME','a.pdf'))
             with patch('assist_bot.time.monotonic',side_effect=[1000,1040]),patch('assist_bot.time.time',return_value=1000):
                 next_at=bot.reconcile_background(site,ledger,'ME',0)
-            self.assertEqual(next_at,1640);self.assertEqual(site.detail.call_count,1)
+            self.assertEqual(next_at,1045);self.assertEqual(site.detail.call_count,1)
             self.assertEqual(ledger.summary(),{'uploaded':1,'upload_quarantined':1})
-            with patch('assist_bot.time.monotonic',return_value=1640),patch('assist_bot.time.time',return_value=1640):
+            with patch('assist_bot.time.monotonic',return_value=1045),patch('assist_bot.time.time',return_value=1045):
                 bot.reconcile_background(site,ledger,'ME',next_at)
             self.assertEqual(ledger.summary(),{'uploaded':2})
             site.call.assert_not_called();ledger.db.close()
@@ -171,7 +171,7 @@ class UploadRecoveryTests(unittest.TestCase):
     def test_explicit_stop_does_not_restart_uploads_or_clear_stop_for_background_readback(self):
         site=MagicMock();ledger=MagicMock();bot.STOP.set()
         with patch('assist_bot.time.monotonic',return_value=1000),patch.object(bot,'upload') as upload:
-            self.assertEqual(bot.reconcile_background(site,ledger,'ME',0),1600)
+            self.assertEqual(bot.reconcile_background(site,ledger,'ME',0),1005)
         self.assertTrue(bot.STOP.is_set());site.detail.assert_not_called();upload.assert_not_called()
         ledger.db.execute.assert_not_called()
 
@@ -204,6 +204,113 @@ class UploadRecoveryTests(unittest.TestCase):
             saved=json.loads(ledger.db.execute('SELECT data FROM jobs').fetchone()[0])
             self.assertEqual(saved['upload_followup_reason'],'upload_attribution_unconfirmed')
             self.assertEqual(ledger.state('ID')[0],'posting_uncertain');site.call.assert_not_called();ledger.db.close()
+
+    def test_fast_queue_checks_all_forty_nine_before_revisiting_an_unchanged_record(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            for index in range(49):
+                ledger.save('ID'+str(index),'posting_uncertain',dict(
+                    artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf'))
+            site=MagicMock(); site.detail.return_value=dict(doi='10.1000/test',
+                state='closed_or_uploaded',upload_observation={})
+            next_at=0
+            for index in range(49):
+                now=1000+5*index
+                with patch('assist_bot.time.monotonic',return_value=now), \
+                     patch('assist_bot.time.time',return_value=now):
+                    next_at=bot.reconcile_background(site,ledger,'ME',next_at)
+                self.assertEqual(next_at,now+5)
+            checked=[call.args[0] for call in site.detail.call_args_list]
+            self.assertEqual(len(set(checked)),49)
+            self.assertEqual(ledger.summary(),{'posting_uncertain':49})
+            self.assertEqual(ledger.attempted_today(),49)
+            for row in ledger.db.execute('SELECT data FROM jobs'):
+                data=json.loads(row[0])
+                self.assertEqual(data['reconcile_next_at']-data['upload_checked_at'],120)
+            site.call.assert_not_called(); ledger.db.close()
+
+    def test_old_normal_interval_is_shortened_but_failed_record_keeps_its_cooldown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            normal=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf',
+                        upload_checked_at=1000,reconcile_next_at=1600,
+                        upload_followup_reason='upload_attribution_unconfirmed')
+            failed=dict(normal,upload_read_failures=1,upload_followup_reason='site_wrong_detail_page')
+            ledger.save('NORMAL','posting_uncertain',normal)
+            ledger.save('FAILED','posting_uncertain',failed)
+            site=MagicMock();site.detail.return_value=dict(doi='10.1000/test',state='waiting',upload_observation={})
+            with patch('assist_bot.time.time',return_value=1120):
+                result=bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,due_only=True)
+            self.assertEqual([row['id'] for row in result],['NORMAL'])
+            saved=json.loads(ledger.db.execute("SELECT data FROM jobs WHERE id='FAILED'").fetchone()[0])
+            self.assertEqual(saved,failed)
+            self.assertEqual(ledger.state('NORMAL')[0],'posting_uncertain')
+            site.call.assert_not_called();ledger.db.close()
+
+    def test_server_cooldown_survives_restart_and_cannot_be_bypassed_by_manual_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            normal=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf')
+            ledger.save('LIMITED','posting_uncertain',dict(normal,upload_checked_at=1000,
+                upload_read_failures=1,upload_followup_reason='site_http_429',reconcile_next_at=2800))
+            ledger.save('OTHER','posting_uncertain',normal)
+            ledger.db.close();ledger=bot.Ledger(folder)
+            before=ledger.db.execute('SELECT id,state,updated,data FROM jobs ORDER BY id').fetchall()
+            site=MagicMock()
+            with patch('assist_bot.time.time',return_value=1005), \
+                 patch('assist_bot.time.monotonic',return_value=2000):
+                self.assertEqual(bot.reconcile_background(site,ledger,'ME',0),3795)
+                with self.assertRaisesRegex(bot.Halt,'site_rate_limited') as result:
+                    bot.reconcile(site,ledger,own_id='ME',request_ids=['OTHER'])
+            self.assertEqual(result.exception.retry_after,1795)
+            self.assertEqual(ledger.db.execute('SELECT id,state,updated,data FROM jobs ORDER BY id').fetchall(),before)
+            site.detail.assert_not_called();site.call.assert_not_called()
+            site.detail.return_value=dict(doi='10.1000/test',state='waiting',upload_observation={})
+            with patch('assist_bot.time.time',return_value=2800):
+                bot.reconcile(site,ledger,own_id='ME',request_ids=['OTHER'])
+            site.detail.assert_called_once_with('OTHER',owner='ME',filename='a.pdf')
+            self.assertEqual(ledger.state('OTHER')[0],'posting_uncertain')
+            ledger.db.close()
+
+    def test_error_backoff_and_retry_after_are_independent_of_fast_queue(self):
+        self.assertEqual([bot.upload_reconcile_delay(bot.Halt('site_timeout'),n) for n in range(1,8)],
+                         [60,120,240,480,600,600,600])
+        self.assertEqual(bot.upload_reconcile_delay(bot.Halt('site_rate_limited')),600)
+        error=bot.with_retry_after(bot.Halt('site_http_429'),'1800')
+        self.assertEqual(bot.upload_reconcile_delay(error),1800)
+        with patch('assist_bot.time.time',return_value=1000):
+            error=bot.with_retry_after(bot.Halt('site_http_429'),'Thu, 01 Jan 1970 00:33:20 GMT')
+        self.assertEqual(bot.upload_reconcile_delay(error),1000)
+
+    def test_http_rate_limit_retains_retry_after_and_blocks_other_requests_without_waiting(self):
+        from urllib.error import HTTPError
+        site=bot.Site(interval=0)
+        site.opener=MagicMock()
+        site.opener.open.side_effect=HTTPError(bot.BASE+'/assist/detail?id=ID',429,'rate limited',
+                                             {'Retry-After':'1800'},None)
+        with patch('assist_bot.time.monotonic',return_value=1000):
+            with self.assertRaisesRegex(bot.Halt,'site_http_429') as result:
+                site.call('/assist/detail?id=ID')
+        self.assertEqual(result.exception.retry_after,1800)
+        self.assertEqual(site.rate_limit_until,2800)
+        with patch('assist_bot.time.monotonic',return_value=1005):
+            with self.assertRaisesRegex(bot.Halt,'site_rate_limited') as result:
+                site.call('/assist/upload-request',{'filename':'must-not-upload.pdf'})
+        self.assertEqual(result.exception.retry_after,1795)
+        self.assertEqual(site.opener.open.call_count,1)
+
+    def test_browser_rate_limit_retains_only_delay_and_never_repeats_request(self):
+        with patch('assist_bot.sys.platform','darwin'):
+            site=bot.BrowserSite(interval=0)
+        site.chrome=MagicMock(side_effect=['started',json.dumps(
+            {'done':True,'error':'site_http_429','retryAfter':'900'}),'cleared'])
+        with patch('assist_bot.time.monotonic',return_value=1000), \
+             patch('assist_bot.STOP.wait',return_value=False):
+            with self.assertRaisesRegex(bot.Halt,'site_http_429') as result:
+                site.call('/assist/detail?id=ID')
+        self.assertEqual(result.exception.retry_after,900)
+        self.assertEqual(site.rate_limit_until,1900)
+        self.assertEqual(site.chrome.call_count,3)
 
 
 if __name__ == '__main__':
