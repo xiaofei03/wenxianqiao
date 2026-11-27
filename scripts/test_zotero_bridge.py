@@ -23,6 +23,11 @@ class FakeClient:
         if (target,key) != ('C29','COLL0001'):
             raise z.DownloadError('zotero_collection_changed')
     def matches(self, meta): return [self.item] if self.item else []
+    def inspect_doi(self, doi):
+        if not self.item: return None
+        return dict(item_key=self.item['key'],collections=self.item['data'].get('collections',[]),
+                    metadata=dict(doi=doi,title='Zotero Fixture Paper'),
+                    attachment=self.verified_attachment(self.item,{},None))
     def verified_attachment(self,item,meta,digest):
         if self.attached:
             return dict(path=str(self.root/'managed.pdf'),zotero_item='ITEM0001',zotero_attachment='FILE0001')
@@ -68,6 +73,8 @@ class ZoteroTests(unittest.TestCase):
     def test_repeat_reuses_existing_attachment(self):
         self.deliver(); result=self.deliver()
         self.assertTrue(result['reused'])
+        self.assertEqual(self.calls,1)
+        self.assertEqual(list((self.root/'zotero-recovery').iterdir()),[])
         self.assertEqual(self.client.calls.count('/connector/saveItems'),1)
         self.assertEqual(self.client.calls.count('/connector/saveAttachment'),1)
     def test_unknown_upload_retains_pdf_no_second_write_or_download(self):
@@ -115,9 +122,23 @@ class ZoteroTests(unittest.TestCase):
         client.rows=Mock(return_value=[dict(key='FILE0001',data=dict(contentType='application/pdf',linkMode='linked_file'))])
         client.call=Mock(return_value=file.as_uri())
         self.assertIsNone(client.verified_attachment(dict(key='ITEM0001'),self.meta,None))
+        existing=client.verified_attachment(dict(key='ITEM0001'),self.meta,None,allow_linked=True)
+        self.assertEqual(existing['zotero_attachment'],'FILE0001')
         client.rows.return_value[0]['data']['linkMode']='imported_file'
         self.assertIsNone(client.verified_attachment(dict(key='ITEM0001'),self.meta,'wrong'))
         self.assertIsNotNone(client.verified_attachment(dict(key='ITEM0001'),self.meta,hashlib.sha256(file.read_bytes()).hexdigest()))
+
+    def test_original_item_search_uses_doi_in_all_fields_and_filters_reference_hits(self):
+        client=z.Client()
+        item=dict(key='ITEM0001',data=dict(DOI='https://doi.org/10.1234/zotero',title='My article'))
+        unrelated=dict(key='UNREL001',data=dict(DOI='10.1234/other',title='Other article'))
+        client.rows=Mock(return_value=[unrelated,item])
+        client.verified_attachment=Mock(return_value=None)
+        self.assertEqual(client.inspect_doi('10.1234/zotero')['item_key'],'ITEM0001')
+        self.assertIn('qmode=everything',client.rows.call_args.args[0])
+        client.call=Mock(return_value=unrelated)
+        with self.assertRaisesRegex(z.DownloadError,'item_changed'):
+            client.inspect_doi('10.1234/zotero','ITEM0001')
 
     def test_loopback_binary_connector_and_managed_file_readback(self):
         state=self.client; root=self.root; meta=self.meta

@@ -3,12 +3,14 @@
 Never store credentials, signed/query URLs, PDF bytes or permission conclusions.
 The caller must have parsed the response and verified its DOI before publishing.
 """
+import re
 from urllib.parse import urlsplit
 
 
 def cache_key(source, meta, keyed=False):
     from paper_core import norm
-    return ':'.join(('candidates-v3', source, 'keyed' if keyed else 'public',
+    version = 'candidates-v4' if source == 'openalex' else 'candidates-v3'
+    return ':'.join((version, source, 'keyed' if keyed else 'public',
                      meta['doi'], norm(meta['title'])))
 
 
@@ -45,4 +47,10 @@ def openalex_candidates(record):
             found.append(dict(source='pmc_cloud', pmcid=pmcid, version='unknown'))
         elif url:
             found.append(dict(source='openalex', url=url, version=loc.get('version', 'unknown')))
+    work = re.fullmatch(r'https://openalex\.org/(W\d+)', record.get('id') or '')
+    if (work and (record.get('open_access') or {}).get('is_oa') is True
+            and (record.get('has_content') or {}).get('pdf') is True):
+        url = 'https://content.openalex.org/works/' + work[1] + '.pdf'
+        if (record.get('content_urls') or {}).get('pdf') == url:
+            found.append(dict(source='openalex_content', url=url, version='unknown'))
     return found

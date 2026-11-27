@@ -553,6 +553,11 @@ class FreeSources:
                 return None
             url = c['url']
             headers = {'Accept':'application/pdf'}
+            if c['source'] == 'openalex_content':
+                if not re.fullmatch(r'https://content\.openalex\.org/works/W\d+\.pdf', url):
+                    return None
+                if self.config.get('openalex_api_key'):
+                    headers['Authorization'] = 'Bearer '+self.config['openalex_api_key']
             if c['source']=='core' and urlparse.urlsplit(url).hostname=='api.core.ac.uk':
                 from core_api import api_headers
                 headers.update(api_headers(url,self.config['core_api_key'],pdf=True))

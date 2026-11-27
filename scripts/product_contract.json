@@ -434,6 +434,7 @@
     "zotero_item_changed": "原 Zotero 条目已变化，请核对。",
     "zotero_import_pending": "导入结果待确认，文件已保留，不重复导入。",
     "zotero_duplicates_review": "发现同 DOI 的重复条目，请先核对。",
+    "zotero_pdf_needs_review": "原条目已有多页 PDF，请核对扫描件或作者稿的完整性。已暂停该篇补件。",
     "form": "求助表单",
     "action": "提交地址",
     "csrf": "会话校验字段",

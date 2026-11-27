@@ -320,6 +320,10 @@ class LibraryTasks:
         """Observe file and website facts. Never call poll_once/ensure/attach."""
         now=self.clock()
         was_complete=task['state']=='complete'
+        if (not was_complete and not observe_only and self._may_execute(task)
+                and self._check_original(task)):
+            self._observation_done(task)
+            return True
         # Older builds conflated an unavailable connector with missing PDFs.
         # Missing delivery is asserted only after completed file/target reads.
         if was_complete and task.get('mode')=='zotero':task.pop('delivery_missing',None)
@@ -347,7 +351,10 @@ class LibraryTasks:
                 item=self.bridge.client.call('/api/users/0/items/'+task['item_key'])
                 if task['collection'] not in item.get('data',{}).get('collections',[]):
                     raise pd.DownloadError('zotero_item_changed')
-                found=self.bridge.client.verified_attachment(item,meta,task.get('source_sha256'))
+                if task.get('reused_pdf'):
+                    found=self.bridge.client.verified_attachment(item,meta,task.get('source_sha256'),allow_linked=True)
+                else:
+                    found=self.bridge.client.verified_attachment(item,meta,task.get('source_sha256'))
                 if found:
                     evidence=verified_candidate(found['path'],meta)
                     if evidence:
@@ -834,10 +841,6 @@ class LibraryTasks:
     def submit(self, command, owner, balance=None):
         dois = parse_dois(command.get('dois', command.get('doi', '')))
         paid = command.get('enable_request', True) is True
-        if paid and not owner:
-            raise pd.DownloadError('request_login_required')
-        if paid and len(dois) > 1 and (type(balance) is not int or balance <= 1000):
-            raise pd.DownloadError('batch_balance_required')
         settings = rd.options(command)
         total = command.get('batch_cap', settings['cap'])
         if type(total) is not int or not 10 <= total <= 10000:
@@ -865,16 +868,41 @@ class LibraryTasks:
                         or (mode == 'zotero' and old.get('collection') != collection)
                         or (mode == 'local' and old['destination'] != str(folder.resolve()))):
                 raise pd.DownloadError('task_destination_conflict')
+        inspected, local_review = {}, {}
+        if mode == 'zotero':
+            for doi in dois:
+                if doi not in existing:
+                    try:
+                        inspected[doi] = self.bridge.inspect_doi(doi)
+                    except pd.DownloadError as exc:
+                        if str(exc) not in ('zotero_duplicates_review','zotero_pdf_needs_review'):
+                            raise
+                        local_review[doi] = str(exc)
+        missing = [doi for doi in dois if doi not in existing and doi not in local_review and
+                   not (inspected.get(doi) or {}).get('attachment')]
+        if missing and command.get('_contact_missing'):
+            raise pd.DownloadError('contact_email_required')
+        if paid and missing and not owner:
+            raise pd.DownloadError('request_login_required')
+        if paid and len(missing) > 1:
+            available = balance() if callable(balance) else balance
+            if type(available) is not int or available <= 1000:
+                raise pd.DownloadError('batch_balance_required')
         batch = uuid.uuid4().hex
         ids = []
         for doi in dois:
             old = existing.get(doi)
             if old:
                 # Re-submission cannot reset a spent budget, terminal uncertainty or receipt.
+                if (mode == 'zotero' and old['state'] in ('review','complete')
+                        and not old.get('archived_at') and self._may_execute(old)):
+                    self.reconcile_requests[old['id']] = False
+                    old.update(reconcile_next_check=self.clock(), check_status='queued')
+                    self.store.save(old)
                 ids.append(old['id'])
                 continue
             now = self.clock()
-            task = dict(id=uuid.uuid4().hex, batch=batch, batch_cap=total, batch_size=len(dois),
+            task = dict(id=uuid.uuid4().hex, batch=batch, batch_cap=total, batch_size=max(1,len(missing)),
                         account=account, doi=doi, mode=mode, collection=collection,
                         destination=str(folder.resolve()) if mode == 'local' else '', binding=binding,
                         paid=paid, settings=settings, state='queued', created=now, next_check=now,
@@ -886,6 +914,11 @@ class LibraryTasks:
                     raise pd.DownloadError('download_identity_failed')
                 task.update(input_pdf=str(path), metadata=compact_meta(source['metadata'],doi))
             self.store.save(task)
+            if doi in local_review:
+                task.update(state='review', reason=local_review[doi], pending_action=local_review[doi])
+                self.store.save(task)
+            elif inspected.get(doi):
+                self._use_record(task, inspected[doi])
             ids.append(task['id'])
         self.snapshot(account)
         return ids
@@ -927,6 +960,13 @@ class LibraryTasks:
 
     def _lookup(self, task, stop):
         cache = self.stage(task)
+        meta = task.get('metadata')
+        if task['mode'] == 'zotero' and not task.get('item_key') and hasattr(self.bridge, 'inspect_metadata'):
+            if not meta:
+                meta, _ = cached_crossref(cache, task['doi'])
+            record = self.bridge.inspect_metadata(meta, task['collection'])
+            if record and record['attachment']:
+                return dict(record=record, result=None, metadata=compact_meta(meta, task['doi']))
         if task.get('input_pdf'):
             source = Path(task['input_pdf'])
             if (source.is_symlink() or not source.resolve().is_relative_to((self.root/'input-staging').resolve())
@@ -935,14 +975,6 @@ class LibraryTasks:
             target = cache/'provided.pdf'
             shutil.copyfile(source, target)
             return dict(result=dict(pdf=str(target),metadata=task['metadata']), metadata=task['metadata'])
-        if task['mode'] == 'zotero' and hasattr(self.bridge, 'existing_pdf'):
-            meta, _ = cached_crossref(cache, task['doi'])
-            compact_meta(meta, task['doi'])
-            found = self.bridge.existing_pdf(meta)
-            if found:
-                target = cache/'existing.pdf'
-                shutil.copyfile(found['path'], target)
-                return dict(result=dict(pdf=str(target),metadata=meta), metadata=compact_meta(meta,task['doi']))
         try:
             result = self.lookup(cache, task['doi'], stop)
             return dict(result=result, metadata=compact_meta(result['metadata'], task['doi']))
@@ -951,8 +983,42 @@ class LibraryTasks:
                 raise
             if stop.is_set():
                 raise pd.DownloadError('download_cancelled')
-            meta, _ = cached_crossref(cache, task['doi'])
+            if not meta or not meta.get('title'):
+                meta, _ = cached_crossref(cache, task['doi'])
             return dict(result=None, metadata=compact_meta(meta, task['doi']))
+
+    def _use_record(self, task, record):
+        """Pin the original parent even on a miss. A local hit never enters import staging."""
+        if not record:
+            return False
+        task['item_key'] = record['item_key']
+        if not task.get('metadata') and record['metadata'].get('title'):
+            task['metadata'] = record['metadata']
+            task['title'] = record['metadata']['title']
+        self.store.save(task)
+        hit = record['attachment']
+        if not hit or not self._may_execute(task):
+            return False
+        if task['collection'] not in record['collections']:
+            self._ensure_metadata(task)
+        task.update(state='complete', reason='', reused_pdf=True, attachment_key=hit['zotero_attachment'],
+                    path=hit['path'], pages=hit['pages'], source_sha256=hit['sha256'],
+                    check_status='checked', check_completed_at=self.clock(), check_result_reason='')
+        for key in ('free_recovery_only','delivery_missing','pending_action'):
+            task.pop(key,None)
+        if task.get('request_id'):
+            task.update(acceptance='review', acceptance_reason='request_acceptance_file_changed')
+        self.store.save(task)
+        self.emit('library_check_result',scope='request',task=self._presentation(task))
+        return True
+
+    def _check_original(self, task):
+        if (task['mode'] != 'zotero' or self.critical(task)
+                or task.get('source_file_id') or task.get('write_uncertain')
+                or task.get('external_cost_unknown') or task.get('external_download_untracked')):
+            return False
+        self._binding(task)
+        return self._use_record(task, self.bridge.inspect_doi(task['doi'], task.get('item_key')))
 
     def _binding(self, task):
         current = self.bridge.probe(task['collection'])
@@ -1047,12 +1113,15 @@ class LibraryTasks:
             self.store.save(task)
             return
         for task in self.store.rows(owner):
-            if (task.get('mode') == 'zotero' and task.get('item_key') and task['state'] != 'cancelled'
+            if (task.get('mode') == 'zotero' and task.get('item_key') and not task.get('reused_pdf') and task['state'] != 'cancelled'
                     and task.get('metadata_revision',0) < 3 and task.get('metadata_retry',0) <= self.clock()):
                 self.repair_future = (task['id'], self.repair_pool.submit(pd.metadata_lookup,self.stage(task),task['doi'],self.repair_stop))
                 return
 
     def _deliver(self, task, result):
+        if self._check_original(task):
+            self._cleanup(task)
+            return
         source = Path(result['pdf']).resolve()
         if not source.is_relative_to(self.stage(task).resolve()) or result['metadata']['doi'] != task['doi']:
             raise pd.DownloadError('download_identity_failed')
@@ -1114,6 +1183,8 @@ class LibraryTasks:
     def _site_step(self, task, site, owner, stop):
         if task.get('free_recovery_only'):
             self._free_recovery_wait(task)
+            return
+        if task['state'] in ('free_miss','waiting','awaiting_pdf') and self._check_original(task):
             return
         if not site or owner != task['account']:
             raise pd.DownloadError('request_login_required')
@@ -1241,6 +1312,8 @@ class LibraryTasks:
                 outcome = future.result()
                 task['metadata'] = outcome['metadata']
                 task['title'] = outcome['metadata']['title']
+                if outcome.get('record') and self._use_record(task, outcome['record']):
+                    continue
                 if outcome['result']:
                     if self._may_execute(task):
                         self._deliver(task, outcome['result'])
@@ -1268,6 +1341,12 @@ class LibraryTasks:
             if stopped and stopped.is_set():
                 break
             if task['state'] != 'queued' or len(self.futures) >= 2:
+                continue
+            try:
+                if self._check_original(task):
+                    continue
+            except Exception as exc:
+                self._error(task, exc)
                 continue
             if sum(p.stat().st_size for p in (self.root/'library-staging').rglob('*') if p.is_file()) > 256*1024*1024:
                 self._error(task, pd.DownloadError('zotero_recovery_full'))

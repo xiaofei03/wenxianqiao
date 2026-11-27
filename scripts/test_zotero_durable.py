@@ -73,6 +73,7 @@ class DurableTests(unittest.TestCase):
         self.token=self.root/'token'; self.token.write_text('a'*64); protect_path(self.token)
         self.assertTrue(private_file(self.token))
         self.client=Mock(); self.bridge=DurableZotero(self.client,self.token)
+        self.client.matches.return_value=[]
     def tearDown(self): self.tmp.cleanup()
     def test_missing_extension_token_does_not_call_network(self):
         self.bridge.token_path=self.root/'missing'
@@ -104,7 +105,18 @@ class DurableTests(unittest.TestCase):
         with self.assertRaisesRegex(DownloadError,'^zotero_import_pending$'): self.bridge.probe('TESTKEY1')
     def test_existing_duplicates_never_reused(self):
         self.client.matches.return_value=[{},{}]
-        with self.assertRaisesRegex(DownloadError,'duplicates_review'): self.bridge.existing_pdf({})
+        with self.assertRaisesRegex(DownloadError,'duplicates_review'): self.bridge.inspect_metadata({},'TESTKEY1')
+    def test_title_only_record_reuses_verified_file_without_changing_parent(self):
+        meta=dict(doi='10.1234/a',title='The title')
+        self.client.matches.return_value=[dict(key='ITEMKEY1',data=dict(collections=['TESTKEY1']))]
+        self.client.verified_attachment.return_value=dict(zotero_attachment='FILEKEY1')
+        record=self.bridge.inspect_metadata(meta,'TESTKEY1')
+        self.assertEqual(record['item_key'],'ITEMKEY1')
+        self.assertEqual(record['attachment']['zotero_attachment'],'FILEKEY1')
+        self.client.call.assert_not_called()
+        self.client.verified_attachment.return_value=None
+        with self.assertRaisesRegex(DownloadError,'existing_needs_review'):
+            self.bridge.inspect_metadata(meta,'TESTKEY1')
     def test_ensure_reads_back_exact_membership(self):
         self.client.call.side_effect=[dict(item_key='ITEMKEY1'),dict(data=dict(collections=['OTHERKEY']))]
         with self.assertRaisesRegex(DownloadError,'collection_changed'):

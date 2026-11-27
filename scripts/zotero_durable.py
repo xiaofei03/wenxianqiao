@@ -45,9 +45,20 @@ class DurableZotero:
     def probe(self, collection):
         return self.call('probe', collection=collection)
 
+    def inspect_doi(self, doi, item_key=None):
+        return self.client.inspect_doi(doi, item_key)
+
     def ensure(self, meta, collection, item_key=None):
         if meta.get('article_number') and self.probe(collection).get('metadata_schema',0) < 3:
             raise DownloadError('zotero_metadata_extension_update')
+        if not item_key:
+            matches = self.client.matches(meta)
+            if len(matches) > 1:
+                raise DownloadError('zotero_duplicates_review')
+            if matches:
+                item_key = matches[0]['key']
+                if not matches[0]['data'].get('DOI'):
+                    raise DownloadError('zotero_existing_needs_review')
         result = self.call('ensure', metadata=meta, collection=collection, item_key=item_key)
         item = self.client.call('/api/users/0/items/' + result['item_key'])
         if collection not in item['data'].get('collections', []):
@@ -75,13 +86,19 @@ class DurableZotero:
             raise DownloadError('zotero_import_pending')
         return result
 
-    def existing_pdf(self, meta):
+    def inspect_metadata(self, meta, collection):
+        """A catalog record may have only a title. Verify its file against the requested work."""
         matches = self.client.matches(meta)
         if len(matches) > 1:
             raise DownloadError('zotero_duplicates_review')
-        if matches:
-            return self.client.verified_attachment(matches[0], meta, None)
-        return None
+        if not matches:
+            return None
+        item = matches[0]
+        collections = item['data'].get('collections', [])
+        attachment = self.client.verified_attachment(item, meta, None, allow_linked=True)
+        if not item['data'].get('DOI') and (not attachment or collection not in collections):
+            raise DownloadError('zotero_existing_needs_review')
+        return dict(item_key=item['key'], collections=collections, metadata=meta, attachment=attachment)
 
     def attach(self, file, meta, collection, item_key):
         validation = validate_pdf(file, meta)
@@ -93,7 +110,7 @@ class DurableZotero:
         verified = self.client.verified_attachment(item, meta, validation['sha256'])
         if not verified or collection not in item['data'].get('collections', []):
             raise DownloadError('zotero_import_pending')
-        return dict(**verified, pages=validation['pages'], validation=validation['status'])
+        return {**verified, 'pages':validation['pages'], 'validation':validation['status']}
 
     def verify_receipt(self, task):
         """Read back exact managed attachment/collection before website acceptance."""
@@ -107,7 +124,10 @@ class DurableZotero:
         if task.get('source_sha256') and digest != task['source_sha256']:
             raise DownloadError('download_identity_failed')
         item = self.client.call('/api/users/0/items/' + task['item_key'])
-        verified = self.client.verified_attachment(item, task['metadata'], digest)
+        if task.get('reused_pdf'):
+            verified = self.client.verified_attachment(item, task['metadata'], digest, allow_linked=True)
+        else:
+            verified = self.client.verified_attachment(item, task['metadata'], digest)
         if (not verified or verified['zotero_attachment'] != task['attachment_key']
                 or verified['path'] != str(file) or task['collection'] not in item['data'].get('collections', [])):
             raise DownloadError('zotero_import_pending')

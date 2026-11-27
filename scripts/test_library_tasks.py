@@ -27,6 +27,8 @@ class Bridge:
         if item_key and self.items.get(meta['doi']) != item_key:
             raise pd.DownloadError('zotero_item_changed')
         return self.items.setdefault(meta['doi'], 'ITEMKEY1')
+    def inspect_doi(self, doi, item_key=None):
+        return None
     def attach(self, file, meta, collection, item_key):
         digest = hashlib.sha256(file.read_bytes()).hexdigest()
         self.attached[(item_key,digest)] = 'ATTACH01'
@@ -47,6 +49,104 @@ def make_pdf(path, doi=DOI):
 
 
 class TasksTests(unittest.TestCase):
+    def record(self, pdf=True):
+        return dict(item_key='ITEMKEY1',collections=['TESTKEY1'],metadata=META,
+                    attachment=dict(path='/managed/article.pdf',pages=3,
+                        zotero_attachment='ATTACH01',sha256='a'*64) if pdf else None)
+
+    def test_present_pdfs_skip_network_balance_import_and_staging(self):
+        self.bridge.inspect_doi=Mock(return_value=self.record())
+        self.bridge.ensure=Mock(side_effect=AssertionError('existing parent changed'))
+        self.bridge.attach=Mock(side_effect=AssertionError('duplicate attachment'))
+        self.q.lookup=Mock(side_effect=AssertionError('unexpected download'))
+        command=dict(self.command,dois=[DOI,'10.1234/second'],_contact_missing=True)
+        ids=self.q.submit(command,None,Mock(side_effect=AssertionError('unexpected balance query')))
+        self.q.tick()
+        for ident in ids:
+            task=self.q.store.get(ident)
+            self.assertEqual((task['state'],task['attachment_key'],task['reused_pdf']),('complete','ATTACH01',True))
+        self.assertFalse(list((self.root/'library-staging').glob('*')))
+        self.q.lookup.assert_not_called()
+
+    def test_missing_item_is_pinned_and_new_attachment_wins_before_paid_request(self):
+        self.bridge.inspect_doi=Mock(return_value=self.record(False))
+        self.bridge.items[DOI]='ITEMKEY1'
+        ident,=self.submit()
+        task=self.q.store.get(ident)
+        self.assertEqual(task['item_key'],'ITEMKEY1')
+        task.update(state='free_miss');self.q.store.save(task)
+        self.bridge.inspect_doi.return_value=self.record()
+        site=Mock()
+        self.q._site_step(task,site,'owner1',threading.Event())
+        site.call.assert_not_called()
+        self.assertEqual(self.q.store.get(ident)['state'],'complete')
+        self.bridge.inspect_doi.assert_called_with(DOI,'ITEMKEY1')
+
+    def test_mid_download_local_hit_avoids_a_second_attachment(self):
+        self.bridge.inspect_doi=Mock(return_value=self.record(False))
+        ident,=self.submit()
+        self.bridge.inspect_doi.return_value=self.record()
+        self.bridge.attach=Mock(side_effect=AssertionError('duplicate attachment'))
+        self.q._deliver(self.q.store.get(ident),{})
+        self.assertEqual(self.q.store.get(ident)['attachment_key'],'ATTACH01')
+        self.bridge.attach.assert_not_called()
+
+    def test_background_download_to_original_then_resubmit_from_an_empty_queue(self):
+        managed=self.root/'storage'/'FILEKEY1'/'paper.pdf'
+        managed.parent.mkdir(parents=True)
+        downloads=self.root/'Downloads'
+        downloads.mkdir()
+        self.bridge.items[DOI]='ITEMKEY1'
+        def inspect(doi, item_key=None):
+            self.assertEqual(doi,DOI)
+            self.assertIn(item_key,(None,'ITEMKEY1'))
+            record=self.record(False)
+            if managed.exists():
+                proof=lt.validate_pdf(managed,META)
+                record['attachment']=dict(path=str(managed),pages=proof['pages'],sha256=proof['sha256'],
+                                           zotero_attachment='FILEKEY1')
+            return record
+        def lookup(cache,doi,stop):
+            self.assertTrue(cache.is_relative_to(self.root/'library-staging'))
+            pdf=cache/'provided.pdf'
+            make_pdf(pdf,doi)
+            return dict(pdf=str(pdf),metadata=META)
+        def attach(file,meta,collection,item_key):
+            self.assertEqual((item_key,collection),('ITEMKEY1','TESTKEY1'))
+            managed.write_bytes(file.read_bytes())
+            return inspect(DOI,item_key)['attachment']
+        self.bridge.inspect_doi=inspect
+        self.bridge.attach=Mock(side_effect=attach)
+        self.q.lookup=Mock(side_effect=lookup)
+        self.submit(enable_request=False)
+        self.tick()
+        for future,_ in self.q.futures.values(): future.result(timeout=3)
+        self.tick()
+        first=self.job()
+        self.assertEqual((first['state'],first['item_key'],first['attachment_key']),('complete','ITEMKEY1','FILEKEY1'))
+        self.assertFalse(list(self.q.stage(first).rglob('*.pdf')))
+        self.assertEqual(lt.validate_pdf(managed,META)['sha256'],first['source_sha256'])
+        repeat=lt.LibraryTasks(self.root/'repeat',lambda *a,**kw:None,bridge=self.bridge)
+        try:
+            repeat.lookup=Mock(side_effect=AssertionError('re-downloaded'))
+            ident,=repeat.submit(self.command,None)
+            repeat.tick()
+            second=repeat.store.get(ident)
+            self.assertEqual((second['state'],second['reused_pdf'],second['path']),('complete',True,str(managed)))
+            repeat.lookup.assert_not_called()
+        finally:
+            repeat.close()
+        self.q.lookup.assert_called_once()
+        self.bridge.attach.assert_called_once()
+        self.assertEqual(self.site.calls,[])
+        self.assertEqual(list(downloads.iterdir()),[])
+
+    def test_ambiguous_record_does_not_block_missing_member_of_batch(self):
+        self.bridge.inspect_doi=Mock(side_effect=[pd.DownloadError('zotero_pdf_needs_review'),None])
+        ids=self.q.submit(dict(self.command,dois=[DOI,'10.1234/second']),'owner1',None)
+        self.assertEqual([self.q.store.get(i)['state'] for i in ids],['review','queued'])
+        self.assertEqual(self.q.store.get(ids[1])['batch_size'],1)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

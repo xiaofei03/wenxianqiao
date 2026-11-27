@@ -292,7 +292,8 @@ class DesktopWorker:
         return settings
 
     def submit_library(self, command):
-        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL','')):
+        contact_missing = not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL',''))
+        if contact_missing and command.get('destination_mode') != 'zotero':
             raise personal_download.DownloadError('contact_email_required')
         from request_inputs import prepare_inputs
         # Resolve only public GET inputs; no paid POST/import takes place here.
@@ -301,13 +302,13 @@ class DesktopWorker:
         dois = prepared['dois']
         if not dois:
             return dict(task_ids=[], rejected_inputs=prepared['rejected_inputs'])
-        balance = None
-        if command.get('enable_request', True) and len(dois) > 1:
+        def balance():
             if not self.site:
                 raise personal_download.DownloadError('request_login_required')
             from account_points import balance as read_balance
-            balance = read_balance(self.site.call('/assist/create'))
-        values = dict(command, dois=dois, _resolved_input_pdfs=prepared['input_pdfs'])
+            return read_balance(self.site.call('/assist/create'))
+        values = dict(command, dois=dois, _resolved_input_pdfs=prepared['input_pdfs'],
+                      _contact_missing=contact_missing)
         ids = self.library_engine().submit(values, self.owner, balance)
         return dict(task_ids=ids, rejected_inputs=prepared['rejected_inputs'])
 
@@ -914,7 +915,9 @@ class DesktopWorker:
             if not self.invitation_check():
                 self.invitation_status()
                 raise bot.Halt(self.invitation.last_error)
-        if action in ('start', 'personal_download') and command.get('require_contact_email') is True:
+        needs_email = command.get('require_contact_email') is True
+        if needs_email and (action == 'start' or
+                            action == 'personal_download' and command.get('destination_mode') != 'zotero'):
             if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL', '')):
                 raise bot.Halt('contact_email_required')
         if action == 'login':
@@ -950,6 +953,8 @@ class DesktopWorker:
                 stop = self.request_stop if self.request_scope else self.requested_stop
                 progress = lambda phase, **facts: self.emit('download_progress', phase=phase, **facts)
                 def acquire(folder):
+                    if needs_email and mode == 'zotero' and not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', os.environ.get('SCANSCI_EMAIL', '')):
+                        raise personal_download.DownloadError('contact_email_required')
                     if command.get('enable_request') is True:
                         return request_download.download(self.root, command.get('doi'), str(folder),
                             stop, self.site, self.owner, command, progress=progress)

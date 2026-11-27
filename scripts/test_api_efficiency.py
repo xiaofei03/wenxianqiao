@@ -37,6 +37,15 @@ class CandidateReuseTests(unittest.TestCase):
         self.assertEqual(len(found),1)
         self.assertEqual(events[0]['status'],'candidate_cache_hit')
 
+    def test_content_candidate_requires_open_access_and_exact_official_work_url(self):
+        from candidate_cache import openalex_candidates
+        official='https://content.openalex.org/works/W123.pdf'
+        record=dict(id='https://openalex.org/W123',open_access={'is_oa':True},
+                    has_content={'pdf':True},content_urls={'pdf':official},locations=[])
+        self.assertEqual(openalex_candidates(record),[dict(source='openalex_content',url=official,version='unknown')])
+        self.assertEqual(openalex_candidates(dict(record,open_access={'is_oa':False})),[])
+        self.assertEqual(openalex_candidates(dict(record,content_urls={'pdf':'https://example.org/wrong'})),[])
+
     def test_pmc_landing_keeps_official_repository_discovery(self):
         self.record['locations']=[dict(is_oa=True,landing_page_url='https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/')]
         self.seed()
