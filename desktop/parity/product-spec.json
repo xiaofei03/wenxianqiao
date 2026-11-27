@@ -77,7 +77,7 @@
     "fast_download": true,
     "auto_reward": true,
     "ai_enabled": true,
-    "destination": "local",
+    "destination": "zotero",
     "retry_minutes": 5,
     "balance_idle_seconds": 60,
     "balance_busy_seconds": 120,

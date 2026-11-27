@@ -374,7 +374,7 @@ final class AppModel: ObservableObject {
     @Published var downloadDirectory = FileManager.default.urls(for:.downloadsDirectory,in:.userDomainMask)[0].path
     @Published var downloadPath = ""
     @Published var downloadTitle = ""
-    @Published var destinationMode = "local"
+    @Published var destinationMode = ProductContract.defaults["destination"] as! String
     @Published var zoteroTargets: [[String:String]] = []
     @Published var zoteroTarget = ""
     @Published var zoteroStatus = "请打开 Zotero 后连接"
@@ -991,7 +991,7 @@ final class AppModel: ObservableObject {
         return true
     }
     func download() {
-        guard requireEmail() else { return }
+        guard destinationMode == "zotero" || requireEmail() else { return }
         guard canDownload else { return }
         downloadPath=""; downloadTitle=""; zoteroResult=""; zoteroRecoveryPath=""; message=""; downloadPhase="正在准备检索…"; state="downloading"
         send(["action":"personal_download","doi":downloadDOI,"destination":downloadDirectory,"require_contact_email":true,
@@ -1014,7 +1014,7 @@ final class AppModel: ObservableObject {
         }
     }
     func requestDownload(from source: AppModel) {
-        guard requireEmail() else { return }
+        guard source.destinationMode == "zotero" || requireEmail() else { return }
         guard (!busy || ["running","recovering"].contains(state)), loggedIn, let reward=Int(source.requestReward),
               let cap=Int(source.requestCap), let wait=Double(source.requestWait) else { return }
         source.downloadPath=""; source.downloadTitle=""; source.zoteroResult=""; source.zoteroRecoveryPath=""; source.requestID=""; source.requestReserved=0
@@ -1024,7 +1024,7 @@ final class AppModel: ObservableObject {
               "enable_request":true,"reward":reward,"point_cap":cap,"wait_minutes":wait,"fast":source.requestFast,"auto_reward":source.requestAutoReward,"require_contact_email":true])
     }
     func submitLibrary(from source:AppModel) {
-        guard requireEmail(), let reward=Int(source.requestReward), let cap=Int(source.requestCap),
+        guard (source.destinationMode == "zotero" || requireEmail()), let reward=Int(source.requestReward), let cap=Int(source.requestCap),
               let total=Int(source.batchCap), let wait=Double(source.requestWait) else { return }
         source.librarySubmitting=true; source.message=""; source.zoteroFallbackAvailable=false
         send(["action":"library_submit","dois":source.downloadDOI,"destination":source.downloadDirectory,
@@ -1822,7 +1822,7 @@ struct PersonalDownloadView: View {
     }
     var canBegin: Bool { model.canDownload && !model.librarySubmitting && (1...30).contains(model.doiCount) && requestValid &&
         (model.doiCount == 1 || (Int(model.batchCap).map { (10...10000).contains($0) } ?? false)) &&
-        (!model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) &&
+        (model.destinationMode == "zotero" || !model.enableRequest || (accountModel.loggedIn && (!accountModel.busy || ["running","recovering"].contains(accountModel.state)) &&
          (model.doiCount == 1 || (accountModel.currentPoints ?? 0) > 1000))) }
     func begin() { if canBegin { accountModel.submitLibrary(from:model) } }
     var body: some View {
@@ -1885,8 +1885,8 @@ struct PersonalDownloadView: View {
                         .help("按显示的目标与预算检索；缺少全文时按本次授权求助，核验后保存并确认对应原帖。")
                 }
             }
-            if model.enableRequest && !accountModel.loggedIn { Text("请先登录科研通，或关闭科研通求助。").font(.caption).foregroundStyle(.red) }
-            if model.enableRequest && model.doiCount > 1 && (accountModel.currentPoints ?? 0) <= 1000 {
+            if model.destinationMode == "local" && model.enableRequest && !accountModel.loggedIn { Text("请先登录科研通，或关闭科研通求助。").font(.caption).foregroundStyle(.red) }
+            if model.destinationMode == "local" && model.enableRequest && model.doiCount > 1 && (accountModel.currentPoints ?? 0) <= 1000 {
                 Text("批量科研通求助需现有积分大于1000；免费检索不受此限制。").font(.caption).foregroundStyle(.red)
             }
             if !requestValid { Text("请展开求助设置，检查悬赏、预算上限与等待时间。").font(.caption).foregroundStyle(.red) }
@@ -1971,6 +1971,7 @@ struct PersonalDownloadView: View {
                         .accessibilityValue(model.destinationMode == "zotero" ? "已选择" : "未选择")
                 }.frame(width:300).disabled(active.busy || model.zoteroConnecting)
                     .accessibilityIdentifier("destination-mode")
+                    .onAppear { if model.destinationMode == "zotero" && model.zoteroTargets.isEmpty { model.connectZotero() } }
                     .onChange(of:model.destinationMode) { _, mode in if mode == "zotero" { model.connectZotero() } }
                 if model.destinationMode == "local" {
                 HStack {
@@ -2728,6 +2729,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["checkin_receipt_visible"] = model.checkinMessage.contains("10")
             checks["personal_engine_isolated"] = personalModel.state == "signed_out" && personalModel.dataRoot != model.dataRoot
             personalModel.downloadDOI="10.1234/example"
+            checks["zotero_destination_default"] = personalModel.destinationMode == "zotero"
+            personalModel.destinationMode="local"
             checks["personal_download_without_login"] = personalModel.canDownload && !personalModel.loggedIn
             checks["missing_email_blocks_start"] = !personalModel.requireEmail() && personalModel.showSettings
             personalModel.showSettings=false
@@ -2738,7 +2741,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["personal_during_help"] = personalModel.canDownload
             checks["request_default_on"] = personalModel.enableRequest
             checks["automatic_reward_default_on"] = personalModel.requestAutoReward
-            checks["local_destination_default"] = personalModel.destinationMode == "local"
             personalModel.destinationMode="zotero"
             checks["zotero_requires_collection"] = !personalModel.canDownload
             personalModel.receive(["type":"zotero_targets","version":"9.0.6","targets":[["id":"C99","key":"TESTKEY1","name":"测试 / 子分类"]]])

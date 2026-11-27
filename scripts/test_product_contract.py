@@ -10,6 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class ContractTests(unittest.TestCase):
     def test_confirmed_authority_defaults(self):
+        self.assertEqual(DEFAULTS['destination'],'zotero')
         self.assertEqual(DEFAULTS['batch_cap'],200)
         self.assertEqual(DEFAULTS['per_paper_cap'],120)
         self.assertTrue(DEFAULTS['auto_checkin'])

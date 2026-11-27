@@ -734,6 +734,7 @@ class Window(QMainWindow):
         self.destination_mode = QComboBox(self)
         self.destination_mode.addItem('保存到本地','local')
         self.destination_mode.addItem('导入 Zotero','zotero')
+        self.destination_mode.setCurrentIndex(self.destination_mode.findData(DEFAULTS['destination']))
         self.destination_mode.currentIndexChanged.connect(self.target_changed)
         # Keep a single selection model; both visible segments drive it.
         self.destination_mode.hide()
@@ -745,7 +746,7 @@ class Window(QMainWindow):
             segment.setCheckable(True)
             self.destination_group.addButton(segment,index)
             self.destination_buttons.append(segment)
-        self.destination_buttons[0].setChecked(True)
+        self.destination_buttons[self.destination_mode.currentIndex()].setChecked(True)
         destination_segments = row(*self.destination_buttons)
         destination_segments.setFixedWidth(300)
         destination_segments.layout().setSpacing(4)
@@ -753,13 +754,14 @@ class Window(QMainWindow):
         self.destination = QLineEdit(str(Path.home()/'Downloads'))
         self.folder_button = button('选择文件夹',self.choose_folder)
         self.local_target = row(self.destination,self.folder_button)
+        self.local_target.setVisible(self.destination_mode.currentData() == 'local')
         target_box.addWidget(self.local_target)
         self.collections = QComboBox()
         self.collections.setMinimumContentsLength(12)
         self.collections.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.refresh_button = button('刷新分类',lambda:self.send({'action':'library_zotero_probe'}))
         self.zotero_target = row(self.collections,self.refresh_button)
-        self.zotero_target.hide()
+        self.zotero_target.setVisible(self.destination_mode.currentData() == 'zotero')
         target_box.addWidget(self.zotero_target)
         self.zotero_local_fallback = button(LABELS['local_fallback_action'],self.choose_local_download_fallback)
         self.zotero_local_fallback.setObjectName('zotero-local-fallback')
@@ -1283,6 +1285,8 @@ class Window(QMainWindow):
                 self.header_animation.setEndValue(1)
                 self.header_animation.start()
         if index == 1:
+            if self.destination_mode.currentData() == 'zotero' and not self.collections.count():
+                self.send({'action':'library_zotero_probe'})
             self.filter_changed()
 
     def toggle_sidebar(self):
@@ -1439,7 +1443,7 @@ class Window(QMainWindow):
         self.destination.setFocus()
 
     def submit(self):
-        if not self.configured:
+        if not self.configured and self.destination_mode.currentData() != 'zotero':
             self.notice('contact_email_required')
             return
         if self.reward.value() > self.paper_cap.value():

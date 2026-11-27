@@ -512,8 +512,8 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.window.send.call_args.args[0],dict(action='library_view',filter='missing_pdf',page=0))
 
     def test_explicit_zotero_selection(self):
-        self.window.configured = True
-        self.window.destination_mode.setCurrentIndex(1)
+        self.window.configured = False
+        self.assertEqual(self.window.destination_mode.currentData(),'zotero')
         self.window.handle_event(dict(type='zotero_targets',targets=[dict(key='ABCD1234',name='测试分类')],version='9'))
         self.assertIsNone(self.window.collections.currentData())
         self.window.send.reset_mock()
