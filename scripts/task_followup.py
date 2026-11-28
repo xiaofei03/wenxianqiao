@@ -24,8 +24,8 @@ from product_contract import DEFAULTS
 RECONCILE_SECONDS = DEFAULTS['reconcile_interval_seconds']
 UNCERTAIN_REASONS = {'request_post_uncertain', 'request_token_uncertain',
     'request_acceptance_uncertain', 'posting_uncertain', 'request_history_incomplete'}
-HUMAN_REASONS = {'browser_verification_required', 'verification_required',
-    'request_browser_download_required', 'zotero_extension_required',
+HUMAN_REASONS = {'browser_verification_required', 'verification_required','request_existing_post_missing',
+    'request_browser_download_required', 'request_official_browser_unavailable','request_official_login_required','zotero_extension_required',
     'zotero_metadata_extension_update', 'request_identity_mismatch',
     'request_duplicate_review', 'request_external_cost_unknown',
     'request_acceptance_file_changed', 'request_budget_exceeded',

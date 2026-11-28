@@ -118,7 +118,7 @@ def build(output, compiler=None):
     shutil.copy2(ROOT/'desktop/windows/README.md',app/'README.md')
     licenses = app/'Licenses'
     licenses.mkdir()
-    for name in ('PySide6','PySide6_Essentials','PySide6_Addons','shiboken6','pypdf','pywin32','pyinstaller'):
+    for name in ('PySide6','PySide6_Essentials','PySide6_Addons','shiboken6','pypdf','pywin32','pyinstaller','playwright','greenlet','pyee'):
         distribution = importlib.metadata.distribution(name)
         for member in distribution.files or []:
             if any(part.lower().startswith(('license','copying')) for part in member.parts) and distribution.locate_file(member).is_file():

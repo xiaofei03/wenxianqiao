@@ -480,6 +480,10 @@ def safe_host(url, allowed):
 
 
 class Site:
+    def receive_official_pdf(self, path, target, stop, free_fast=False):
+        from official_pdf import receive
+        receive(self.jar,path,target,stop,free_fast)
+
     def __init__(self, interval=3):
         self.jar = http.cookiejar.CookieJar()  # memory only; never browser cookie export
         self.opener = request.build_opener(NoRedirect(), request.HTTPCookieProcessor(self.jar))

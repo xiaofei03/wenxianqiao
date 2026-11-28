@@ -485,9 +485,29 @@ class Requests:
         file_id = ids[0]
         html = self.site.call(path)
         if browser_only_download_page(html):
-            # Do not request a potentially paid token for a contract that now
-            # explicitly requires the official browser download path.
-            raise pd.DownloadError('request_browser_download_required')
+            if not (settings.get('receipt_only') or settings.get('official_delivery')) or not hasattr(self.site,'receive_official_pdf'):
+                raise pd.DownloadError('request_browser_download_required')
+            old=job['files'].get(file_id,{})
+            if old.get('token_uncertain'):
+                raise pd.DownloadError('request_token_uncertain')
+            free_fast=False
+            if ((settings['fast'] or settings.get('receipt_only')) and known_fast_download_price(html)
+                    and re.search(r'用户积分(?:≥|>=)500,免积分',download_page_text(html))):
+                from account_points import balance
+                try:
+                    free_fast=balance(self.site.call('/assist/create'))>=500
+                except ValueError:
+                    pass
+            self.check_stop()
+            target=Path(cache)/('ablesci-'+file_id+'.pdf')
+            if not recoverable_size_mismatch(target,meta):
+                self.site.receive_official_pdf(path,target,self.stop,free_fast)
+            if validate_pdf(target,meta)['status'] not in ('verified','probably_correct'):
+                raise pd.DownloadError('download_identity_failed')
+            old.update(token_uncertain=False,official_browser=True)
+            job['files'][file_id]=old
+            self.save(job)
+            return dict(pdf=str(target),metadata=meta,source='ablesci',version='unknown')
         config = config_from_page(html, file_id)
         channel = 'highspeed' if settings['fast'] else 'normal'
         old = job['files'].get(file_id, {})

@@ -38,6 +38,50 @@ class FollowupTests(unittest.TestCase):
             self.q.file_index.thread.join(timeout=1)
         self.fail('bounded fixture scan did not finish')
 
+    def test_resubmitted_free_miss_can_receive_its_answer_without_reposting(self):
+        ident,=self.submit(enable_request=False)
+        original=self.job()
+        original.update(metadata=META,state='review',reason='no_verified_pdf')
+        self.q.store.save(original)
+        repeated,=self.submit(request_id='REQ123')
+        self.assertEqual(ident,repeated)
+        self.site.html=detail(files=True)+'悬赏 10 积分'
+        self.observe(self.job())
+        linked=self.job()
+        self.assertEqual((linked['request_id'],linked['state']),('REQ123','waiting'))
+        self.assertFalse(linked['paid'])
+        self.assertTrue(linked['prior_external_download_unknown'])
+        self.assertFalse(linked.get('external_cost_unknown'))
+        self.assertFalse(linked['auto_accept'])
+        self.site.receive_official_pdf=lambda path,target,stop,free_fast:make_pdf(target)
+        site_call=self.site.call
+        self.site.call=lambda path,fields=None: ('所有文件均已加密，必须通过科研通官网下载'
+            if path.startswith('/assist/download?') else site_call(path,fields))
+        self.q._site_step(linked,self.site,'owner1',threading.Event())
+        self.assertEqual((self.job()['state'],self.job()['source_file_id']),('complete','FILE12'))
+        self.assertFalse(self.q.needs_acceptance(self.job()))
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_own_positive_match_is_required_before_a_known_post_is_bound(self):
+        self.submit(enable_request=False,request_id='REQ123')
+        t=self.job();t['metadata']=META;self.q.store.save(t)
+        for page in (detail(owner='someone_else'),detail(doi='10.1234/other')):
+            self.site.html=page
+            with self.assertRaisesRegex(pd.DownloadError,'request_identity_mismatch'):
+                self.observe(t)
+            self.assertFalse(self.job().get('request_id'))
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def test_automatic_recovery_checks_history_but_cannot_post_when_absent(self):
+        self.submit(enable_request=False)
+        t=self.job();t.update(metadata=META,state='review',reason='no_verified_pdf');self.q.store.save(t)
+        self.submit()
+        self.q.request_index.reset('owner1',self.clock)
+        self.q.request_index.complete=True
+        self.observe(self.job())
+        self.assertEqual(self.job()['pending_action'],'request_existing_post_missing')
+        self.assertFalse(any(fields for _,fields in self.site.calls))
+
     def test_legacy_observes_before_enabling_original_authorization(self):
         task=self.seed('review');task.pop('authorization_version')
         task.update(reason='request_form_changed:csrf',request_id='REQ123')

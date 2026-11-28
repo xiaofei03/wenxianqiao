@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 64
+    "build": 65
   },
   "invitation": {
     "required": true,
@@ -338,6 +338,9 @@
     "login_or_verification_required": "登录未通过；如需验证码，请在网站手动完成。",
     "worker_busy": "任务正在处理，请到安全节点后再试。",
     "request_login_required": "请先登录科研通。",
+    "request_existing_post_missing": "尚未找到当前账号下与该 DOI 对应的原求助帖。可提供原帖编号后重新领取。",
+    "request_official_browser_unavailable": "官网取件需要已安装的 Microsoft Edge 或 Google Chrome。",
+    "request_official_login_required": "官网下载页要求重新登录。请在文献桥恢复科研通登录后重试。",
     "request_budget_exceeded": "本篇预算不足，未追加付费。",
     "crossref_has_no_license_records": "未查到许可记录，不代表没有许可。",
     "no_explicit_vor_license": "许可未明确适用于正式发表版本。",

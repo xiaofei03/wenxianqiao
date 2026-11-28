@@ -380,7 +380,7 @@ class LibraryTasks:
         request_html=None
         requests=None
         try:
-            if task.get('paid') or task.get('request_id'):
+            if task.get('paid') or task.get('request_id') or task.get('receive_existing_only'):
                 if not site or owner!=task['account']:
                     raise pd.DownloadError('request_login_required')
                 requests=rd.Requests(self.root/'accounts'/owner/'personal-requests',site,owner,stop)
@@ -398,6 +398,10 @@ class LibraryTasks:
                 ident=task.get('request_id') or journal.get('request_id')
                 if task.get('request_id') and journal.get('request_id') not in (None,'',task['request_id']):
                     raise pd.DownloadError('request_identity_mismatch')
+                hint=task.get('existing_post_hint')
+                if hint and ident and hint!=ident:
+                    raise pd.DownloadError('request_identity_mismatch')
+                ident=ident or hint
                 if ident:
                     request_html=site.call('/assist/detail?id='+ident)
                     request=observed_request(request_html,ident,owner,task['doi'])
@@ -427,6 +431,14 @@ class LibraryTasks:
                                 site_badge=request['site_badge'],closure_verified=request['site_status'] in ('closed','finished'))
                     # DOI and authenticated owner establish the original post;
                     # titles can change between preprint and publication.
+                    if (task.get('receive_existing_only') and not journal.get('request_id')
+                            and not journal.get('state') and not journal.get('files') and not journal.get('reserved')):
+                        # The post predates this zero-cost pickup. Its independently
+                        # observed reward does not belong to the application's batch.
+                        journal.update(request_id=ident,state='waiting',external_reward=request.get('reward'),
+                                       existing_post_pickup=True)
+                        requests.save(journal)
+                        task['prior_external_download_unknown']=bool(request['download_links'])
                     if not journal.get('request_id'):
                         reward=request.get('reward')
                         if reward is None and journal.get('state')=='posting_uncertain':
@@ -501,7 +513,8 @@ class LibraryTasks:
                 else:
                     task.update(pending_action='confirm_request',acceptance='review',
                                 acceptance_reason='request_acceptance_file_changed')
-        elif request and request['site_status'] in ('closed','finished'):
+        elif request and request['site_status'] in ('closed','finished') and not (
+                task.get('receive_existing_only') and request['download_links']):
             if task['state']!='complete':task.update(state='closed',reason='request_closed_without_pdf')
         elif task.get('external_cost_unknown'):
             task['pending_action']='request_external_cost_unknown'
@@ -519,6 +532,8 @@ class LibraryTasks:
             elif request:
                 task.update(state='waiting',reason='', next_check=now,
                             wait_until=task.get('wait_until',task['created']+task['settings']['seconds']))
+            elif task.get('receive_existing_only'):
+                task.update(pending_action='request_existing_post_missing',reason='request_existing_post_missing')
             elif task.get('paid') and isinstance(task.get('settings'),dict):
                 task.update(state='queued',reason='',next_check=now)
             elif task.get('paid') is False:
@@ -568,7 +583,8 @@ class LibraryTasks:
              and (t['id'] in self.reconcile_requests or t.get('reconcile_next_check',0)<=self.clock())
              and (self.category(t)=='review' or policy.get('observation_pending') or t['id'] in self.reconcile_requests)]
         # One shared history traversal for all managed DOIs, never one crawl per task.
-        unbound=[t for t in due if t.get('paid') and not t.get('request_id')]
+        unbound=[t for t in due if (t.get('paid') or t.get('receive_existing_only'))
+                 and not t.get('request_id') and not t.get('existing_post_hint')]
         if unbound and site and owner:
             index=self.request_index
             if index.owner!=owner or ((index.complete or index.error) and self.clock()-index.started>=RECONCILE_SECONDS):
@@ -841,6 +857,10 @@ class LibraryTasks:
     def submit(self, command, owner, balance=None):
         dois = parse_dois(command.get('dois', command.get('doi', '')))
         paid = command.get('enable_request', True) is True
+        hint = command.get('request_id')
+        if hint is not None and (not isinstance(hint, str) or not re.fullmatch(r'[A-Za-z0-9]{4,20}',hint)
+                                 or len(dois)!=1 or not owner):
+            raise pd.DownloadError('request_identity_mismatch')
         settings = rd.options(command)
         total = command.get('batch_cap', settings['cap'])
         if type(total) is not int or not 10 <= total <= 10000:
@@ -864,6 +884,8 @@ class LibraryTasks:
         # Reject conflicting destinations for active/recovered records. Never silently move an existing job.
         for doi in dois:
             old = existing.get(doi)
+            if hint and old and old.get('request_id') not in (None,'',hint):
+                raise pd.DownloadError('request_identity_mismatch')
             if old and (old['mode'] != mode
                         or (mode == 'zotero' and old.get('collection') != collection)
                         or (mode == 'local' and old['destination'] != str(folder.resolve()))):
@@ -893,6 +915,18 @@ class LibraryTasks:
         for doi in dois:
             old = existing.get(doi)
             if old:
+                if (owner and (hint or paid and old.get('paid') is False) and old['state'] in ('review','queued','retrieving','free_miss')
+                        and not old.get('archived_at') and not old.get('external_cost_unknown') and not self.critical(old)):
+                    old.update(receive_existing_only=True, auto_accept=False,
+                               reconcile_next_check=self.clock(),check_status='queued')
+                    if hint:
+                        old['existing_post_hint']=hint
+                    self.store.save(old)
+                    if old['state'] in ('queued','free_miss'):
+                        old['state']='review'
+                        self.store.save(old)
+                    if old['state']!='retrieving':
+                        self.reconcile_requests[old['id']]=False
                 # Re-submission cannot reset a spent budget, terminal uncertainty or receipt.
                 if (mode == 'zotero' and old['state'] in ('review','complete')
                         and not old.get('archived_at') and self._may_execute(old)):
@@ -906,7 +940,7 @@ class LibraryTasks:
                         account=account, doi=doi, mode=mode, collection=collection,
                         destination=str(folder.resolve()) if mode == 'local' else '', binding=binding,
                         paid=paid, settings=settings, state='queued', created=now, next_check=now,
-                        reserved=0, failures=0,authorization_version=RELEASE['engine_version'])
+                        reserved=0, failures=0,official_delivery=True,authorization_version=RELEASE['engine_version'])
             source = command.get('_resolved_input_pdfs', {}).get(doi)
             if source:
                 path = Path(source['pdf']).resolve()
@@ -914,6 +948,10 @@ class LibraryTasks:
                     raise pd.DownloadError('download_identity_failed')
                 task.update(input_pdf=str(path), metadata=compact_meta(source['metadata'],doi))
             self.store.save(task)
+            if hint:
+                task.update(existing_post_hint=hint,receive_existing_only=True,paid=False,auto_accept=False,state='review')
+                self.store.save(task)
+                self.reconcile_requests[task['id']]=False
             if doi in local_review:
                 task.update(state='review', reason=local_review[doi], pending_action=local_review[doi])
                 self.store.save(task)
@@ -1156,7 +1194,10 @@ class LibraryTasks:
         task.pop('delivery_missing',None)
         task.update(check_status='checked',check_completed_at=self.clock(),check_result_reason='')
         if task.get('request_id'):
-            task.update(acceptance='pending', acceptance_next_check=self.clock())
+            if task.get('receive_existing_only'):
+                task.update(acceptance='manual',auto_accept=False)
+            else:
+                task.update(acceptance='pending', acceptance_next_check=self.clock())
         self.store.save(task)  # Commit destination receipt BEFORE removing staging.
         self.emit('library_check_result',scope='request',task=self._presentation(task))
         self._cleanup(task)
@@ -1172,15 +1213,19 @@ class LibraryTasks:
 
     def _settings(self, task, requests):
         # Sum the authoritative request ledger, including writes whose replies were lost.
+        if task.get('receive_existing_only'):
+            return dict(task['settings'], fast=False, cap=0, receipt_only=True)
         if any(r.get('external_cost_unknown') for r in self.store.rows(task['account'])):
             raise pd.DownloadError('request_external_cost_unknown')
         other = sum(requests.load(r['doi'])['reserved'] for r in self.store.rows(task['account'])
                     if r['batch'] == task['batch'] and r['id'] != task['id'])
-        settings = dict(task['settings'], batch=task['batch_size'] > 1)
+        settings = dict(task['settings'], batch=task['batch_size'] > 1,official_delivery=task.get('official_delivery',False))
         settings['cap'] = min(settings['cap'], task['batch_cap'] - other)
         return settings
 
     def _site_step(self, task, site, owner, stop):
+        if task.get('receive_existing_only') and (task['state'] not in ('waiting','awaiting_pdf') or not task.get('request_id')):
+            raise pd.DownloadError('request_existing_post_missing')
         if task.get('free_recovery_only'):
             self._free_recovery_wait(task)
             return
@@ -1275,7 +1320,10 @@ class LibraryTasks:
                   stage=task['failure_stage'], reason=task['reason'],
                   has_request=bool(task.get('request_id')), has_pdf=bool(task.get('pdf')))
         task['failures'] += 1
-        if reason == 'request_closed_without_pdf':
+        if (reason in ('browser_verification_required','request_official_login_required','request_official_browser_unavailable')
+                and (task.get('receive_existing_only') or task.get('official_delivery'))):
+            task.update(automation_paused=True,state='review',pending_action=reason,check_status='needs_action')
+        elif reason == 'request_closed_without_pdf':
             task['state'] = 'closed'
         elif reason == 'download_cancelled':
             task['state'] = 'cancelled'
@@ -1320,6 +1368,10 @@ class LibraryTasks:
                     else:
                         task.update(state='importing',pdf=outcome['result']['pdf'])
                         self.store.save(task)
+                elif task.get('receive_existing_only'):
+                    task.update(state='review',reconcile_next_check=self.clock())
+                    self.reconcile_requests[ident]=False
+                    self.store.save(task)
                 elif task.get('free_recovery_only'):
                     self._free_recovery_wait(task)
                 elif task['paid']:

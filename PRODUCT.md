@@ -160,6 +160,14 @@ helping are serialized; free-only downloads retain their independent worker.
 Expose polling, retained original requests, point reservations and stop controls.
 Never label a local fixture test as verified live paid-request completion.
 
+Resubmitting a free-only miss with assistance enabled checks the signed-in user's
+existing posts for that DOI. A single-DOI MCP submission can specify the original
+`request_id`. The engine checks the post's owner and DOI before binding it to the
+task. This recovery can receive an existing answer without posting again or
+accepting the file on the website. For files requiring the official download page,
+the app uses installed Edge or Chrome in a temporary background context and stages
+the result privately. An authentication challenge pauses collection.
+
 Version 0.2.2 accepts up to thirty DOI inputs (an app queue limit, NOT a verified
 AbleSci native batch-post limit), two free lookup
 slots, serialized website steps at helping safe checkpoints, metadata-first Zotero

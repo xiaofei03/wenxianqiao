@@ -5,6 +5,7 @@ The desktop UI owns the session authorization. MCP cannot enable itself or raise
 """
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import socketserver
@@ -27,6 +28,7 @@ TOOLS = [
          inputSchema=schema(dict(view=dict(type='string',enum=['current','history','all'])))),
     dict(name='submit_dois', description='Queue 1–30 DOIs to a chosen destination (app queue limit, not website bulk posting). Set destination_mode=local with destination as an existing writable absolute folder, or destination_mode=zotero with collection as a Zotero collection key. Do not combine destination and collection. Legacy collection-only calls still select Zotero. Local saving does not need Zotero or its extension; Zotero saving requires its dedicated extension. Uses the current request-workbench reward, per-paper/batch caps, waiting, fast-download and minimum-reward options. Free lookup first. Optional budget arguments may only lower GUI settings. Omitted enable_request follows the GUI; false forces free-only. Caps apply to each submitted batch, not a lifetime allowance. Returns task IDs, not completed downloads. Batch paid requests require >1000 current points.',
          inputSchema=schema(dict(dois=dict(type='array', items=dict(type='string'), minItems=1, maxItems=30),
+            request_id=dict(type='string', description='Existing AbleSci post ID for one DOI. Validate its owner and DOI and receive the file from this post only.'),
             destination_mode=dict(type='string', enum=['local','zotero']),
             destination=dict(type='string', description='Existing writable absolute folder; local mode only.'),
             collection=dict(type='string', description='Zotero collection key; zotero mode only. Requires the dedicated extension.'),
@@ -99,6 +101,9 @@ def validate_tool(name, arguments):
             raise ValueError('invalid_arguments')
     if name == 'submit_dois':
         submission_destination(arguments)
+        if 'request_id' in arguments and (len(arguments['dois'])!=1 or
+                not re.fullmatch(r'[A-Za-z0-9]{4,20}',arguments['request_id'])):
+            raise ValueError('invalid_arguments')
 
 
 class LocalServer:

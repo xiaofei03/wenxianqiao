@@ -288,6 +288,8 @@ class DesktopWorker:
                     raise personal_download.DownloadError('request_settings_exceeded')
                 settings[key]=args[key]
         settings.update(dois=args['dois'], enable_request=paid, **destination)
+        if 'request_id' in args:
+            settings['request_id'] = args['request_id']
         request_download.options(settings)
         return settings
 

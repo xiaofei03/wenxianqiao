@@ -1,0 +1,97 @@
+"""Receive the site's normal browser download in a private, disposable context."""
+import asyncio
+import os
+from pathlib import Path
+import re
+import tempfile
+from urllib.parse import urlsplit
+
+from personal_download import DownloadError
+
+ORIGIN = 'https://www.ablesci.com'
+
+
+def session_cookies(jar):
+    # Only the application's active first-party session. Limit even domain cookies
+    # to the exact HTTPS host; never read the user's browser profile.
+    return [dict(name=c.name,value=c.value,domain='www.ablesci.com',path=c.path or '/',
+                 secure=True,httpOnly=c.has_nonstandard_attr('HttpOnly'))
+            for c in jar if c.domain.lstrip('.').lower() in ('ablesci.com','www.ablesci.com')
+            and not c.is_expired()]
+
+
+async def _receive(jar, path, target, stop, free_fast):
+    from playwright.async_api import async_playwright, Error
+    if not re.fullmatch(r'/assist/download\?id=[A-Za-z0-9]{4,20}',path):
+        raise DownloadError('request_download_schema_changed')
+    cookies = session_cookies(jar)
+    if not cookies:
+        raise DownloadError('request_login_required')
+    with tempfile.TemporaryDirectory(prefix='official-',dir=target.parent) as temp:
+        async with async_playwright() as service:
+            browser = None
+            for channel in ('msedge','chrome'):
+                try:
+                    browser = await service.chromium.launch(channel=channel,headless=True,chromium_sandbox=True,
+                        downloads_path=temp,timeout=10000)
+                    break
+                except Error:
+                    continue
+            if browser is None:
+                raise DownloadError('request_official_browser_unavailable')
+            try:
+                context = await browser.new_context(accept_downloads=True)
+                await context.add_cookies(cookies)
+                page = await context.new_page()
+                downloads = []
+                page.on('download', downloads.append)
+                response = await page.goto(ORIGIN+path,wait_until='domcontentloaded',timeout=20000)
+                if not response or response.status in (401,403,429):
+                    raise DownloadError('browser_verification_required')
+                started=asyncio.get_running_loop().time()
+                while not downloads:
+                    if stop.is_set():
+                        raise DownloadError('download_cancelled')
+                    elapsed=asyncio.get_running_loop().time()-started
+                    current=urlsplit(page.url)
+                    if current.path.startswith('/site/login'):
+                        raise DownloadError('request_official_login_required')
+                    if page.url!=ORIGIN+path:
+                        raise DownloadError('request_download_schema_changed')
+                    if (await page.locator('input[type=password]:visible').count() or
+                            await page.locator('iframe[src*="challenges.cloudflare.com"]:visible, .g-recaptcha:visible, .h-captcha:visible').count() or
+                            re.search(r'just a moment|安全验证|人机验证|verify you are human',await page.title(),re.I)):
+                        raise DownloadError('browser_verification_required')
+                    if elapsed>24 and free_fast:
+                        button=page.locator('#download-highspeed-direct')
+                        if await button.count()==1 and await button.is_visible() and await button.is_enabled():
+                            await button.click(timeout=3000)
+                            free_fast=False
+                    await asyncio.sleep(.4)
+                if len(downloads)!=1:
+                    raise DownloadError('request_multiple_files_review')
+                incoming=Path(temp)/'received.pdf'
+                await downloads[0].save_as(incoming)
+                if stop.is_set():
+                    raise DownloadError('download_cancelled')
+                if not 1000 <= incoming.stat().st_size <= 100*1024*1024:
+                    raise DownloadError('request_file_size_mismatch')
+                with incoming.open('rb') as src:
+                    if src.read(5)!=b'%PDF-':
+                        raise DownloadError('download_identity_failed')
+                os.replace(incoming,target)
+            finally:
+                await browser.close()
+
+
+def receive(jar, path, target, stop, free_fast=False):
+    try:
+        asyncio.run(asyncio.wait_for(_receive(jar,path,Path(target),stop,free_fast),100))
+    except DownloadError:
+        raise
+    except (TimeoutError, asyncio.TimeoutError):
+        raise DownloadError('request_transfer_timeout') from None
+    except ImportError:
+        raise DownloadError('request_official_browser_unavailable') from None
+    except Exception:
+        raise DownloadError('request_transfer_failed') from None
