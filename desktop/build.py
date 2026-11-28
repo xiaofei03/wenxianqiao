@@ -64,7 +64,7 @@ notices.mkdir()
 license_paths = json.loads(subprocess.check_output([python, '-c',
     'import importlib.metadata as m,json,sys;from pathlib import Path;'
     'out={name+"-"+Path(p).name:str(m.distribution(name).locate_file(p)) '
-    'for name in ("pypdf","pyinstaller","playwright","greenlet","pyee") for p in m.distribution(name).files if "/licenses/" in str(p) or (".dist-info/" in str(p) and Path(p).name.startswith("LICENSE"))};'
+    'for name in ("pypdf","pyinstaller","playwright","greenlet") for p in m.distribution(name).files if "/licenses/" in str(p) or (".dist-info/" in str(p) and Path(p).name.startswith("LICENSE"))};'
     'out["Python-LICENSE.txt"]=str(Path(sys.base_prefix)/("lib/python%d.%d/LICENSE.txt"%sys.version_info[:2]));'
     'print(json.dumps(out))'], text=True))
 for name, path in license_paths.items():
