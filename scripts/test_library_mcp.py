@@ -143,6 +143,7 @@ class MCPTests(unittest.TestCase):
             w.invitation_check=Mock(return_value=True); w.mcp_enabled=True; w.owner='owner'
             engine=Mock(); w.library_engine=Mock(return_value=engine)
             cases=[('cancel_task',{'task_id':'x'},'cancel',('x','owner')),
+                   ('retry_task',{'task_id':'x'},'retry',('x','owner')),
                    ('reconcile_tasks',{'task_ids':['x'],'observe_only':True},'reconcile',(['x'],'owner',True)),
                    ('archive_tasks',{'task_ids':['x']},'archive',(['x'],'owner')),
                    ('restore_tasks',{'task_ids':['x']},'restore',(['x'],'owner')),
@@ -219,7 +220,7 @@ class MCPTests(unittest.TestCase):
         tools=mcp.rpc(dict(jsonrpc='2.0',id=2,method='tools/list'),None)['result']['tools']
         self.assertEqual({tool['name'] for tool in tools},
                          {'status','list_tasks','list_collections','submit_dois','cancel_task',
-                          'reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'})
+                          'retry_task','reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'})
         self.assertFalse(next(t for t in tools if t['name']=='submit_dois')['annotations']['readOnlyHint'])
     def test_notifications_no_response(self):
         self.assertIsNone(mcp.rpc(dict(jsonrpc='2.0',method='notifications/initialized'),None))

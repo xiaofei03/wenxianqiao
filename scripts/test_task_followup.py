@@ -53,7 +53,7 @@ class FollowupTests(unittest.TestCase):
         self.assertTrue(linked['prior_external_download_unknown'])
         self.assertFalse(linked.get('external_cost_unknown'))
         self.assertFalse(linked['auto_accept'])
-        self.site.receive_official_pdf=lambda path,target,stop,free_fast:make_pdf(target)
+        self.site.receive_official_pdf=lambda path,target,stop,free_fast,**options:make_pdf(target)
         site_call=self.site.call
         self.site.call=lambda path,fields=None: ('所有文件均已加密，必须通过科研通官网下载'
             if path.startswith('/assist/download?') else site_call(path,fields))

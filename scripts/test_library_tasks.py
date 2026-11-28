@@ -620,6 +620,17 @@ class TasksTests(unittest.TestCase):
         self.q.tick(self.site,'owner1',stopped)
         self.assertEqual(self.job(),task)
 
+    def test_shutdown_during_live_pickup_preserves_waiting(self):
+        task=self.seed('waiting')
+        stopped=threading.Event()
+        def shutdown(*args):
+            stopped.set()
+            raise pd.DownloadError('download_cancelled')
+        with patch.object(self.q,'_site_step',side_effect=shutdown):
+            self.q.tick(self.site,'owner1',stopped)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(self.job()['state'],task['state'])
+
     def test_view_categories_preserve_import_and_acceptance_distinction(self):
         task=self.seed('complete')
         self.assertEqual(self.q.category(task),'complete')

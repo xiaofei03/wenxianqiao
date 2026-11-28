@@ -1433,7 +1433,8 @@ class LibraryTasks:
                 else:
                     continue
             except Exception as exc:
-                self._error(task, exc)
+                if not (stopped and stopped.is_set() and str(exc)=='download_cancelled'):
+                    self._error(task, exc)
             break
         self.snapshot(owner or 'local')
 

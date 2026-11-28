@@ -37,6 +37,8 @@ TOOLS = [
             batch_cap=dict(type='integer', minimum=10, maximum=10000)), ['dois'])),
     dict(name='cancel_task', description='Stop local follow-up for a task. Does NOT remove Zotero items, withdraw website posts, or refund points.',
          inputSchema=schema(dict(task_id=dict(type='string')), ['task_id'])),
+    dict(name='retry_task', description='Explicitly retry one stopped task through its existing account, evidence checks and budget.',
+         inputSchema=schema(dict(task_id=dict(type='string')), ['task_id'])),
     dict(name='reconcile_tasks', description='Schedule fact reconciliation for the current account. Observation checks saved files and own website posts; authorized work may continue only after migration observation and original budget checks. observe_only does not enable continuation. Omitted task_ids selects eligible managed tasks, not unrelated website history.',
          inputSchema=schema(dict(task_ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=30),
                                  observe_only=dict(type='boolean')))),

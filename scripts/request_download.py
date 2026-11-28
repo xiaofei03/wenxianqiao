@@ -501,7 +501,13 @@ class Requests:
             self.check_stop()
             target=Path(cache)/('ablesci-'+file_id+'.pdf')
             if not recoverable_size_mismatch(target,meta):
-                self.site.receive_official_pdf(path,target,self.stop,free_fast)
+                def record_status(status):
+                    if old.get('official_status')!=status:
+                        old['official_status']=status
+                        job['files'][file_id]=old
+                        self.save(job)
+                self.site.receive_official_pdf(path,target,self.stop,free_fast,
+                    request_id=job['request_id'],on_status=record_status)
             if validate_pdf(target,meta)['status'] not in ('verified','probably_correct'):
                 raise pd.DownloadError('download_identity_failed')
             old.update(token_uncertain=False,official_browser=True)

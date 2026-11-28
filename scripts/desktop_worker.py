@@ -189,6 +189,8 @@ class DesktopWorker:
                         self.owner or 'local', args.get('view','all'))[-1000:])
                 elif name == 'cancel_task':
                     result = self.library_engine().cancel(args['task_id'], self.owner)
+                elif name == 'retry_task':
+                    result = self.library_engine().retry(args['task_id'], self.owner)
                 elif name == 'reconcile_tasks':
                     result = self.library_engine().reconcile(args.get('task_ids'),self.owner,
                                                             args.get('observe_only',False))

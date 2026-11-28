@@ -20,10 +20,12 @@ def session_cookies(jar):
             and not c.is_expired()]
 
 
-async def _receive(jar, path, target, stop, free_fast):
+async def _receive(jar, path, target, stop, free_fast, request_id=None, on_status=None):
     from playwright.async_api import async_playwright, Error
     if not re.fullmatch(r'/assist/download\?id=[A-Za-z0-9]{4,20}',path):
         raise DownloadError('request_download_schema_changed')
+    if request_id and not re.fullmatch(r'[A-Za-z0-9]{4,20}',request_id):
+        raise DownloadError('request_identity_mismatch')
     cookies = session_cookies(jar)
     if not cookies:
         raise DownloadError('request_login_required')
@@ -42,15 +44,39 @@ async def _receive(jar, path, target, stop, free_fast):
             try:
                 context = await browser.new_context(accept_downloads=True)
                 await context.add_cookies(cookies)
-                page = await context.new_page()
                 downloads = []
                 def capture_download(download):
                     downloads.append(download)
-                page.on('download', capture_download)
-                response = await page.goto(ORIGIN+path,wait_until='domcontentloaded',timeout=20000)
+                def observe_page(opened):
+                    opened.on('download', capture_download)
+                context.on('page', observe_page)
+                page = await context.new_page()
+                if request_id:
+                    detail = ORIGIN + '/assist/detail?id=' + request_id
+                    response = await page.goto(detail,wait_until='domcontentloaded',timeout=20000)
+                    if not response or response.status in (401,403,429):
+                        raise DownloadError('browser_verification_required')
+                    if urlsplit(page.url).path.startswith('/site/login'):
+                        raise DownloadError('request_official_login_required')
+                    links=page.locator(f'a[href="{path}"],a[href="{ORIGIN+path}"]')
+                    if page.url!=detail or await links.count()!=1:
+                        raise DownloadError('request_download_schema_changed')
+                    await links.click(timeout=5000)
+                    for _ in range(40):
+                        active=next((p for p in context.pages if p.url==ORIGIN+path),None)
+                        if active:
+                            page=active
+                            break
+                        await asyncio.sleep(.15)
+                    if not downloads and page.url!=ORIGIN+path:
+                        raise DownloadError('request_download_schema_changed')
+                else:
+                    response = await page.goto(ORIGIN+path,wait_until='domcontentloaded',timeout=20000)
                 if not response or response.status in (401,403,429):
                     raise DownloadError('browser_verification_required')
                 started=asyncio.get_running_loop().time()
+                used_fast=False
+                last_report=-10
                 while not downloads:
                     if stop.is_set():
                         raise DownloadError('download_cancelled')
@@ -64,11 +90,18 @@ async def _receive(jar, path, target, stop, free_fast):
                             await page.locator('iframe[src*="challenges.cloudflare.com"]:visible, .g-recaptcha:visible, .h-captcha:visible').count() or
                             re.search(r'just a moment|安全验证|人机验证|verify you are human',await page.title(),re.I)):
                         raise DownloadError('browser_verification_required')
-                    if elapsed>24 and free_fast:
-                        button=page.locator('#download-highspeed-direct')
-                        if await button.count()==1 and await button.is_visible() and await button.is_enabled():
-                            await button.click(timeout=3000)
-                            free_fast=False
+                    button=page.locator('#download-highspeed-direct')
+                    fast_available=await button.count()==1 and await button.is_visible() and await button.is_enabled()
+                    if on_status and elapsed-last_report>=5:
+                        display=await page.locator('body').inner_text(timeout=4000)
+                        labels=('正在连接','下载中','下载完成','已完成','失败','重试','保存文件','排队',
+                                '高速通道','普通通道','积分不足','验证码','请先登录','文件不存在','解密','限速')
+                        on_status(dict(free_fast=free_fast,fast_button=fast_available,used_fast=used_fast,
+                                       messages=[s for s in labels if s in display]))
+                        last_report=elapsed
+                    if elapsed>24 and free_fast and fast_available and not used_fast:
+                        await button.click(timeout=3000)
+                        used_fast=True
                     await asyncio.sleep(.4)
                 if len(downloads)!=1:
                     raise DownloadError('request_multiple_files_review')
@@ -86,9 +119,9 @@ async def _receive(jar, path, target, stop, free_fast):
                 await browser.close()
 
 
-def receive(jar, path, target, stop, free_fast=False):
+def receive(jar, path, target, stop, free_fast=False, **options):
     try:
-        asyncio.run(asyncio.wait_for(_receive(jar,path,Path(target),stop,free_fast),100))
+        asyncio.run(asyncio.wait_for(_receive(jar,path,Path(target),stop,free_fast,**options),100))
     except DownloadError:
         raise
     except (TimeoutError, asyncio.TimeoutError):
