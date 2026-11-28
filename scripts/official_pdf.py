@@ -29,6 +29,10 @@ async def _receive(jar, path, target, stop, free_fast, request_id=None, on_statu
     cookies = session_cookies(jar)
     if not cookies:
         raise DownloadError('request_login_required')
+    def progress(stage):
+        if on_status:
+            on_status(dict(stage=stage,free_fast=free_fast))
+    progress('starting')
     with tempfile.TemporaryDirectory(prefix='official-',dir=target.parent) as temp:
         async with async_playwright() as service:
             browser = None
@@ -52,24 +56,21 @@ async def _receive(jar, path, target, stop, free_fast, request_id=None, on_statu
                 context.on('page', observe_page)
                 page = await context.new_page()
                 if request_id:
+                    progress('checking_original')
                     detail = ORIGIN + '/assist/detail?id=' + request_id
                     response = await page.goto(detail,wait_until='domcontentloaded',timeout=20000)
                     if not response or response.status in (401,403,429):
                         raise DownloadError('browser_verification_required')
                     if urlsplit(page.url).path.startswith('/site/login'):
                         raise DownloadError('request_official_login_required')
+                    if (await page.locator('input[type=password]:visible, .g-recaptcha:visible, .h-captcha:visible, iframe[src*="challenges.cloudflare.com"]:visible').count()
+                            or re.search(r'just a moment|安全验证|人机验证|verify you are human',await page.title(),re.I)):
+                        raise DownloadError('browser_verification_required')
                     links=page.locator(f'a[href="{path}"],a[href="{ORIGIN+path}"]')
                     if page.url!=detail or await links.count()!=1:
                         raise DownloadError('request_download_schema_changed')
-                    await links.click(timeout=5000)
-                    for _ in range(40):
-                        active=next((p for p in context.pages if p.url==ORIGIN+path),None)
-                        if active:
-                            page=active
-                            break
-                        await asyncio.sleep(.15)
-                    if not downloads and page.url!=ORIGIN+path:
-                        raise DownloadError('request_download_schema_changed')
+                    progress('opening_file_page')
+                    response=await page.goto(ORIGIN+path,referer=detail,wait_until='domcontentloaded',timeout=20000)
                 else:
                     response = await page.goto(ORIGIN+path,wait_until='domcontentloaded',timeout=20000)
                 if not response or response.status in (401,403,429):
