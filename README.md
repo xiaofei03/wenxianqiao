@@ -75,17 +75,25 @@ Get-FileHash .\Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe -Algorithm SHA256
 
 ## 页面展示
 
-以下截图均取自 Build 68 的原生 macOS 界面，邮箱、账号、文献与任务状态均为演示数据。点击图片可查看原图。
+下图分别取自 Build 68 的 macOS 应用和 Windows 安装后的客户端。画面使用演示数据，点击图片可查看原图。
 
-**求助工作台 · 批量输入与结果跟踪**  
+**macOS 求助工作台 · 批量输入与结果跟踪**
+
 输入区支持逐行粘贴，目标选择器决定将文件送到哪里。下方示例同时展示已完成、等待全文和需要核对预算的任务。
 
 ![批量输入框、保存目录、科研通求助开关和三个不同状态的文献任务](docs/showcase/build68/request-queue.png)
 
-**应助工作台 · 深色外观**  
+**macOS 应助工作台 · 深色外观**
+
 左侧设置本轮时长、上传次数和分享许可，右侧按篇展示处理结果。「累计已上传」和「本轮尝试」分别计数。
 
 ![深色应助工作台展示已上传及暂无合格 PDF 的记录](docs/showcase/build68/help-dark.png)
+
+**Windows 求助工作台 · 文库分类与积分设置**
+
+上方可切换本地保存和 Zotero 分类，中部设置本次求助的积分上限。下方可在当前待办与历史记录之间切换。
+
+![Windows 安装后的求助工作台，展开求助设置并显示三项示例任务](docs/showcase/build68/windows-request.png)
 
 <details>
 <summary>查看免费渠道配置窗口</summary>
