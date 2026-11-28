@@ -127,6 +127,12 @@ class DesktopWorker:
             self.library = library_tasks.LibraryTasks(self.root, self.emit)
         return self.library
 
+    def connection_status(self):
+        return dict(logged_in=bool(self.site), account=self.owner,
+                    can_reauthenticate=bool(self.owner and self.login_credentials),
+                    request_settings=self.mcp_request_settings, budget_scope='per_submission_batch',
+                    supported_destinations=['local','zotero'], zotero_requires_extension=True)
+
     def mcp_call(self, command):
         if not self.mcp_enabled or self.closing.is_set():
             return dict(error='mcp_not_enabled')
@@ -142,9 +148,7 @@ class DesktopWorker:
                 return dict(error=str(exc))
             account=self.owner or 'local'
             if name=='status':
-                result=dict(logged_in=bool(self.site),account=self.owner,
-                            request_settings=self.mcp_request_settings,budget_scope='per_submission_batch',
-                            supported_destinations=['local','zotero'],zotero_requires_extension=True)
+                result = self.connection_status()
                 summary=self.library.cached_summary(account) if self.library is not None else None
                 if summary is not None:result['followup']=summary
                 return result
@@ -182,9 +186,7 @@ class DesktopWorker:
                 args = command['command'].get('arguments', {})
                 library_mcp.validate_tool(name, args)
                 if name == 'status':
-                    result = dict(logged_in=bool(self.site), account=self.owner,
-                                  request_settings=self.mcp_request_settings, budget_scope='per_submission_batch',
-                                  supported_destinations=['local','zotero'], zotero_requires_extension=True)
+                    result = self.connection_status()
                     if self.library is not None:
                         result['followup'] = self.library.status_summary(self.owner or 'local')
                 elif name == 'list_collections':

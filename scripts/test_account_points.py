@@ -103,6 +103,7 @@ class PointsTests(unittest.TestCase):
             worker.login(cmd)
             sites[0].login.assert_not_called()
             self.assertNotIn('recovery_password',cmd)
+            self.assertIs(worker.connection_status()['can_reauthenticate'],True)
             worker.invitation.active=True
             worker.points=Mock();worker.points.tick.side_effect=Halt('login_required')
             with patch.object(worker,'upload_followup_tick'):
@@ -111,6 +112,7 @@ class PointsTests(unittest.TestCase):
             self.assertEqual(worker.state,'ready')
             self.assertNotIn('private',worker.log_path.read_text())
             worker.close_account()
+            self.assertIs(worker.connection_status()['can_reauthenticate'],False)
 
     def test_network_backoff_can_reconnect_or_be_cancelled_by_logout(self):
         from desktop_worker import DesktopWorker
