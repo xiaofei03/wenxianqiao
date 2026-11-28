@@ -311,6 +311,17 @@ class TasksTests(unittest.TestCase):
         self.q.resume_after_login('owner1')
         self.assertEqual(self.job(),task)
 
+    def test_login_wakes_authorized_prepost_without_clearing_write_receipts(self):
+        task = self.seed('free_miss')
+        task.update(reason='login_required', next_check=self.clock+300, reserved=27)
+        self.q.store.save(task)
+        self.q.resume_after_login('owner1')
+        self.assertEqual((self.job()['next_check'],self.job()['reserved']), (self.clock,27))
+        for guard in ('write_uncertain', 'automation_paused', 'external_cost_unknown'):
+            self.q.store.save(dict(task, **{guard:True}))
+            self.q.resume_after_login('owner1')
+            self.assertEqual(self.job()['next_check'],self.clock+300)
+
     def test_login_wakes_healthy_waiting_poll_but_not_missing_receipt(self):
         task=self.seed('waiting')
         task.update(reason='',next_check=self.clock+600)
@@ -421,6 +432,41 @@ class TasksTests(unittest.TestCase):
         for key in ('request_id','item_key','reserved','settings','batch_cap','collection'):
             self.assertEqual(after[key],before[key])
         self.assertEqual(len(self.bridge.items),1)
+        self.assertEqual(len(self.bridge.attached),1)
+        self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
+        self.assertEqual(list(self.q.stage(after).rglob('*.pdf')),[])
+
+    def test_worker_recovers_expired_poll_then_delivers_on_original_zotero_task(self):
+        from desktop_worker import DesktopWorker
+        from unittest.mock import MagicMock
+        self.seed()
+        self.site.html=detail(files=False)
+        self.tick(); self.tick(300)
+        before=self.job()
+        expired=MagicMock(last=0)
+        expired.call.side_effect=lt.bot.Halt('login_required')
+        self.site.last=0
+        self.site.login=Mock()
+        w=DesktopWorker(self.root,lambda _:None,lambda:self.site)
+        w.site,w.owner,w.library=expired,'owner1',self.q
+        w.login_credentials=('fixture','private')
+        w.invitation.active=True
+        self.site.html=detail(files=True)
+        self.clock+=301
+        def receive(store,cache,path,job,meta,settings):
+            pdf=cache/'answer.pdf'; make_pdf(pdf)
+            return dict(pdf=str(pdf),metadata=meta)
+        with patch.dict('os.environ',{'SCANSCI_EMAIL':'fixture@example.org'}), \
+                patch.object(w,'confirm_account',return_value='owner1'), \
+                patch.object(rd.Requests,'receive',receive), patch.object(w,'upload_followup_tick'):
+            w.maintenance_tick()
+            self.assertIs(w.site,self.site)
+            self.site.login.assert_called_once_with('fixture','private')
+            w.maintenance_tick()
+        after=self.job()
+        self.assertEqual(after['state'],'complete')
+        for key in ('id','request_id','item_key','settings','reserved','batch_cap','collection'):
+            self.assertEqual(after[key],before[key])
         self.assertEqual(len(self.bridge.attached),1)
         self.assertEqual(len([c for c in self.site.calls if c[0]=='/assist/create' and c[1]]),1)
         self.assertEqual(list(self.q.stage(after).rglob('*.pdf')),[])

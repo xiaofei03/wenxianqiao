@@ -241,10 +241,6 @@ def detail_access_guard(root, html):
     if ('cf-chl-' in html or any('Just a moment' in n.text() for n in root.all('title'))
             or any(set(n.attrs.get('class', '').split()) & {'g-recaptcha', 'cf-turnstile', 'h-captcha'} for n in root.all())):
         raise Halt('browser_verification_required')
-    if (any(n.attrs.get('id') == 'login-form' for n in root.all('form'))
-            or any(n.attrs.get('type', '').lower() == 'password' for n in root.all('input'))
-            or any('need-login-tips' in n.attrs.get('class', '').split() for n in root.all())):
-        raise Halt('login_required')
     # Inspect only page-level/system surfaces, not paper titles or user notes.
     titles = [' '.join(n.text().split()) for n in root.all('title')]
     system_text = ' '.join(n.text()[:2048] for n in root.all()
@@ -260,6 +256,10 @@ def detail_access_guard(root, html):
     if rate_title or any(word in system_text.casefold() for word in
            ('访问过于频繁', '请求过于频繁', '操作过于频繁', 'too many requests', 'rate limit exceeded')):
         raise Halt('site_rate_limited')
+    if (any(n.attrs.get('id') == 'login-form' for n in root.all('form'))
+            or any(n.attrs.get('type', '').lower() == 'password' for n in root.all('input'))
+            or any('need-login-tips' in n.attrs.get('class', '').split() for n in root.all())):
+        raise Halt('login_required')
 
 
 def wrong_journal_detail(root):
@@ -610,7 +610,13 @@ class Site:
             raise Halt('unexpected_json_response') from None
 
     def login(self, username, password):
-        root = Page(self.call('/site/login')).root
+        html = self.call('/site/login')
+        root = Page(html).root
+        try:
+            detail_access_guard(root, html)
+        except Halt as exc:
+            if str(exc) != 'login_required':  # A normal password form is expected here.
+                raise
         tokens = [n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token']
         if len(tokens) != 1 or not tokens[0]:
             raise Halt('login_form_unrecognized')

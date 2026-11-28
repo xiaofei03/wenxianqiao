@@ -487,6 +487,25 @@ class UITests(unittest.TestCase):
         self.window.restore_login()
         self.assertFalse(self.window.send.call_args.args[0]['auto_checkin'])
 
+    def test_saved_credentials_follow_confirmed_expiry_and_survive_field_edits(self):
+        w=self.window
+        w.remember_login.setChecked(True)
+        w.credentials={'login':dict(session=[{'fixture':True}],username='fixture-user',password='fixture-password')}
+        w.handle_event(dict(type='idle'))
+        cmd=w.send.call_args.args[0]
+        self.assertNotIn('password',cmd)
+        self.assertEqual(cmd['recovery_password'],'fixture-password')
+        w.password.setText('unsubmitted-edit')
+        w.handle_event(dict(type='state',state='needs_review',reason='login_required'))
+        w.handle_event(dict(type='idle'))
+        self.assertEqual(w.send.call_args.args[0]['password'],'fixture-password')
+        w.handle_event(dict(type='saved_session',session=[{'fresh':True}]))
+        self.assertEqual(w.credentials['login']['password'],'fixture-password')
+        w.send.reset_mock()
+        w.handle_event(dict(type='state',state='needs_review',reason='login_credentials_rejected'))
+        w.handle_event(dict(type='idle'))
+        w.send.assert_not_called()
+
     def test_free_only_ai_does_not_require_site_login(self):
         self.window.configured=True
         self.window.logged_in=False

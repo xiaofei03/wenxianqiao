@@ -1,5 +1,17 @@
 # AbleSci Helper
 
+## Background account recovery (build 67)
+
+Both desktop clients try the saved session first. The account worker can use the
+current session's credentials, including credentials restored from the local
+vault when Remember login is enabled. An explicit expiry during account polling,
+upload readback or a literature request triggers an official background login.
+The worker verifies the original account before waking eligible tasks. A network
+outage during idle recovery schedules another attempt with backoff. Logout
+cancels that retry. Verification, rejected credentials and account mismatches
+require attention in the app. A user pause and any uncertain payment or posting
+receipt continue to govern the original task.
+
 ## Automatic completion repair (2026-11-13, build64)
 
 Ordinary Zotero jobs retrieve, validate and attach their PDFs automatically in the

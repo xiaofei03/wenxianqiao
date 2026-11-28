@@ -20,6 +20,16 @@ def session_cookies(jar):
             and not c.is_expired()]
 
 
+async def check_login_redirect(page):
+    current = urlsplit(page.url)
+    if (current.scheme, current.netloc, current.path) != ('https', 'www.ablesci.com', '/site/login'):
+        return
+    if (await page.locator('.g-recaptcha:visible, .h-captcha:visible, .cf-turnstile:visible, iframe[src*="challenges.cloudflare.com"]:visible').count()
+            or re.search(r'just a moment|安全验证|人机验证|verify you are human', await page.title(), re.I)):
+        raise DownloadError('browser_verification_required')
+    raise DownloadError('request_official_login_required')
+
+
 async def _receive(jar, path, target, stop, free_fast, request_id=None, on_status=None):
     from playwright.async_api import async_playwright, Error
     if not re.fullmatch(r'/assist/download\?id=[A-Za-z0-9]{4,20}',path):
@@ -61,8 +71,7 @@ async def _receive(jar, path, target, stop, free_fast, request_id=None, on_statu
                     response = await page.goto(detail,wait_until='domcontentloaded',timeout=20000)
                     if not response or response.status in (401,403,429):
                         raise DownloadError('browser_verification_required')
-                    if urlsplit(page.url).path.startswith('/site/login'):
-                        raise DownloadError('request_official_login_required')
+                    await check_login_redirect(page)
                     if (await page.locator('input[type=password]:visible, .g-recaptcha:visible, .h-captcha:visible, iframe[src*="challenges.cloudflare.com"]:visible').count()
                             or re.search(r'just a moment|安全验证|人机验证|verify you are human',await page.title(),re.I)):
                         raise DownloadError('browser_verification_required')
@@ -82,9 +91,7 @@ async def _receive(jar, path, target, stop, free_fast, request_id=None, on_statu
                     if stop.is_set():
                         raise DownloadError('download_cancelled')
                     elapsed=asyncio.get_running_loop().time()-started
-                    current=urlsplit(page.url)
-                    if current.path.startswith('/site/login'):
-                        raise DownloadError('request_official_login_required')
+                    await check_login_redirect(page)
                     if page.url!=ORIGIN+path:
                         raise DownloadError('request_download_schema_changed')
                     if (await page.locator('input[type=password]:visible').count() or

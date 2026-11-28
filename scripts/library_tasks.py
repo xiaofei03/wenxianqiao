@@ -31,7 +31,7 @@ PAGE_SIZE = 100
 MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
 MAX_RETRY_SECONDS = 300
-LOGIN_ERRORS = {'request_login_required', 'login_required', 'saved_login_expired'}
+LOGIN_ERRORS = {'request_login_required', 'login_required', 'saved_login_expired', 'request_official_login_required'}
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
              'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed',
@@ -621,6 +621,11 @@ class LibraryTasks:
             recovered=(reason=='request_history_incomplete' and not observe_only
                        and self._queue_free_recovery(task,stop))
             if not recovered:self._observation_error(task,reason)
+            if site and reason in LOGIN_ERRORS:
+                if explicitly_requested:
+                    self.reconcile_requests[task['id']] = observe_only
+                self.emit('library_check_result',scope='request',task=self._presentation(self.store.get(task['id'])))
+                return reason
             complete=True
         if complete is not False:
             self.emit('library_check_result',scope='request',task=self._presentation(self.store.get(task['id'])))
@@ -684,6 +689,7 @@ class LibraryTasks:
             task.update(acceptance_failures=failures,
                         acceptance_next_check=self.clock()+min(MAX_RETRY_SECONDS,60*2**min(failures-1,3)))
         self.store.save(task)
+        return task.get('acceptance_reason')
 
     def resume_after_login(self, owner):
         """Wake this account's existing polls, not new posts or uncertain writes.
@@ -692,7 +698,17 @@ class LibraryTasks:
         after verified login on the owning worker thread; tick performs serial IO.
         """
         now = self.clock()
+        if self.request_index.owner == owner and self.request_index.error in LOGIN_ERRORS:
+            self.request_index.reset(owner, now)
         for task in self.store.rows(owner):
+            if task.get('pending_action') in LOGIN_ERRORS and not task.get('automation_paused'):
+                task['reconcile_next_check'] = now
+                self.store.save(task)
+            if (task['state'] in ('free_miss', 'posting') and not task.get('request_id')
+                    and task.get('reason') in LOGIN_ERRORS and self._may_execute(task)):
+                # The normal site step consults the original request journal before any write.
+                task.update(next_check=now, reason='', failures=0)
+                self.store.save(task)
             if self.needs_acceptance(task) and task.get('acceptance_reason','') in LOGIN_ERRORS | {''}:
                 task.update(acceptance_next_check=now,acceptance_reason='',acceptance_failures=0)
                 self.store.save(task)
@@ -1389,7 +1405,7 @@ class LibraryTasks:
                   stage=task['failure_stage'], reason=task['reason'],
                   has_request=bool(task.get('request_id')), has_pdf=bool(task.get('pdf')))
         task['failures'] += 1
-        if (reason in ('browser_verification_required','request_official_login_required','request_official_browser_unavailable')
+        if (reason in ('browser_verification_required','request_official_browser_unavailable')
                 and (task.get('receive_existing_only') or task.get('official_delivery'))):
             task.update(automation_paused=True,state='review',pending_action=reason,check_status='needs_action')
         elif reason == 'request_closed_without_pdf':
@@ -1413,7 +1429,9 @@ class LibraryTasks:
         if self.clock() < self.next_tick:
             return
         self.next_tick = self.clock()+1
-        self._followup_tick(site,owner,stopped or threading.Event())
+        expiry = self._followup_tick(site,owner,stopped or threading.Event())
+        if site and expiry in LOGIN_ERRORS:
+            return expiry
         # Drain completed free lookups. Never mutate SQLite from child threads.
         for ident, (future, event) in list(self.futures.items()):
             if stopped and stopped.is_set():
@@ -1486,9 +1504,9 @@ class LibraryTasks:
                                 and r.get('acceptance_next_check',0) <= self.clock()),
                                key=lambda r:r.get('acceptance_next_check',0))
             if completed:
-                self.acceptance_step(completed[0],site,owner,stopped or threading.Event())
+                reason = self.acceptance_step(completed[0],site,owner,stopped or threading.Event())
                 self.snapshot(owner)
-                return
+                return reason if reason in LOGIN_ERRORS else None
         for task in eligible:
             if stopped and stopped.is_set():
                 break
@@ -1504,6 +1522,9 @@ class LibraryTasks:
             except Exception as exc:
                 if not (stopped and stopped.is_set() and str(exc)=='download_cancelled'):
                     self._error(task, exc)
+                    if site and task['account'] == owner and task.get('reason') in LOGIN_ERRORS:
+                        self.snapshot(owner)
+                        return task['reason']
             break
         self.snapshot(owner or 'local')
 

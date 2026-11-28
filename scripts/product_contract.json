@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 66
+    "build": 67
   },
   "invitation": {
     "required": true,
@@ -229,6 +229,7 @@
     "ready": "已就绪",
     "running": "正在应助",
     "recovering": "正在恢复任务",
+    "reconnect_wait": "网络恢复后重连",
     "checking_uploads": "正在核实上传",
     "stopping": "正在安全停止",
     "stopped": "已停止",
@@ -366,8 +367,9 @@
     "duration_complete": "已达到本轮运行时长。",
     "upload_cap_reached": "已达到本轮上传次数上限。",
     "login_required": "登录已失效，请重新登录。",
-    "login_recovery_in_progress": "会话失效，正在原定时长内重新登录并续跑。",
-    "login_recovery_credentials_required": "会话已失效，但本轮没有可用的登录凭据；请手动登录后再启动。",
+    "login_retry_when_online": "科研通暂时连不上，文献桥会自动重试。",
+    "login_recovery_in_progress": "科研通会话已失效，正在后台重新登录。",
+    "login_recovery_credentials_required": "会话已失效，请在文献桥登录科研通。登录后将继续原账号的待办任务。",
     "login_recovery_limit_reached": "本轮自动登录次数已达安全上限，请手动核查网站。",
     "login_recovery_account_mismatch": "重登后的账号与本轮账号不一致，已停止以保护任务数据。",
     "login_recovery_failed": "有限次数重登仍未恢复，请核查网站或稍后手动登录。",

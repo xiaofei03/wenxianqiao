@@ -32,7 +32,7 @@ class PointsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             events=[]; worker=DesktopWorker(root,events.append)
             worker.invitation.active=True
-            worker.site=Mock(); worker.owner='ME'; worker.busy.set()
+            worker.site=Mock(); worker.owner='ME'; worker.busy.set(); worker.run_scheduler=Mock()
             worker.points=Mock(); worker.points.tick.side_effect=Halt('login_required')
             with self.assertRaisesRegex(Halt,'login_required'):
                 worker.maintenance_tick()
@@ -85,6 +85,71 @@ class PointsTests(unittest.TestCase):
             site.login.assert_not_called()
             self.assertEqual(worker.owner,'ME')
             worker.close_account()
+
+    def test_restored_cookie_uses_vault_password_only_after_live_expiry(self):
+        from desktop_worker import DesktopWorker
+        from assist_bot import Halt
+        from unittest.mock import MagicMock
+        sites = [MagicMock(last=0),MagicMock(last=0)]
+        for site in sites:
+            site.jar=http.cookiejar.CookieJar()
+            site.call.return_value='<a href="/user/home?id=ME">Me</a>'
+        with tempfile.TemporaryDirectory() as root:
+            worker=DesktopWorker(root,lambda _:None,Mock(side_effect=sites))
+            cookie = dict(version=0,name='session',value='fixture-cookie',port=None,port_specified=False,
+                          domain='.ablesci.com',domain_specified=True,domain_initial_dot=True,path='/',
+                          path_specified=True,secure=True,expires=None,discard=True,comment=None,comment_url=None,rest={})
+            cmd=dict(session=[cookie],remember_login=True,recovery_username='fixture',recovery_password='private')
+            worker.login(cmd)
+            sites[0].login.assert_not_called()
+            self.assertNotIn('recovery_password',cmd)
+            worker.invitation.active=True
+            worker.points=Mock();worker.points.tick.side_effect=Halt('login_required')
+            with patch.object(worker,'upload_followup_tick'):
+                worker.maintenance_tick()
+            sites[1].login.assert_called_once_with('fixture','private')
+            self.assertEqual(worker.state,'ready')
+            self.assertNotIn('private',worker.log_path.read_text())
+            worker.close_account()
+
+    def test_network_backoff_can_reconnect_or_be_cancelled_by_logout(self):
+        from desktop_worker import DesktopWorker
+        from assist_bot import Halt
+        from unittest.mock import MagicMock
+        for logout in (True,False):
+            with tempfile.TemporaryDirectory() as root:
+                unreachable,online=MagicMock(last=0),MagicMock(last=0)
+                unreachable.login.side_effect=Halt('site_transport_error')
+                online.call.return_value='<a href="/user/home?id=ME">Me</a>'
+                worker=DesktopWorker(root,lambda _:None,Mock(side_effect=[unreachable,online]))
+                worker.invitation.active=True
+                worker.site=MagicMock(last=0);worker.owner='ME';worker.login_credentials=('u','p')
+                worker.handle_expiry()
+                self.assertEqual(worker.state,'reconnect_wait')
+                self.assertIsNone(worker.site)
+                worker.maintenance_tick()
+                online.login.assert_not_called()
+                if logout:
+                    worker.dispatch(dict(action='logout'))
+                    worker.maintenance_tick()
+                    online.login.assert_not_called()
+                    self.assertIsNone(worker.idle_retry_at)
+                else:
+                    worker.idle_retry_at=0
+                    worker.maintenance_tick()
+                    online.login.assert_called_once_with('u','p')
+                    self.assertEqual(worker.state,'ready')
+                    self.assertEqual(worker.owner,'ME')
+                worker.close_account()
+
+    def test_login_form_with_challenge_never_submits_a_password(self):
+        import assist_bot as bot
+        page='<title>安全验证</title><form id="login-form"><input type="password"></form><meta name="csrf-token" content="t">'
+        site=bot.Site()
+        site.call=Mock(return_value=page)
+        with self.assertRaisesRegex(bot.Halt,'browser_verification_required'):
+            site.login('fixture','private')
+        site.call.assert_called_once_with('/site/login')
 
     def test_balance(self):
         self.assertEqual(balance('<span id="point-has">0</span>'), 0)

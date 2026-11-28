@@ -2,13 +2,15 @@
 import re
 import time
 from urllib.parse import urlsplit, urljoin, parse_qs
-from assist_bot import Page, BASE, Halt
+from assist_bot import Page, BASE, Halt, detail_access_guard
 from product_contract import DEFAULTS
 
 
 def balance(html):
-    values = [n.text().strip() for n in Page(html).root.all() if n.attrs.get('id') == 'point-has']
+    root = Page(html).root
+    values = [n.text().strip() for n in root.all() if n.attrs.get('id') == 'point-has']
     if len(values) != 1 or not re.fullmatch(r'\d+', values[0]):
+        detail_access_guard(root, html)
         raise ValueError('balance_unknown')
     return int(values[0])
 
@@ -23,6 +25,7 @@ def pending_page(html):
         if len(s) == len(r) == 1:
             tables.append((t, s[0], r[0]))
     if len(tables) != 1:
+        detail_access_guard(root, html)
         raise ValueError('pending_schema_unknown')
     table, si, ri = tables[0]
     rows = {}

@@ -887,6 +887,7 @@ final class AppModel: ObservableObject {
         guard let record=try? JSONSerialization.jsonObject(with:data) as? [String:Any], record["version"] as? Int == 1 else {
             message="保存的登录无法读取，请重新登录。"; return
         }
+        rememberedCredentials=nil
         if let credentials=record["credentials"] as? [String:String],
            let user=credentials["username"], !user.isEmpty, user.count <= 320,
            let pass=credentials["password"], !pass.isEmpty, pass.count <= 1024 {
@@ -894,7 +895,12 @@ final class AppModel: ObservableObject {
         }
         if let session=record["session"] as? [[String:Any]], !session.isEmpty {
             restoringSession=true; state="signing_in"
-            send(["action":"login","session":session,"remember_login":true,"auto_checkin":autoCheckin])
+            var command:[String:Any] = ["action":"login","session":session,"remember_login":true,"auto_checkin":autoCheckin]
+            if let credentials=rememberedCredentials {
+                command["recovery_username"]=credentials["username"]
+                command["recovery_password"]=credentials["password"]
+            }
+            send(command)
         } else { retrySavedCredentials() }
     }
     func retrySavedCredentials() {
@@ -1429,7 +1435,7 @@ struct ContentView: View {
                             .disabled(!model.canLogin).accessibilityIdentifier("login-button")
                     }
                     HStack {
-                        if model.loggedIn { Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy) }
+                        if model.loggedIn || model.state == "reconnect_wait" { Button("退出登录",action:model.logout).tint(.primary).disabled(model.busy) }
                         Spacer(minLength:4)
                         Toggle("记住登录",isOn:$model.rememberLogin).disabled(model.busy)
                         .onChange(of:model.rememberLogin) { _,_ in model.rememberChanged() }
@@ -2811,7 +2817,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "credentials":["username":"fixture-user","password":"fixture-password"],
                 "session":[["name":"session","value":"fixture-cookie"]]] as [String:Any])
             loginTest.restoreLogin(loginFixture)
-            checks["local_login_session_first"] = authCommands.count == 1 && authCommands[0]["session"] != nil && authCommands[0]["password"] == nil
+            checks["local_login_session_first"] = authCommands.count == 1 && authCommands[0]["session"] != nil && authCommands[0]["password"] == nil && authCommands[0]["recovery_password"] as? String == "fixture-password"
             loginTest.receive(["type":"state","state":"needs_review","reason":"saved_login_expired"])
             checks["local_login_waits_for_idle"] = authCommands.count == 1
             loginTest.receive(["type":"idle"])

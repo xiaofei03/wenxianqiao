@@ -86,7 +86,14 @@ def authenticated(html):
     root = bot.Page(html).root
     if not any(urljoin(bot.BASE, a.attrs.get('href', '')) == bot.BASE + '/site/logout'
                for a in root.all('a')):
-        raise pd.DownloadError('request_login_required')
+        try:
+            bot.detail_access_guard(root, html)
+        except bot.Halt as exc:
+            reason = 'request_login_required' if str(exc) == 'login_required' else str(exc)
+            raise pd.DownloadError(reason) from None
+        if 'able-head-user-guest' in html:
+            raise pd.DownloadError('request_login_required')
+        raise pd.DownloadError('request_schema_changed')
     return root
 
 

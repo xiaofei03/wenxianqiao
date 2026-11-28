@@ -31,6 +31,31 @@ class HandoffTests(unittest.TestCase):
             self.assertFalse(w.request_pending.is_set())
             self.assertTrue(all(e.get('scope') == 'request' for e in events if e['type'] in ('state', 'log')))
 
+    def test_expired_handoff_rejoins_original_request_only_after_same_account_login(self):
+        with tempfile.TemporaryDirectory() as root:
+            w = DesktopWorker(root,lambda _:None)
+            w.invitation.active=True
+            w.site,w.owner=MagicMock(last=0),'ME'
+            candidate=MagicMock(last=0)
+            candidate.call.return_value='<a href="/user/home?id=ME">Me</a>'
+            w.site_factory=lambda:candidate
+            w.login_credentials=('fixture','private')
+            w.accept(dict(action='queue_request',doi='10.1234/example'))
+            seen=[]
+            def dispatch(command):
+                seen.append((command['doi'],w.owner,w.site))
+                if len(seen)==1:
+                    raise bot.Halt('request_login_required')
+            with patch.object(w,'dispatch',side_effect=dispatch):
+                w.service_request()
+                self.assertTrue(w.request_pending.is_set())
+                w.service_request()
+            self.assertEqual(len(seen),2)
+            self.assertEqual(seen[0][:2],seen[1][:2])
+            self.assertIs(seen[1][2],candidate)
+            self.assertFalse(w.request_pending.is_set())
+            self.assertFalse(w.requested_stop.is_set())
+
     def test_request_cancel_does_not_stop_help(self):
         with tempfile.TemporaryDirectory() as root:
             w = DesktopWorker(root, lambda e: None)

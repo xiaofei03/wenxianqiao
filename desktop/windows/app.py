@@ -179,6 +179,7 @@ class Window(QMainWindow):
         self.buffer = b''
         self.restoring_session = False
         self.password_retry_used = False
+        self.session_credentials = {}
         self.credentials = {}
         self.page_number = 0
         self.logs = [[], []]
@@ -1024,7 +1025,7 @@ class Window(QMainWindow):
         self.apply_button.setEnabled(alive and self.idle and self.pending_provider_config is None)
         self.cancel_settings_button.setEnabled(self.pending_provider_config is None)
         self.login_button.setEnabled(alive and self.idle and self.invitation_active and not self.logged_in)
-        self.logout_button.setEnabled(alive and self.idle and self.logged_in)
+        self.logout_button.setEnabled(alive and self.idle and (self.logged_in or getattr(self,'help_status_state','') == 'reconnect_wait'))
         self.start_button.setEnabled(alive and self.idle and self.invitation_active and self.logged_in and self.configured)
         self.stop_button.setEnabled(alive and not self.idle)
         self.unverified.setEnabled(alive and self.idle)
@@ -1137,9 +1138,11 @@ class Window(QMainWindow):
                 self.sync_mcp()
             if event.get('reason'):
                 self.notice(event['reason'])
-                if event['reason'] == 'saved_login_expired' and self.restoring_session and not self.password_retry_used:
-                    self.password_retry_used = True
-                    self.pending.append(self.login)
+                if self.restoring_session and event.get('state') == 'needs_review':
+                    self.restoring_session = False
+                    if event['reason'] in ('saved_login_expired', 'login_required') and not self.password_retry_used:
+                        self.password_retry_used = True
+                        self.pending.append(self.retry_saved_login)
         elif kind == 'configured':
             self.configured = True
             if self.pending_provider_config is not None:
@@ -1156,7 +1159,7 @@ class Window(QMainWindow):
             self.sync_mcp()
         elif kind == 'saved_session':
             if self.remember_login.isChecked():
-                self.credentials['login'] = dict(username=self.username.text(),password=self.password.text(),session=event['session'])
+                self.credentials['login'] = dict(self.session_credentials,session=event['session'])
                 self.save_vault()
         elif kind == 'snapshot':
             self.celebration_gate.observe_snapshot(event.get('jobs',[]))
@@ -1298,19 +1301,34 @@ class Window(QMainWindow):
         if not self.username.text().strip() or not self.password.text():
             self.notice('请填写账号和密码。')
             return
-        self.send(dict(action='login',username=self.username.text().strip(),password=self.password.text(),
-                       remember_login=self.remember_login.isChecked(),auto_checkin=self.auto_checkin.isChecked()),normal=True)
+        credentials = dict(username=self.username.text().strip(),password=self.password.text())
+        if self.send(dict(action='login',**credentials,remember_login=self.remember_login.isChecked(),
+                          auto_checkin=self.auto_checkin.isChecked()),normal=True):
+            self.session_credentials = credentials if self.remember_login.isChecked() else {}
 
     def restore_login(self):
         saved = self.credentials.get('login',{})
+        self.session_credentials = {k:saved[k] for k in ('username','password') if saved.get(k)}
         if saved.get('session'):
             self.restoring_session = True
-            self.send(dict(action='login',session=saved['session'],remember_login=True,auto_checkin=self.auto_checkin.isChecked()),normal=True)
-        # No silent password loop. Password fallback only follows explicit expiry.
+            self.password_retry_used = False
+            command = dict(action='login',session=saved['session'],remember_login=True,auto_checkin=self.auto_checkin.isChecked())
+            if saved.get('username') and saved.get('password'):
+                command.update(recovery_username=saved['username'],recovery_password=saved['password'])
+            self.send(command,normal=True)
+        elif saved.get('username') and saved.get('password'):
+            self.retry_saved_login()
+
+    def retry_saved_login(self):
+        saved = self.credentials.get('login',{})
+        if self.remember_login.isChecked() and saved.get('username') and saved.get('password'):
+            self.send(dict(action='login',username=saved['username'],password=saved['password'],
+                           remember_login=True,auto_checkin=self.auto_checkin.isChecked()),normal=True)
 
     def logout(self):
         if self.send({'action':'logout'},normal=True):
             self.credentials.pop('login',None)
+            self.session_credentials = {}
             self.password.clear()
             self.save_vault()
 
@@ -1323,6 +1341,7 @@ class Window(QMainWindow):
 
     def update_remember(self, checked):
         if not checked:
+            self.session_credentials = {}
             self.credentials.pop('login',None)
             self.save_vault()
 
@@ -1348,10 +1367,6 @@ class Window(QMainWindow):
     def start_help(self):
         command=dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
                      allow_upload=True,unverified_sharing=self.unverified.isChecked())
-        user=self.username.text().strip()
-        password=self.password.text()
-        if user and password:
-            command.update(recovery_username=user,recovery_password=password)
         self.send(command,normal=True)
 
     def choose_folder(self):

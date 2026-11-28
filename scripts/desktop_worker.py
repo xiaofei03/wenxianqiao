@@ -39,6 +39,8 @@ from invitation_client import InvitationClient, InvitationError
 
 PROTOCOL = 1
 LOGIN_EXPIRED = frozenset(('login_required', 'browser_login_required'))
+LOGIN_NETWORK_ERRORS = frozenset(('site_http_502', 'site_http_503', 'site_http_504',
+                                  'site_timeout', 'site_transport_error'))
 
 
 class DesktopWorker:
@@ -75,6 +77,10 @@ class DesktopWorker:
         # authenticated session so an explicitly authorized run can reconnect.
         self.login_credentials = None
         self.remember_login = False
+        self.idle_login_attempts = []
+        self.idle_retry_at = None
+        self.idle_retry_failures = 0
+        self.account_change_pending = threading.Event()
         self.pending_request = queue.Queue(maxsize=1)
         self.request_stop = threading.Event()
         self.request_scope = False
@@ -349,7 +355,7 @@ class DesktopWorker:
             self.state = state
         self.log(dict(at=time.time(), stage='worker_state', status=state, reason=reason))
         self.emit('state', state=state, reason=reason, account=self.owner,
-                  logged_in=self.site is not None, data_dir=str(self.root))
+                  logged_in=self.site is not None and reason != 'login_recovery_in_progress', data_dir=str(self.root))
 
     def lifecycle(self, stage, **fields):
         event = diagnostic_event(self.root/'engine-lifecycle.jsonl', stage, **fields)
@@ -443,6 +449,9 @@ class DesktopWorker:
         self.mcp_request_settings = None
         self.emit('mcp_configured', enabled=False)
         self.session_expired = False
+        self.idle_login_attempts.clear()
+        self.idle_retry_at = None
+        self.idle_retry_failures = 0
         self.login_credentials = None
         self.remember_login = False
         self.points = AccountPoints()
@@ -477,6 +486,12 @@ class DesktopWorker:
         if len(username) > 320 or len(password) > 1024:
             raise bot.Halt('invalid_credentials_length')
         credentials = (username.strip(), password) if saved is None else None
+        recovery_user = command.pop('recovery_username', None)
+        recovery_password = command.pop('recovery_password', None)
+        if (saved is not None and command.get('remember_login') is True
+                and isinstance(recovery_user, str) and 0 < len(recovery_user.strip()) <= 320
+                and isinstance(recovery_password, str) and 0 < len(recovery_password) <= 1024):
+            credentials = (recovery_user.strip(), recovery_password)
         site = self.site_factory()
         try:
             if saved is None:
@@ -515,6 +530,11 @@ class DesktopWorker:
         self.snapshot()
         self.status('ready')
 
+        self.wake_library(owner)
+        if self.remember_login:
+            self.export_session()
+
+    def wake_library(self, owner):
         # Login succeeds independently of queue recovery. Existing polls resume
         # at the next serial maintenance checkpoint, without re-posting a DOI.
         if self.library is not None or (self.root/'library-tasks.sqlite').exists():
@@ -525,12 +545,10 @@ class DesktopWorker:
                 self.library_retry_at = time.monotonic()+60
                 self.emit('library_error', scope='request', reason='task_queue_failed')
 
-        if command.get('remember_login') is True:
-            self.export_session()
-
     @staticmethod
     def confirm_account(site, saved=False):
-        root = bot.Page(site.call('/my/home')).root
+        html = site.call('/my/home')
+        root = bot.Page(html).root
         ids = set()
         for a in root.all('a'):
             p = urlsplit(urljoin(bot.BASE, a.attrs.get('href', '')))
@@ -539,9 +557,13 @@ class DesktopWorker:
         if len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9]{1,40}', next(iter(ids))):
             # Only an explicit login form establishes expiry; unknown/challenge pages
             # remain review states and must not trigger repeated credential login.
-            if saved and any(root.all('form')) and any(
-                    node.attrs.get('type') == 'password' for node in root.all('input')):
-                raise bot.Halt('saved_login_expired')
+            if saved:
+                try:
+                    bot.detail_access_guard(root, html)
+                except bot.Halt as exc:
+                    if str(exc) == 'login_required':
+                        raise bot.Halt('saved_login_expired') from None
+                    raise
             raise bot.Halt('logged_in_account_id_not_confirmed')
         return next(iter(ids))
 
@@ -565,6 +587,10 @@ class DesktopWorker:
             return
         if not self.invitation.active:
             return
+        if self.idle_retry_at is not None:
+            if time.monotonic() >= self.idle_retry_at:
+                self.handle_expiry()
+            return
         if not self.closing.is_set() and not self.requested_stop.is_set():
             if self.library is None and (self.root/'library-tasks.sqlite').exists() and time.monotonic() >= self.library_retry_at:
                 try:
@@ -575,15 +601,19 @@ class DesktopWorker:
             if self.library is not None and os.environ.get('SCANSCI_EMAIL') and time.monotonic() >= self.library_retry_at:
                 prior_scope = self.request_scope
                 self.request_scope = True
+                expiry = None
                 try:
-                    self.library.tick(self.site, self.owner, self.closing)
-                    if self.site and not self.closing.is_set() and not should_yield():
+                    expiry = self.library.tick(self.site, self.owner, self.closing)
+                    if self.site and not expiry and not self.closing.is_set() and not should_yield():
                         self.library.repair_metadata_tick(self.owner)
                 except Exception:
                     self.library_retry_at = time.monotonic()+60
                     self.emit('library_error', scope='request', reason='task_queue_failed')
                 finally:
                     self.request_scope = prior_scope
+                if self.site and expiry in library_tasks.LOGIN_ERRORS:
+                    self.handle_expiry()
+                    return
         if should_yield():
             return
         self.upload_followup_tick()
@@ -597,14 +627,8 @@ class DesktopWorker:
                     self.emit('points', field='current', ok=False)
                     self.log(dict(stage='account_refresh_failed', reason=str(exc)))
                     return
-                if self.busy.is_set():
-                    # The run owns recovery. Do not turn a read-side expiry into
-                    # an explicit stop, which would discard its original deadline.
-                    raise
-                self.session_expired = True
-                self.emit('session_expired')
-                self.close_account()
-                self.status('signed_out', 'login_required')
+                self.handle_expiry()
+                return
         if not should_yield():
             self.checkin_tick()
 
@@ -630,9 +654,34 @@ class DesktopWorker:
             reason=str(exc) if isinstance(exc,bot.Halt) else type(exc).__name__
             self.log(dict(stage='upload_readback_failed',reason=reason))
             if reason in LOGIN_EXPIRED:
-                self.emit('session_expired')
-                self.close_account()
-                self.status('signed_out','login_required')
+                self.handle_expiry()
+
+    def handle_expiry(self):
+        # An active help run owns its scheduler, remaining time and upload ceiling.
+        if getattr(self, 'run_scheduler', None) is not None:
+            raise bot.Halt('login_required')
+        if self.closing.is_set() or self.requested_stop.is_set() or self.account_change_pending.is_set():
+            return
+        try:
+            self.recover_session(self.login_credentials, None, float('inf'), 0)
+            self.idle_retry_at = None
+            self.idle_retry_failures = 0
+        except bot.StopRequested:
+            return
+        except bot.Halt as exc:
+            if str(exc) in LOGIN_NETWORK_ERRORS:
+                # Keep the original owner/ledger, but expose no valid session during backoff.
+                self.site = None
+                delay = min(300, 15 * 2 ** min(self.idle_retry_failures, 5))
+                self.idle_retry_failures += 1
+                self.idle_retry_at = time.monotonic() + delay
+                if len(self.idle_login_attempts) >= 6:
+                    self.idle_retry_at = max(self.idle_retry_at, self.idle_login_attempts[0] + 900)
+                self.status('reconnect_wait', 'login_retry_when_online')
+                return
+            self.emit('session_expired')
+            self.close_account()
+            self.status('signed_out', str(exc))
 
     def checkin_tick(self):
         if not self.auto_checkin or not self.site or not self.checkin or self.requested_stop.is_set() or self.closing.is_set():
@@ -644,6 +693,11 @@ class DesktopWorker:
         self.emit('checkin', status='checking')
         try:
             result = self.checkin.run(self.site, enabled=lambda: self.auto_checkin and not self.closing.is_set() and not self.requested_stop.is_set())
+        except bot.Halt as exc:
+            if str(exc) in LOGIN_EXPIRED:
+                self.handle_expiry()
+                return
+            result = dict(status='network_or_login_review')
         except Exception:
             result = dict(status='network_or_login_review')
         self.emit('checkin', **result)
@@ -689,8 +743,16 @@ class DesktopWorker:
                     raise bot.StopRequested('stopped')
                 if time.monotonic() >= end:
                     raise bot.StopRequested('stopped')
+            if self.account_change_pending.is_set():
+                raise bot.StopRequested('stopped')
+            if scheduler is None:
+                now = time.monotonic()
+                self.idle_login_attempts = [stamp for stamp in self.idle_login_attempts if now - stamp < 900]
+                if len(self.idle_login_attempts) >= 6:
+                    raise bot.Halt('login_recovery_limit_reached')
+                self.idle_login_attempts.append(now)
             attempted += 1
-            self.status('recovering', 'login_recovery_in_progress')
+            self.status('recovering' if scheduler is not None else 'signing_in', 'login_recovery_in_progress')
             self.log(dict(stage='login_recovery_attempt', attempt=attempted))
             # process_candidates marks STOP while draining its children. That
             # internal stop is clearable only when no user/revocation stop exists.
@@ -709,8 +771,7 @@ class DesktopWorker:
                     raise bot.Halt('login_recovery_account_mismatch')
             except bot.Halt as exc:
                 self.log(dict(stage='login_recovery_failed', reason=str(exc), attempt=attempted))
-                if str(exc) not in ('login_required', 'site_http_502', 'site_http_503',
-                                    'site_http_504', 'site_timeout', 'site_transport_error'):
+                if scheduler is None or str(exc) not in LOGIN_NETWORK_ERRORS | {'login_required'}:
                     raise
                 if episode_attempt == 1 or attempted >= 6:
                     raise bot.Halt('login_recovery_failed') from None
@@ -718,11 +779,17 @@ class DesktopWorker:
                 self.site.last = max(getattr(self.site, 'last', 0.0), getattr(candidate, 'last', 0.0))
                 bot.STOP.clear()
                 continue
+            if self.requested_stop.is_set() or self.closing.is_set() or self.account_change_pending.is_set():
+                raise bot.StopRequested('stopped')
+            if time.monotonic() >= end:
+                raise bot.StopRequested('stopped')
             candidate.defer_wrong_detail = True
             self.site = candidate
-            scheduler.site = candidate
+            if scheduler is not None:
+                scheduler.site = candidate
             self.points = AccountPoints()
-            self.status('running')
+            self.wake_library(owner)
+            self.status('running' if scheduler is not None else 'ready')
             self.log(dict(stage='login_recovery_succeeded', attempt=attempted))
             if self.remember_login:
                 self.export_session()
@@ -849,30 +916,40 @@ class DesktopWorker:
 
     def service_request(self):
         """Cooperative account handoff; never interrupts a site write or resets run limits."""
+        if self.idle_retry_at is not None:
+            return
         try:
             command = self.pending_request.get_nowait()
         except queue.Empty:
             return
         self.emit('request_handoff', paused=True)
         self.request_scope = True
+        retry_after_login = False
         try:
+            if command.get('_resume_owner') and self.owner != command['_resume_owner']:
+                raise bot.Halt('login_recovery_account_mismatch')
             if self.request_stop.is_set() or self.closing.is_set() or bot.STOP.is_set():
                 self.status('download_failed', 'requested')
             else:
                 self.dispatch(command)
         except Exception as exc:
-            if any(s in str(exc) for s in ('login', 'verification', 'challenge')):
-                self.session_expired = True
-                self.requested_stop.set()
-                self.emit('session_expired', scope='help')
-            self.status('download_failed', str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__)
+            if (str(exc) in library_tasks.LOGIN_ERRORS and self.site and self.owner
+                    and not command.get('_resume_owner') and not self.request_stop.is_set()):
+                command['_resume_owner'] = self.owner
+                retry_after_login = True
+                self.pending_request.put_nowait(command)
+            else:
+                self.status('download_failed', str(exc) if isinstance(exc, bot.Halt) else type(exc).__name__)
         finally:
-            command.clear()
+            if not retry_after_login:
+                command.clear()
+                self.request_pending.clear()
             self.request_scope = False
-            self.request_pending.clear()
             if self.requested_stop.is_set():
                 bot.STOP.set()
             self.emit('request_handoff', paused=False)
+        if retry_after_login:
+            self.handle_expiry()
 
     def check_pending(self, request_id=None):
         if not self.site or not self.ledger:
@@ -927,6 +1004,8 @@ class DesktopWorker:
             except InvitationError as exc:
                 self.emit('invitation_admin', operation=action, reason=str(exc))
             return
+        if action in ('login', 'logout'):
+            self.account_change_pending.clear()
         if action in ('login', 'start', 'reconcile', 'personal_download', 'save_session', 'zotero_probe'):
             if not self.invitation_check():
                 self.invitation_status()
@@ -949,7 +1028,14 @@ class DesktopWorker:
                     scheduler.close()
                     self.run_scheduler = None
         elif action == 'reconcile':
-            self.check_pending(command.get('request_id'))
+            try:
+                self.check_pending(command.get('request_id'))
+            except bot.Halt as exc:
+                if str(exc) not in LOGIN_EXPIRED or not self.site:
+                    raise
+                self.handle_expiry()
+                if self.site and not self.requested_stop.is_set() and not self.closing.is_set():
+                    self.check_pending(command.get('request_id'))  # Read-only original selection.
         elif action == 'zotero_probe':
             try:
                 info = zotero_bridge.Client().probe()
@@ -985,10 +1071,8 @@ class DesktopWorker:
                 self.status('download_complete')
                 self.emit('personal_result', **result)
             except personal_download.DownloadError as exc:
-                if self.request_scope and any(s in str(exc) for s in ('login', 'verification', 'challenge')):
-                    self.session_expired = True
-                    self.requested_stop.set()
-                    self.emit('session_expired', scope='help')
+                if self.request_scope and str(exc) in library_tasks.LOGIN_ERRORS:
+                    raise bot.Halt(str(exc)) from None
                 self.status('download_failed', str(exc))
             except OSError:
                 self.status('download_failed', 'download_filesystem_error')
@@ -1087,13 +1171,16 @@ class DesktopWorker:
                 self.status('stopping', self.stop_reason)
             bot.STOP.set()
             return
-        if self.busy.is_set() or self.closing.is_set() or self.request_pending.is_set():
+        changing_offline_account = command.get('action') in ('login','logout') and self.idle_retry_at is not None
+        if self.busy.is_set() or self.closing.is_set() or (self.request_pending.is_set() and not changing_offline_account):
             self.emit('error', reason='worker_busy')
             return
         bot.STOP.clear()
         self.requested_stop.clear()
         self.stop_reason = None
         self.busy.set()
+        if command.get('action') in ('login', 'logout'):
+            self.account_change_pending.set()
         self.commands.put_nowait(command)
 
     def search_titles(self, command):
