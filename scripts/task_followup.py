@@ -19,6 +19,7 @@ import request_download as rd
 from paper_core import doi_normalize, opening_doi_tokens, validate_pdf
 from pypdf import PdfReader
 
+from platform_runtime import protect_path
 from product_contract import DEFAULTS
 
 RECONCILE_SECONDS = DEFAULTS['reconcile_interval_seconds']
@@ -39,7 +40,10 @@ def atomic_json(path, value):
         raise pd.DownloadError('download_filesystem_error')
     descriptor, temp = tempfile.mkstemp(prefix='.followup-', dir=path.parent)
     try:
-        os.fchmod(descriptor, 0o600)
+        if os.name == 'nt':
+            protect_path(temp)
+        else:
+            os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
             descriptor = None
             json.dump(value, stream, ensure_ascii=False)
@@ -126,7 +130,7 @@ class LocalPDFIndex:
         if len(payload)>2*1024*1024:
             return (tuple(entries.items()),(),False,'download_filesystem_error')
         allowed={'PATH','HOME','USER','LOGNAME','TMPDIR','LANG','SYSTEMROOT','SystemRoot',
-                 'WINDIR','TEMP','TMP','LOCALAPPDATA','LD_LIBRARY_PATH','DYLD_LIBRARY_PATH'}
+                 'WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','LD_LIBRARY_PATH','DYLD_LIBRARY_PATH'}
         env={k:v for k,v in os.environ.items() if k in allowed or k.startswith(('LC_','_PYI_'))}
         child=None
         with tempfile.TemporaryFile() as output:
