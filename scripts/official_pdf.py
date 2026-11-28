@@ -44,7 +44,9 @@ async def _receive(jar, path, target, stop, free_fast):
                 await context.add_cookies(cookies)
                 page = await context.new_page()
                 downloads = []
-                page.on('download', downloads.append)
+                def capture_download(download):
+                    downloads.append(download)
+                page.on('download', capture_download)
                 response = await page.goto(ORIGIN+path,wait_until='domcontentloaded',timeout=20000)
                 if not response or response.status in (401,403,429):
                     raise DownloadError('browser_verification_required')
