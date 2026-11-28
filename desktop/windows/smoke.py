@@ -123,7 +123,7 @@ def run(output, engine=None):
         child.stdout.close()
     mcp = subprocess.run(command+['mcp',str(output/'unconnected.sock')],input=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=15,**runtime.hidden_process())
-    assert mcp.returncode == 0 and {t['name'] for t in json.loads(mcp.stdout)['result']['tools']} == {'status','list_tasks','list_collections','submit_dois','cancel_task','reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'}
+    assert mcp.returncode == 0 and {t['name'] for t in json.loads(mcp.stdout)['result']['tools']} == {'status','list_tasks','list_collections','submit_dois','cancel_task','retry_task','reconcile_tasks','archive_tasks','restore_tasks','set_followup_paused'}
     checks['packaged_mcp_tool_schema'] = True
     report = dict(platform=sys.platform,windows_native=native,checks=checks,engine_ready_seconds=round(ready,3),
         idle_shutdown_seconds=round(stopped,3),live_site_writes=0,live_zotero_writes=0)
