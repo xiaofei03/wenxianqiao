@@ -300,9 +300,21 @@ class DesktopWorker:
         if contact_missing and command.get('destination_mode') != 'zotero':
             raise personal_download.DownloadError('contact_email_required')
         from request_inputs import prepare_inputs
-        # Resolve only public GET inputs; no paid POST/import takes place here.
+
+        def resolve_original(ident):
+            if not self.site or not self.owner:
+                raise personal_download.DownloadError('request_login_required')
+            try:
+                html = self.site.call('/assist/detail?id=' + ident)
+                item = request_download.owned_detail(html, ident, self.owner)
+            except bot.Halt as error:
+                raise personal_download.DownloadError(str(error)) from None
+            if not item.get('doi'):
+                raise personal_download.DownloadError('request_identity_mismatch')
+            return item['doi']
+
         prepared = prepare_inputs(command.get('dois', command.get('doi','')),
-                                  self.root/'input-staging', self.closing)
+                                  self.root/'input-staging', self.closing,resolve_original=resolve_original)
         dois = prepared['dois']
         if not dois:
             return dict(task_ids=[], rejected_inputs=prepared['rejected_inputs'])
@@ -312,7 +324,7 @@ class DesktopWorker:
             from account_points import balance as read_balance
             return read_balance(self.site.call('/assist/create'))
         values = dict(command, dois=dois, _resolved_input_pdfs=prepared['input_pdfs'],
-                      _contact_missing=contact_missing)
+                      _original_posts=prepared['original_posts'], _contact_missing=contact_missing)
         ids = self.library_engine().submit(values, self.owner, balance)
         return dict(task_ids=ids, rejected_inputs=prepared['rejected_inputs'])
 

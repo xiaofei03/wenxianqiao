@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 65
+    "build": 66
   },
   "invitation": {
     "required": true,
@@ -113,7 +113,7 @@
     "imported": "已导入",
     "accepted": "已采纳",
     "missing_pdf": "缺少 PDF",
-    "request_input_help": "每行一个 DOI、DOI链接、SSRN链接或公开PDF直链；普通网页请提供DOI。",
+    "request_input_help": "每行一条，可填 DOI、论文链接、公开 PDF 直链或本人科研通求助原帖。已有应助请粘贴原帖链接。",
     "local_fallback_action": "改为保存到本地",
     "local_fallback_notice": "已改为保存到本地。请选择或检查保存目录，再点击“加入检索队列”；尚未开始下载，也未导入 Zotero。",
     "batch_submitted": "已加入 {count} 条；尚不代表 PDF 已完成。",
@@ -338,7 +338,7 @@
     "login_or_verification_required": "登录未通过；如需验证码，请在网站手动完成。",
     "worker_busy": "任务正在处理，请到安全节点后再试。",
     "request_login_required": "请先登录科研通。",
-    "request_existing_post_missing": "尚未找到当前账号下与该 DOI 对应的原求助帖。可提供原帖编号后重新领取。",
+    "request_existing_post_missing": "尚未找到当前账号下与该 DOI 对应的求助。可在求助工作台粘贴本人原帖链接领取。",
     "request_official_browser_unavailable": "官网取件需要已安装的 Microsoft Edge 或 Google Chrome。",
     "request_official_login_required": "官网下载页要求重新登录。请在文献桥恢复科研通登录后重试。",
     "request_budget_exceeded": "本篇预算不足，未追加付费。",
@@ -425,7 +425,7 @@
     "task_not_found": "未找到该任务，请刷新列表。",
     "batch_doi_invalid": "请输入 1–30 个有效 DOI。",
     "batch_input_invalid": "请输入 1–30 条 DOI 或支持的论文链接。",
-    "input_url_unsupported": "普通网页暂不能识别；请提供 DOI、SSRN 摘要链接或公开 PDF 直链。",
+    "input_url_unsupported": "请输入 DOI、含 DOI 的论文链接、SSRN 摘要链接、公开 PDF 直链或本人科研通求助原帖链接。",
     "input_pdf_identity_required": "PDF 开篇没有唯一 DOI；请补充 DOI 或人工核对后保存，尚未加入队列。",
     "input_pdf_identity_failed": "PDF 与独立元数据的身份或完整性不符，尚未加入队列。",
     "input_pdf_unavailable": "公开 PDF 读取未完成；如网站要求登录或验证，请在浏览器手动处理。",

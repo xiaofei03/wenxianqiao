@@ -266,6 +266,11 @@ class OwnRequestIndex:
         self.__init__()
         self.owner, self.started = owner, now
 
+    @property
+    def finished_with_missing_dois(self):
+        return (self.error=='request_history_incomplete' and self.list_complete
+                and len(self.details)==len(self.ids))
+
     def step(self, site, owner, now, stop):
         if self.owner != owner or ((self.complete or self.error) and now-self.started >= RECONCILE_SECONDS):
             self.reset(owner, now)
@@ -337,9 +342,8 @@ class OwnRequestIndex:
 
 
 def observed_request(html, ident, owner, doi):
-    rd.authenticated(html)
-    item = bot.detail_page(html, ident)
-    if item.get('owner') != owner or item.get('doi') != doi:
+    item = rd.owned_detail(html, ident, owner)
+    if item.get('doi') != doi:
         raise pd.DownloadError('request_identity_mismatch')
     links = []
     for anchor in bot.Page(html).root.all('a'):

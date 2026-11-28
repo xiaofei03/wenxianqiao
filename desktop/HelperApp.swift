@@ -1914,9 +1914,9 @@ struct PersonalDownloadView: View {
                 HStack { Text("论文 DOI").font(.headline); Spacer(); Text("\(model.doiCount) / 30 篇").font(.callout).foregroundStyle(Theme.muted) }
                 ZStack(alignment:.topLeading) {
                     TextEditor(text:$model.downloadDOI).font(.system(size:13,design:.monospaced))
-                        .accessibilityLabel("论文 DOI，每行一个，最多三十篇").accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
+                        .accessibilityLabel(ProductContract.label("request_input_help")).accessibilityIdentifier("personal-doi-input").disabled(model.librarySubmitting)
                     if model.downloadDOI.isEmpty {
-                        Text("每行一个 DOI 或论文链接，最多 30 篇").font(.system(size:13)).foregroundStyle(Theme.muted)
+                        Text(ProductContract.label("request_input_help")).font(.system(size:13)).foregroundStyle(Theme.muted)
                             .padding(.horizontal,5).padding(.top,8).allowsHitTesting(false)
                     }
                 }.frame(height:76).padding(6).overlay(RoundedRectangle(cornerRadius:6).stroke(Theme.muted.opacity(0.3)))

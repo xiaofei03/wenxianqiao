@@ -34,6 +34,11 @@ def classify(value):
             raise ValueError()
         path = unquote(parsed.path)
         host = parsed.hostname.lower()
+        if host in ('www.ablesci.com', 'ablesci.com') and path == '/assist/detail':
+            match = re.fullmatch(r'id=([A-Za-z0-9]{4,20})', parsed.query)
+            if parsed.scheme != 'https' or parsed.port not in (None,443) or not match:
+                raise DownloadError('input_url_unsupported')
+            return dict(kind='original', request_id=match[1])
         if host in ('doi.org', 'dx.doi.org'):
             return dict(kind='doi', doi=doi_normalize(path.lstrip('/')))
         if host in ('ssrn.com', 'www.ssrn.com', 'papers.ssrn.com'):
@@ -65,7 +70,7 @@ def entries(value):
     for number, token in enumerate(raw, 1):
         try:
             entry = classify(token)
-            key = entry.get('doi') or entry['url']
+            key = entry.get('doi') or entry.get('request_id') or entry['url']
             if key not in seen:
                 result.append(dict(entry, number=number))
                 seen.add(key)
@@ -118,28 +123,45 @@ def identify_pdf(url, root, stop=None):
         raise DownloadError('input_pdf_unavailable') from None
 
 
-def prepare_inputs(value, root, stop=None, resolver=identify_pdf):
+def prepare_inputs(value, root, stop=None, resolver=identify_pdf, resolve_original=None):
     if stop is not None and stop.is_set():
         raise DownloadError('download_cancelled')
     accepted, rejected = entries(value)
-    sources, dois = {}, []
+    sources, rows, originals, ambiguous = {}, {}, {}, set()
     pdfs = [entry for entry in accepted if entry['kind'] == 'pdf']
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='input-pdf') as pool:
         jobs = {entry['number']: pool.submit(resolver, entry['url'], root, stop) for entry in pdfs}
         for entry in accepted:
+            if stop is not None and stop.is_set():
+                raise DownloadError('download_cancelled')
             try:
                 if entry['kind'] == 'pdf':
                     source = jobs[entry['number']].result()
                     doi = doi_normalize(source['doi'])
                     sources[doi] = source
+                elif entry['kind']=='original':
+                    if resolve_original is None:
+                        raise DownloadError('request_login_required')
+                    ident=entry['request_id']
+                    doi=doi_normalize(resolve_original(ident))
+                    if doi in originals and originals[doi]!=ident:
+                        ambiguous.add(doi)
+                    originals[doi]=ident
                 else:
                     doi = entry['doi']
-                if doi not in dois:
-                    dois.append(doi)
+                rows.setdefault(doi,[]).append(entry['number'])
             except Exception as error:
-                reason = str(error) if isinstance(error, DownloadError) else 'input_pdf_unavailable'
+                reason = 'request_status_unconfirmed' if entry['kind']=='original' else 'input_pdf_unavailable'
+                if isinstance(error,DownloadError):
+                    reason=str(error)
+                if entry['kind']=='original' and reason in ('browser_verification_required','login_required','request_login_required'):
+                    raise DownloadError(reason) from None
                 rejected.append(dict(number=entry['number'], reason=reason))
     if stop is not None and stop.is_set():
         raise DownloadError('download_cancelled')
-    return dict(dois=dois, rejected_inputs=sorted(rejected, key=lambda r:r['number']),
-                input_pdfs=sources)
+    for doi in ambiguous:
+        rejected.extend(dict(number=n,reason='request_duplicate_review') for n in rows.pop(doi))
+        originals.pop(doi)
+        sources.pop(doi,None)
+    return dict(dois=list(rows), rejected_inputs=sorted(rejected, key=lambda r:r['number']),
+                input_pdfs=sources, original_posts=originals)

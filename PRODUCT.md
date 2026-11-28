@@ -160,7 +160,15 @@ helping are serialized; free-only downloads retain their independent worker.
 Expose polling, retained original requests, point reservations and stop controls.
 Never label a local fixture test as verified live paid-request completion.
 
-Resubmitting a free-only miss with assistance enabled checks the signed-in user's
+### 在桌面端自动求助和入库
+
+在「求助工作台」输入 DOI，选择 Zotero 分类，按需打开「启用科研通求助」，点击「加入检索队列」。保持文献桥在后台运行、Zotero 已打开且扩展已连接。AI 连接可以关闭。队列先检查原条目的可读 PDF，再对缺件检索免费全文。启用求助后，应用核对本账号已有原帖，按保存的预算为仍无全文且无原帖的新任务发帖。应助尚未到达时任务保留，应用重新启动并恢复账号后继续跟进。文件进入私有暂存区，核验后挂到 Zotero 原条目并回读附件。
+
+已在科研通发过求助时，也可直接在同一输入框粘贴本人原帖链接，可逐行粘贴多条。文献桥从已登录账号读取原帖的 DOI，核对发帖人，为该原帖建立只领取的任务。此方式保留原悬赏，由求助者决定网站采纳。若工具提示需登录、验证身份或核对多个附件，请查看该任务的状态。
+
+桌面端首次选择仅免费检索时，如仍缺全文，可打开「启用科研通求助」并再次将该 DOI 加入队列。对从未发帖或产生费用记录的任务，应用复用原任务和 Zotero 条目，按这次提交的预算继续查找原帖或求助。
+
+Resubmitting a free-only miss through MCP with assistance enabled checks the signed-in user's
 existing posts for that DOI. A single-DOI MCP submission can specify the original
 `request_id`. The engine checks the post's owner and DOI before binding it to the
 task. This recovery can receive an existing answer without posting again or

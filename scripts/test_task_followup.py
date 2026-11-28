@@ -1,6 +1,8 @@
 """Offline state-machine evidence; all sites, accounts and PDFs are fixtures."""
 import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 import threading
 import time
@@ -71,6 +73,140 @@ class FollowupTests(unittest.TestCase):
                 self.observe(t)
             self.assertFalse(self.job().get('request_id'))
         self.assertFalse(any(fields for _,fields in self.site.calls))
+
+    def native_submit(self,values,**options):
+        from desktop_worker import DesktopWorker
+        events=[]
+        worker=DesktopWorker(self.root,emit=events.append)
+        worker.library=self.q
+        worker.site,worker.owner=self.site,'owner1'
+        worker.invitation_check=lambda:True
+        self.assertFalse(worker.mcp_enabled)
+        worker.controls.put(dict(self.command,action='library_submit',dois=values,**options))
+        with patch.dict(os.environ,SCANSCI_EMAIL='contact@example.org'):
+            worker.service_controls()
+        return events[-1]
+
+    def test_native_original_without_ai_resumes_late_answer_on_the_same_parent(self):
+        original='https://www.ablesci.com/assist/detail?id=REQ123'
+        managed=self.root/'storage'/'ATTACH01'/'paper.pdf'
+        managed.parent.mkdir(parents=True)
+        self.bridge.items[DOI]='ITEMKEY1'
+        self.bridge.inspect_doi=lambda doi,item_key=None: fixtures.TasksTests.record(self,False)
+        def attach(path,meta,collection,parent):
+            self.assertEqual((meta['doi'],parent),(DOI,'ITEMKEY1'))
+            shutil.copyfile(path,managed)
+            return dict(path=str(managed),zotero_attachment='ATTACH01')
+        self.bridge.attach=Mock(side_effect=attach)
+        self.site.html=detail(owner='someone_else')
+        self.assertEqual(self.native_submit([original],enable_request=False)['rejected_inputs'],
+                         [dict(number=1,reason='request_identity_mismatch')])
+        self.assertFalse(self.q.store.rows())
+        self.site.html=detail(files=False)
+        self.assertEqual(len(self.native_submit([original],enable_request=False)['task_ids']),1)
+        for _ in range(6):self.tick()
+        task=self.job()
+        self.assertEqual((task['state'],task['request_id'],task['item_key']),('waiting','REQ123','ITEMKEY1'))
+        self.tick(601)
+        self.assertEqual(self.job()['state'],'awaiting_pdf')
+        self.q.close()
+        self.q=lt.LibraryTasks(self.root,lambda *a,**kw:None,clock=lambda:self.clock,bridge=self.bridge)
+        self.site.html=detail(files=True)
+        original_call=self.site.call
+        self.site.call=lambda path,fields=None: ('所有文件均已加密，必须通过科研通官网下载'
+            if path.startswith('/assist/download?') else original_call(path,fields))
+        self.site.receive_official_pdf=lambda path,target,*args,**options:make_pdf(target)
+        self.tick()
+        delivered=self.job()
+        self.assertEqual((delivered['state'],delivered['item_key'],delivered['attachment_key']),('complete','ITEMKEY1','ATTACH01'))
+        self.assertEqual(hashlib.sha256(managed.read_bytes()).hexdigest(),delivered['source_sha256'])
+        self.assertEqual((delivered['reserved'],delivered['acceptance']),(0,'manual'))
+        self.bridge.attach.assert_called_once()
+        self.assertFalse(any(fields is not None for _,fields in self.site.calls))
+
+    def test_new_doi_discovers_already_answered_original_without_a_hint(self):
+        task=self.seed()
+        self.site.listing=AUTH+'<h1>我的文献求助</h1><a href="/assist/detail?id=REQ123">Existing request</a>'
+        self.site.html=detail(files=True)
+        for _ in range(8):
+            self.tick()
+            if self.job()['state']=='waiting':break
+        tracked=self.job()
+        self.assertEqual((tracked['id'],tracked.get('request_id'),tracked['state']),(task['id'],'REQ123','waiting'))
+        self.assertTrue(tracked['receive_existing_only'])
+        self.assertFalse(tracked['auto_accept'])
+        self.assertFalse(tracked.get('external_cost_unknown'))
+        self.assertFalse(any(fields is not None for _,fields in self.site.calls))
+
+    def test_history_with_a_doi_less_record_only_permits_a_confirmed_pickup(self):
+        task=self.seed()
+        index=self.q.request_index
+        index.reset('owner1',self.clock)
+        index.ids=['OTHER1','REQ123']
+        index.details={key:dict(id=key,doi=None) for key in index.ids}
+        index.list_complete=True
+        index.error='request_history_incomplete'
+        with self.assertRaisesRegex(pd.DownloadError,'request_history_incomplete'):
+            self.q._site_step(task,self.site,'owner1',threading.Event())
+        index.details['REQ123']['doi']=DOI
+        for _ in range(5):
+            self.tick()
+            if self.job()['state']=='waiting':break
+        self.assertEqual((self.job()['state'],self.job()['request_id']),('waiting','REQ123'))
+        self.assertFalse(any(fields is not None for _,fields in self.site.calls))
+
+    def test_native_doi_posts_once_after_free_miss_then_imports_a_late_answer(self):
+        self.bridge.items[DOI]='ITEMKEY1'
+        self.bridge.inspect_doi=lambda doi,item_key=None: fixtures.TasksTests.record(self,False)
+        self.q.lookup=Mock(side_effect=pd.DownloadError('no_verified_pdf'))
+        self.site.html=detail(files=False)
+        ident,=self.native_submit([DOI])['task_ids']
+        self.tick()
+        for future,_ in self.q.futures.values():future.result(timeout=3)
+        for _ in range(10):
+            self.tick()
+            if self.job()['state']=='waiting':break
+        self.assertEqual((self.job()['state'],self.job()['request_id']),('waiting','REQ123'))
+        self.tick(602)
+        self.assertEqual(self.job()['state'],'awaiting_pdf')
+        self.site.html=detail(files=True)
+        original_call=self.site.call
+        self.site.call=lambda path,fields=None: ('所有文件均已加密，必须通过科研通官网下载'
+            if path.startswith('/assist/download?') else original_call(path,fields))
+        self.site.receive_official_pdf=lambda path,target,*args,**options:make_pdf(target)
+        self.tick(601)
+        task=self.job()
+        self.assertEqual((task['id'],task['state'],task['item_key'],task['attachment_key']),
+                         (ident,'complete','ITEMKEY1','ATTACH01'))
+        self.assertEqual(task['reserved'],10)
+        self.assertEqual(sum(path=='/assist/create' and fields is not None for path,fields in self.site.calls),1)
+        self.q.lookup.assert_called_once()
+
+    def test_native_fallback_after_free_only_miss_uses_current_batch_authorization(self):
+        ident,=self.native_submit([DOI],enable_request=False)['task_ids']
+        old=self.job()
+        old.update(state='review',reason='no_verified_pdf',metadata=META)
+        self.q.store.save(old)
+        ids=self.native_submit([DOI,'10.1234/second'],batch_cap=40)['task_ids']
+        self.assertEqual(ids[0],ident)
+        revived,new=[self.q.store.get(i) for i in ids]
+        self.assertTrue(revived['paid'])
+        self.assertEqual((revived['state'],revived['batch'],revived['batch_cap'],revived['batch_size']),
+                         ('queued',new['batch'],40,2))
+        self.assertNotEqual(old['batch'],new['batch'])
+        self.assertFalse(any(fields is not None for _,fields in self.site.calls))
+
+    def test_native_resubmission_preserves_an_uncertain_ledger(self):
+        self.native_submit([DOI],enable_request=False)
+        task=self.job()
+        task.update(state='review',reason='no_verified_pdf')
+        self.q.store.save(task)
+        self.ledger(task,state='posting_uncertain',reserved=10)
+        self.native_submit([DOI])
+        self.assertFalse(self.job()['paid'])
+        self.assertEqual(self.job()['batch'],task['batch'])
+        with patch.object(self.site,'call',side_effect=AssertionError('no new post')):
+            self.assertFalse(self.q._unspent_free_miss(self.job()))
 
     def test_automatic_recovery_checks_history_but_cannot_post_when_absent(self):
         self.submit(enable_request=False)

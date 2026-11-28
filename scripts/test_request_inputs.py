@@ -24,6 +24,27 @@ def pdf_bytes(doi=DOI,title=META['title']):
 
 
 class InputTests(unittest.TestCase):
+    def test_original_and_doi_share_one_task_regardless_of_order(self):
+        url='https://www.ablesci.com/assist/detail?id=REQ123'
+        for values in ([url,DOI,url],[DOI,url]):
+            inspect=Mock(return_value=DOI)
+            out=inputs.prepare_inputs(values,Path('/unused'),resolve_original=inspect)
+            self.assertEqual((out['dois'],out['original_posts'],out['rejected_inputs']),([DOI],{DOI:'REQ123'},[]))
+            inspect.assert_called_once_with('REQ123')
+
+    def test_two_originals_for_one_doi_cannot_downgrade_to_a_paid_submission(self):
+        urls=['https://www.ablesci.com/assist/detail?id='+s for s in ('REQ123','REQ456')]
+        out=inputs.prepare_inputs([DOI,*urls,'10.1234/other'],Path('/unused'),resolve_original=lambda ident:DOI)
+        self.assertEqual(out['dois'],['10.1234/other'])
+        self.assertEqual(out['original_posts'],{})
+        self.assertEqual(out['rejected_inputs'],[dict(number=n,reason='request_duplicate_review') for n in (1,2,3)])
+
+    def test_original_requires_the_official_https_detail_link(self):
+        for url in ('http://www.ablesci.com/assist/detail?id=REQ123',
+                    'https://www.ablesci.com/assist/detail?id=REQ123&id=REQ456',
+                    'https://www.ablesci.com/assist/download?id=REQ123',
+                    'https://different.example/assist/detail?id=REQ123'):
+            with self.subTest(url=url),self.assertRaises(DownloadError):inputs.classify(url)
     def test_doi_urls_ssrn_and_publisher_paths_have_explicit_identity(self):
         for value in (DOI,'https://doi.org/'+DOI+'?download=1#reader',
                       'https://publisher.example/doi/full/'+DOI,

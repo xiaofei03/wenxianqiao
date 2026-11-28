@@ -90,6 +90,14 @@ def authenticated(html):
     return root
 
 
+def owned_detail(html, ident, owner):
+    authenticated(html)
+    item = bot.detail_page(html, ident)
+    if not owner or item.get('owner') != owner:
+        raise pd.DownloadError('request_identity_mismatch')
+    return item
+
+
 def form_csrf(root, form):
     """Use only the token advertised by this authenticated create response.
 
@@ -281,9 +289,8 @@ class Requests:
 
     def detail(self, ident, meta):
         html = self.site.call('/assist/detail?id=' + ident)
-        authenticated(html)
-        item = bot.detail_page(html, ident)
-        if item['owner'] != self.owner or item['doi'] != meta['doi']:
+        item = owned_detail(html, ident, self.owner)
+        if item['doi'] != meta['doi']:
             raise pd.DownloadError('request_identity_mismatch')
         return html, item
 
