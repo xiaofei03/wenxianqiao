@@ -176,8 +176,12 @@ class TaskCard(QFrame):
     @staticmethod
     def timestamp(value):
         if type(value) in (int,float) and value > 0:
-            from datetime import datetime
-            return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+            from datetime import datetime, timezone
+            try:
+                instant = datetime.fromtimestamp(value, tz=timezone.utc)
+                return instant.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+            except (OSError, ValueError, OverflowError):
+                return str(value)
         return str(value) if value else ''
 
     def update_record(self, record):

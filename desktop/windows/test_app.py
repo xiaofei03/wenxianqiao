@@ -1201,7 +1201,7 @@ class UITests(unittest.TestCase):
         self.window.send.reset_mock()
         with patch('app.QDesktopServices.openUrl') as opened:
             card.primary.click()
-            self.assertEqual(opened.call_args.args[0].toLocalFile(),original)
+            self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), Path(original))
         self.assertEqual(self.window.destination.text(),selected)
         self.assertTrue(card.details_toggle.isChecked())
         self.window.send.assert_not_called()
