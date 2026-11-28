@@ -99,7 +99,7 @@
     "imported": "已导入",
     "accepted": "已采纳",
     "missing_pdf": "缺少 PDF",
-    "request_input_help": "每行一条，可填 DOI、论文链接、公开 PDF 直链或本人科研通求助原帖。已有应助请粘贴原帖链接。",
+    "request_input_help": "每行一条，可填 DOI、含 DOI 的论文链接、SSRN 链接、公开 PDF 直链或本人科研通求助原帖链接。",
     "local_fallback_action": "改为保存到本地",
     "local_fallback_notice": "已改为保存到本地。请选择或检查保存目录，再点击“加入检索队列”；尚未开始下载，也未导入 Zotero。",
     "batch_submitted": "已加入 {count} 条；尚不代表 PDF 已完成。",

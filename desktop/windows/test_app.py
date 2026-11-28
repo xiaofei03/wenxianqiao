@@ -157,7 +157,12 @@ class UITests(unittest.TestCase):
         QT.processEvents()
         local,zotero=self.window.destination_buttons
         self.assertEqual(local.parentWidget().width(),300)
+        self.assertTrue(zotero.isChecked())
+        self.assertFalse(local.isChecked())
+        local.click()
+        QT.processEvents()
         self.assertTrue(local.isChecked())
+        self.assertFalse(zotero.isChecked())
         zotero.click()
         QT.processEvents()
         self.assertTrue(zotero.isChecked())
@@ -564,6 +569,7 @@ class UITests(unittest.TestCase):
         self.assertIn('普通网页',self.window.request_status.text())
         self.assertEqual(self.window.dois.toPlainText(),original)
         self.assertIn('SSRN',self.window.dois.placeholderText())
+        self.assertIn('科研通求助原帖链接',self.window.dois.placeholderText())
         self.assertEqual(self.window.dois.toolTip(),LABELS['request_input_help'])
 
     def test_scoped_logs_and_no_idle_repaint(self):
