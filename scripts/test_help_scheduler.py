@@ -57,6 +57,7 @@ class SchedulingTests(unittest.TestCase):
             self.s.tick(history=True)
             self.assertEqual(self.s.page, 1)
             self.site.call.assert_not_called()
+            self.s.take(1)
             self.s.tick(history=True)
             self.assertEqual(self.s.page, 2)
             self.clock[0] = 29
@@ -66,10 +67,33 @@ class SchedulingTests(unittest.TestCase):
             self.clock[0] = 30
             self.s.tick()
             self.assertEqual(fetch.call_count, 2)
+            self.s.take(1)
             self.clock[0] = 120
             self.s.tick(history=True)
+            self.s.take(1)
             self.s.tick(history=True)
             self.assertEqual(self.site.call.call_args.args[0], '/assist/index?status=waiting&page=3')
+
+    def test_history_read_waits_for_fresh_candidates(self):
+        self.clock[0] = 120
+        self.s.latest_at = 120
+        self.s.history_at = 0
+        self.s.cursor = '/assist/index?status=waiting&page=2'
+        self.s.add([{'id': 'fresh'}], 'new')
+        self.s.tick(history=True)
+        self.site.call.assert_not_called()
+        self.assertEqual(self.s.take(1)[0]['id'], 'fresh')
+        self.s.tick(history=True)
+        self.site.call.assert_called_once_with('/assist/index?status=waiting&page=2')
+
+    def test_history_read_eventually_runs_under_continuous_fresh_load(self):
+        self.clock[0] = 180
+        self.s.latest_at = 180
+        self.s.history_at = 0
+        self.s.cursor = '/assist/index?status=waiting&page=2'
+        self.s.add([{'id': 'fresh'}], 'new')
+        self.s.tick(history=True)
+        self.site.call.assert_called_once_with('/assist/index?status=waiting&page=2')
 
     def test_no_guessed_or_offsite_pagination(self):
         for href in ('https://evil.test/assist/index?status=waiting&page=2',

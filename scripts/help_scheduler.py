@@ -217,6 +217,10 @@ class Scheduler:
         if history and now - self.history_at >= 120:
             # Resume a bounded number of saved read-only failures as old work.
             self.add(self.ledger.candidates([], self.live, 20), 'old')
+            if self.new and self.history_at != float('-inf') and now - self.history_at < 180:
+                # A history page costs a paced network request. Defer it while
+                # fresh candidates are waiting, for at most another minute.
+                return
             if self.cursor:
                 html = self.site.call(self.cursor)
                 self.add(bot.scan_page(html), 'old')

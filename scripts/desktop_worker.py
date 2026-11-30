@@ -902,7 +902,9 @@ class DesktopWorker:
                     next_reconcile = bot.reconcile_due(self.site, self.ledger, 1, self.owner, next_reconcile,
                                                       bot.UPLOAD_FOLLOWUP['queue_interval_seconds'])
                 scheduler.tick(history=True)
-                candidates = scheduler.take(3)
+                # Pick subsequent candidates only when a lookup slot is free so
+                # newly discovered work can compete with the current backlog.
+                candidates = scheduler.take(1)
                 bot.process_candidates(self.site, self.ledger, candidates, end, args)
                 failures = 0
                 self.snapshot()
