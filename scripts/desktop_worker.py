@@ -117,6 +117,24 @@ class DesktopWorker:
                 continue
             if self.invitation_status(force=True):
                 continue
+            # Brief service outages should not immediately terminate a long run.
+            # Retry only transport failures; explicit denial remains terminal.
+            for delay in (5, 15, 30):
+                reason = self.invitation.last_error
+                self.log(dict(stage='invitation_check_failed', reason=reason))
+                if reason not in ('invitation_network_unavailable', 'invitation_service_error'):
+                    break
+                if self.closing.wait(delay) or self.requested_stop.is_set():
+                    return
+                if self.invitation_status(force=True):
+                    self.log(dict(stage='invitation_check_recovered'))
+                    break
+            if self.invitation.active:
+                continue
+            if self.closing.is_set() or self.requested_stop.is_set():
+                return
+            self.stop_reason = self.invitation.last_error
+            self.log(dict(stage='invitation_check_stopped', reason=self.stop_reason))
             self.request_stop.set()
             self.requested_stop.set()
             bot.STOP.set()

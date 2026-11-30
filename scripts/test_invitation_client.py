@@ -11,6 +11,28 @@ from platform_runtime import private_file
 
 
 class InvitationClientTests(unittest.TestCase):
+    def test_watch_retries_network_failure_and_preserves_failure_reason(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover), tempfile.TemporaryDirectory() as folder:
+                worker = DesktopWorker(folder, lambda _: None)
+                worker.invitation.active = True
+                worker.invitation.next_check = 0
+                worker.invitation.last_error = 'invitation_network_unavailable'
+                calls = []
+                def check(force=False):
+                    calls.append(force)
+                    worker.invitation.active = recover and len(calls) == 2
+                    return worker.invitation.active
+                def wait(_delay):
+                    return worker.requested_stop.is_set() or bool(recover and len(calls) == 2)
+                with patch.object(worker.closing, 'wait', side_effect=wait), \
+                     patch.object(worker, 'invitation_status', side_effect=check):
+                    worker.invitation_watch()
+                self.assertEqual(len(calls), 2 if recover else 4)
+                self.assertEqual(worker.stop_reason, None if recover else 'invitation_network_unavailable')
+                self.assertEqual(worker.requested_stop.is_set(), not recover)
+                bot.STOP.clear()
+
     def test_only_https_fixed_host_and_no_redirect_target(self):
         self.assertEqual(_endpoint('https://aidoc-magic.cn/wenxianqiao-license','v1/check'),
                          'https://aidoc-magic.cn/wenxianqiao-license/v1/check')
