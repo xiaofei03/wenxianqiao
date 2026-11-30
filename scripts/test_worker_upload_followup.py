@@ -13,7 +13,7 @@ class UploadFollowupTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.addCleanup(bot.STOP.clear)
         self.w=DesktopWorker(self.temp.name,lambda _:None)
-        self.w.invitation.active=True;self.w.site=Mock();self.w.ledger=Mock();self.w.owner='ME'
+        self.w.site=Mock();self.w.ledger=Mock();self.w.owner='ME'
         self.w.invitation_check=Mock(return_value=True)
         self.w.state='ready';self.w.snapshot=Mock();self.w.log=Mock()
 

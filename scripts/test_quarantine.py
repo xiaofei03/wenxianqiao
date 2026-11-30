@@ -152,7 +152,8 @@ class QuarantineTests(unittest.TestCase):
             with patch('desktop_worker.time.monotonic',side_effect=lambda:clock[0]), \
                  patch.object(bot.STOP,'wait',side_effect=advance), \
                  patch('assist_bot.scan_filtered',return_value=[]) as scan, \
-                 patch('assist_bot.process_candidates'), patch('assist_bot.reconcile_due'):
+                 patch('assist_bot.process_candidates'), patch('assist_bot.reconcile_due'), \
+                 patch.object(worker, 'upload_followup_tick'):
                 worker.run(dict(hours=168,max_uploads=10000))
             self.assertEqual(scan.call_count,336)
             self.assertEqual(events[-1]['reason'],'duration_complete')

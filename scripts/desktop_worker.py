@@ -35,7 +35,6 @@ from help_scheduler import Scheduler
 from checkin import DailyCheckin
 from account_points import AccountPoints
 from tls_runtime import configure_tls, tls_diagnostics
-from invitation_client import InvitationClient, InvitationError
 
 PROTOCOL = 1
 LOGIN_EXPIRED = frozenset(('login_required', 'browser_login_required'))
@@ -97,50 +96,6 @@ class DesktopWorker:
         self.title_next = 0
         self.title_thread = None
         self.title_cache = {}
-        # The two macOS workers share this record through an explicit private
-        # directory. No invitation or administrator secret enters diagnostic logs.
-        self.invitation = InvitationClient(os.environ.get('WENXIANQIAO_LICENSE_DIR') or self.root)
-        self.invitation_lock = threading.RLock()
-
-    def invitation_check(self, force=False):
-        with self.invitation_lock:
-            return self.invitation.check(force=force)
-
-    def invitation_status(self, force=False):
-        active = self.invitation_check(force=force)
-        self.emit('invitation_status', active=active, reason='' if active else self.invitation.last_error)
-        return active
-
-    def invitation_watch(self):
-        while not self.closing.wait(30):
-            if not self.invitation.active or time.monotonic() < self.invitation.next_check:
-                continue
-            if self.invitation_status(force=True):
-                continue
-            # Brief service outages should not immediately terminate a long run.
-            # Retry only transport failures; explicit denial remains terminal.
-            for delay in (5, 15, 30):
-                reason = self.invitation.last_error
-                self.log(dict(stage='invitation_check_failed', reason=reason))
-                if reason not in ('invitation_network_unavailable', 'invitation_service_error'):
-                    break
-                if self.closing.wait(delay) or self.requested_stop.is_set():
-                    return
-                if self.invitation_status(force=True):
-                    self.log(dict(stage='invitation_check_recovered'))
-                    break
-            if self.invitation.active:
-                continue
-            if self.closing.is_set() or self.requested_stop.is_set():
-                return
-            self.stop_reason = self.invitation.last_error
-            self.log(dict(stage='invitation_check_stopped', reason=self.stop_reason))
-            self.request_stop.set()
-            self.requested_stop.set()
-            bot.STOP.set()
-            self.mcp_enabled = False
-            self.emit('error', reason=self.invitation.last_error)
-
     def library_engine(self):
         if self.library is None:
             self.library = library_tasks.LibraryTasks(self.root, self.emit)
@@ -196,8 +151,6 @@ class DesktopWorker:
                 return
             action = command['action']
             external = action == 'mcp_call'
-            if action not in ('library_view', 'library_zotero_probe') and not self.invitation_check():
-                raise personal_download.DownloadError(self.invitation.last_error)
             if external:
                 if not self.mcp_enabled:
                     raise personal_download.DownloadError('mcp_not_enabled')
@@ -614,8 +567,6 @@ class DesktopWorker:
         self.service_controls()
         if should_yield():
             return
-        if not self.invitation.active:
-            return
         if self.idle_retry_at is not None:
             if time.monotonic() >= self.idle_retry_at:
                 self.handle_expiry()
@@ -663,7 +614,7 @@ class DesktopWorker:
 
     def upload_followup_tick(self):
         """Read back old assistance writes while idle; never start a help round."""
-        if (not self.invitation.active or not self.site or not self.ledger or not self.owner
+        if (not self.site or not self.ledger or not self.owner
                 or self.busy.is_set() or self.closing.is_set() or self.requested_stop.is_set()
                 or bot.STOP.is_set()):
             return
@@ -1032,36 +983,8 @@ class DesktopWorker:
 
     def dispatch(self, command):
         action = command.get('action')
-        if action == 'invitation_status':
-            self.invitation_status(force=True)
-            return
-        if action == 'invitation_activate':
-            try:
-                with self.invitation_lock:
-                    result = self.invitation.activate(command.get('code'))
-                self.emit('invitation_status', **result)
-            except InvitationError as exc:
-                self.emit('invitation_status', active=False, reason=str(exc))
-            return
-        if action in ('invitation_create', 'invitation_list', 'invitation_revoke'):
-            try:
-                token = command.get('admin_token')
-                if action == 'invitation_create':
-                    result = self.invitation.create(token,command.get('days',30),command.get('label',''))
-                elif action == 'invitation_list':
-                    result = self.invitation.list_invitations(token)
-                else:
-                    result = self.invitation.revoke(token,command.get('id'))
-                self.emit('invitation_admin', operation=action, **result)
-            except InvitationError as exc:
-                self.emit('invitation_admin', operation=action, reason=str(exc))
-            return
         if action in ('login', 'logout'):
             self.account_change_pending.clear()
-        if action in ('login', 'start', 'reconcile', 'personal_download', 'save_session', 'zotero_probe'):
-            if not self.invitation_check():
-                self.invitation_status()
-                raise bot.Halt(self.invitation.last_error)
         needs_email = command.get('require_contact_email') is True
         if needs_email and (action == 'start' or
                             action == 'personal_download' and command.get('destination_mode') != 'zotero'):
@@ -1155,10 +1078,6 @@ class DesktopWorker:
             self.emit('error', reason='invalid_command')
             return
         if command.get('action') == 'title_search':
-            if not self.invitation.active:
-                self.emit('title_results', scope='request', request_id=command.get('request_id',''),
-                          error=self.invitation.last_error)
-                return
             self.search_titles(command)
             return
         if command.get('action') == 'library_view' and self.library is not None:
@@ -1180,9 +1099,6 @@ class DesktopWorker:
             self.request_stop.set()
             return
         if command.get('action') == 'queue_request':
-            if not self.invitation.active:
-                self.emit('error', scope='request', reason=self.invitation.last_error)
-                return
             if self.closing.is_set() or self.request_pending.is_set() or (self.busy.is_set() and self.state not in ('running', 'recovering')):
                 self.emit('error', scope='request', reason='worker_busy')
                 return
@@ -1273,8 +1189,6 @@ class DesktopWorker:
         bot.log_event = self.log
         bot.TRACE_FILE = None
         self.emit('hello', protocol=PROTOCOL, browser_required=False, ai_required=False)
-        threading.Thread(target=self.invitation_watch,daemon=True).start()
-        threading.Thread(target=lambda:self.invitation_status(force=True),daemon=True).start()
         self.status('signed_out')
         self.emit('idle')
         try:

@@ -18,7 +18,6 @@ class PointsTests(unittest.TestCase):
         from assist_bot import Halt
         with tempfile.TemporaryDirectory() as root:
             events=[]; worker=DesktopWorker(root,events.append)
-            worker.invitation.active=True  # Licensed fixture; this test concerns session expiry.
             worker.site=Mock(); worker.owner='ME'
             worker.points=Mock(); worker.points.tick.side_effect=Halt('login_required')
             worker.maintenance_tick()
@@ -31,7 +30,6 @@ class PointsTests(unittest.TestCase):
         from assist_bot import Halt, STOP
         with tempfile.TemporaryDirectory() as root:
             events=[]; worker=DesktopWorker(root,events.append)
-            worker.invitation.active=True
             worker.site=Mock(); worker.owner='ME'; worker.busy.set(); worker.run_scheduler=Mock()
             worker.points=Mock(); worker.points.tick.side_effect=Halt('login_required')
             with self.assertRaisesRegex(Halt,'login_required'):
@@ -46,7 +44,6 @@ class PointsTests(unittest.TestCase):
         from assist_bot import Halt
         with tempfile.TemporaryDirectory() as root:
             events=[]; worker=DesktopWorker(root,events.append)
-            worker.invitation.active=True
             worker.site=Mock(); worker.owner='ME'
             worker.points=Mock(); worker.points.tick.side_effect=Halt('site_http_503')
             worker.maintenance_tick()
@@ -104,7 +101,6 @@ class PointsTests(unittest.TestCase):
             sites[0].login.assert_not_called()
             self.assertNotIn('recovery_password',cmd)
             self.assertIs(worker.connection_status()['can_reauthenticate'],True)
-            worker.invitation.active=True
             worker.points=Mock();worker.points.tick.side_effect=Halt('login_required')
             with patch.object(worker,'upload_followup_tick'):
                 worker.maintenance_tick()
@@ -124,7 +120,6 @@ class PointsTests(unittest.TestCase):
                 unreachable.login.side_effect=Halt('site_transport_error')
                 online.call.return_value='<a href="/user/home?id=ME">Me</a>'
                 worker=DesktopWorker(root,lambda _:None,Mock(side_effect=[unreachable,online]))
-                worker.invitation.active=True
                 worker.site=MagicMock(last=0);worker.owner='ME';worker.login_credentials=('u','p')
                 worker.handle_expiry()
                 self.assertEqual(worker.state,'reconnect_wait')

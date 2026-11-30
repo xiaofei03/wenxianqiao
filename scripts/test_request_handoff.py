@@ -34,7 +34,6 @@ class HandoffTests(unittest.TestCase):
     def test_expired_handoff_rejoins_original_request_only_after_same_account_login(self):
         with tempfile.TemporaryDirectory() as root:
             w = DesktopWorker(root,lambda _:None)
-            w.invitation.active=True
             w.site,w.owner=MagicMock(last=0),'ME'
             candidate=MagicMock(last=0)
             candidate.call.return_value='<a href="/user/home?id=ME">Me</a>'
@@ -71,7 +70,6 @@ class HandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             w = DesktopWorker(root, lambda e: None)
             w.state = 'running'
-            w.invitation.active = True
             w.busy.set()
             w.accept(dict(action='queue_request'))
             def dispatch(command):

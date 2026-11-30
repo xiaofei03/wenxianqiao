@@ -120,7 +120,6 @@ class TitleTests(unittest.TestCase):
         def lookup(*args,**kwargs): entered.set(); finished.wait(2); return dict(results=[],providers=[])
         with tempfile.TemporaryDirectory() as root,patch('personal_download.lookup',side_effect=lookup):
             events=[]; worker=DesktopWorker(root,events.append); worker.busy.set()
-            worker.invitation.active=True
             start=time.monotonic(); worker.accept(dict(action='title_search',query='Title Test',request_id='one'))
             self.assertLess(time.monotonic()-start,.1); self.assertTrue(entered.wait(1))
             worker.accept(dict(action='title_search',query='Title Test',request_id='two'))
@@ -132,7 +131,6 @@ class TitleTests(unittest.TestCase):
     def test_worker_cache_does_not_repeat_network(self):
         with tempfile.TemporaryDirectory() as root, patch('personal_download.lookup') as lookup:
             events=[]; worker=DesktopWorker(root,events.append)
-            worker.invitation.active=True
             worker.title_cache['title test']=(time.monotonic(),dict(results=[{'doi':'10.1234/test'}],providers=[]))
             worker.accept(dict(action='title_search',query='Title Test',request_id='cached'))
             lookup.assert_not_called(); self.assertTrue(events[-1]['cached'])

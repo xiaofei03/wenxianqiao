@@ -860,7 +860,6 @@ final class AppModel: ObservableObject {
         }
     }
     func login() {
-        guard invitationActive else { showInvitation=true; return }
         guard canLogin else { return }
         restoreAttempted=true; restoringSession=false; credentialFallbackPending=false
         pendingCredentials=rememberLogin ? ["username":username.trimmingCharacters(in:.whitespacesAndNewlines),"password":password] : nil
@@ -922,7 +921,6 @@ final class AppModel: ObservableObject {
               "remember_login":true,"auto_checkin":autoCheckin])
     }
     func start() {
-        guard invitationActive else { showInvitation=true; return }
         guard requireEmail() else { return }
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
@@ -1391,7 +1389,6 @@ struct ContentView: View {
         .onChange(of:[model.minutesText,model.uploadLimitText,String(model.autoCheckin)]) { _,_ in model.savePreferences() }
         .preferredColorScheme(appearance)
         .sheet(isPresented:$model.showSettings) { ProviderSettingsView(model:model) }
-        .sheet(isPresented:$model.showInvitation) { InvitationView(model:model) }
         .sheet(item:$selectedHelpJob) { job in HelpTaskDetails(job:job,model:model) }
         .alert("允许上传未核查许可文件？",isPresented:$model.showSharingWarning) {
             Button("取消",role:.cancel) { model.cancelSharingRisk() }
@@ -1510,9 +1507,6 @@ struct ContentView: View {
                             .frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4)
                     }.tint(.primary).disabled(!model.canConfigure)
                         .accessibilityIdentifier("configure-button")
-                    Button(model.invitationActive ? "已激活" : "邀请码") { model.showInvitation=true }
-                        .tint(Theme.actionInk)
-                        .accessibilityIdentifier("invitation-button")
                 }
                 Picker("外观",selection:$appearanceMode) {
                     Text("跟随系统").tag("system")

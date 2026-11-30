@@ -163,7 +163,6 @@ class DesktopTests(unittest.TestCase):
             sites=iter((first,second))
             worker=DesktopWorker(folder,lambda _:None,lambda:next(sites))
             worker.login(dict(username='user',password='private-password'))
-            worker.invitation.active=True
             worker.busy.set()
             points=MagicMock()
             points.tick.side_effect=bot.Halt('login_required')

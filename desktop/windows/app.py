@@ -459,7 +459,7 @@ class Window(QMainWindow):
             nav.setObjectName('nav')
             nav.setCheckable(True)
             self.nav_buttons.append(nav)
-            left.addWidget(row(nav,self.invitation_button) if index == 2 else nav)
+            left.addWidget(nav)
         left.addStretch(1)
         self.appearance = QComboBox()
         for title,value in (('跟随系统','system'),('浅色','light'),('深色','dark')):
@@ -1024,9 +1024,9 @@ class Window(QMainWindow):
         alive = not self.finished and not self.closing and self.process.state() == QProcess.Running
         self.apply_button.setEnabled(alive and self.idle and self.pending_provider_config is None)
         self.cancel_settings_button.setEnabled(self.pending_provider_config is None)
-        self.login_button.setEnabled(alive and self.idle and self.invitation_active and not self.logged_in)
+        self.login_button.setEnabled(alive and self.idle and not self.logged_in)
         self.logout_button.setEnabled(alive and self.idle and (self.logged_in or getattr(self,'help_status_state','') == 'reconnect_wait'))
-        self.start_button.setEnabled(alive and self.idle and self.invitation_active and self.logged_in and self.configured)
+        self.start_button.setEnabled(alive and self.idle and self.logged_in and self.configured)
         self.stop_button.setEnabled(alive and not self.idle)
         self.unverified.setEnabled(alive and self.idle)
         if not alive:

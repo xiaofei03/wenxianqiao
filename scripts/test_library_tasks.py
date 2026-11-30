@@ -450,7 +450,6 @@ class TasksTests(unittest.TestCase):
         w=DesktopWorker(self.root,lambda _:None,lambda:self.site)
         w.site,w.owner,w.library=expired,'owner1',self.q
         w.login_credentials=('fixture','private')
-        w.invitation.active=True
         self.site.html=detail(files=True)
         self.clock+=301
         def receive(store,cache,path,job,meta,settings):
