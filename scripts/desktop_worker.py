@@ -431,7 +431,7 @@ class DesktopWorker:
             observation = record.get('remote_observation', {})
             artifact = record.get('artifact', {})
             diagnostic = record.get('upload_diagnostic', {})
-            blocked = (state in ('posting_uncertain', 'upload_quarantined') and
+            blocked = (state in ('posting_uncertain', 'upload_quarantined', 'upload_destination_blocked') and
                        diagnostic.get('phase') == 'storage_destination' and
                        diagnostic.get('storage_sent') is False and diagnostic.get('response_code') == 0)
             reason = ('upload_destination_' + diagnostic.get('reason', 'invalid_url')) if blocked else str(artifact.get('reason', ''))
@@ -441,7 +441,7 @@ class DesktopWorker:
                              ('upload_attribution_unconfirmed' if observation else 'upload_result_uncertain'))
             # Snapshot job reasons are display copy. Keep their machine identity
             # separately while both native clients receive the common Chinese text.
-            reason_code=reason if state in (*bot.PENDING_UPLOADS, bot.INACTIVE_UPLOAD) else ''
+            reason_code=reason if blocked or state in (*bot.PENDING_UPLOADS, bot.INACTIVE_UPLOAD) else ''
             if reason_code:reason=reason_label(reason_code)
             display_state = 'stopped' if state == 'run_deadline' and artifact.get('reason') == 'stopped' else state
             jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else display_state, title=str(item.get('title', ''))[:180],
@@ -1313,6 +1313,26 @@ def main():
         result = tls_diagnostics()
         print(json.dumps(result), flush=True)
         return 0 if (result['ca_certificates'] > 0 and result['certificate_required'] and result['hostname_checked']) else 2
+    if sys.argv[1:] == ['--storage-route-probe']:
+        from urllib.error import HTTPError
+        from urllib.request import Request
+        results = []
+        for bucket in sorted(bot.APPROVED_UPLOAD_HOSTS):
+            url = 'https://' + bucket + '/'
+            try:
+                opener = bot.storage_opener(url, bot.APPROVED_UPLOAD_HOSTS)
+                try:
+                    response = opener.open(Request(url, method='HEAD'), timeout=15)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    results.append(dict(host=bucket, status=response.status,
+                                        ok=response.status in (200, 403) and
+                                           response.headers.get('Server', '').lower() == 'aliyunoss'))
+            except (OSError, ValueError, bot.Halt) as error:
+                results.append(dict(host=bucket, ok=False, error=type(error).__name__))
+        print(json.dumps(results), flush=True)
+        return 0 if all(row['ok'] for row in results) else 2
     install_mutex = installer_guard('Engine')  # keep handle alive through every CLI mode
     os.umask(0o077)
     for stream in (sys.stdin, sys.stdout, sys.stderr):

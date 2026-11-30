@@ -103,7 +103,9 @@ class UploadDestinationTests(unittest.TestCase):
             events=[];worker=DesktopWorker(Path(folder)/'worker',events.append);worker.ledger=ledger
             worker.snapshot()
             self.assertEqual(events[-1]['jobs'][0]['state'],'upload_destination_blocked')
-            self.assertEqual(ledger.state('ABC123')[0],'posting_uncertain')
+            self.assertEqual(ledger.state('ABC123')[0],'upload_destination_blocked')
+            self.assertFalse(worker.has_uncertain())
+            self.assertEqual(bot.reconcile(site,ledger,uncertain_only=True),[])
             ledger.db.close()
 
 if __name__=='__main__':unittest.main()

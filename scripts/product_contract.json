@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 69
+    "build": 70
   },
   "invitation": {
     "required": true,
@@ -242,7 +242,7 @@
     "uploaded": "已上传",
     "posting_uncertain": "上传待核实",
     "submitted_unconfirmed": "提交待核实",
-    "upload_destination_blocked": "上传地址待核对",
+    "upload_destination_blocked": "地址受阻 · 未发送",
     "upload_quarantined": "上传待核实",
     "upload_inactive_unconfirmed": "已归档 · 回执未明",
     "superseded_unconfirmed": "他人已应助",
@@ -492,6 +492,8 @@
     "upload_destination_invalid_url": "上传地址格式未通过安全校验，未发送 PDF。诊断已记录，不会盲目重传。",
     "upload_destination_dns_failed": "上传服务器域名解析失败，未发送 PDF。请检查网络后核查该任务。",
     "upload_destination_nonpublic_address": "上传地址解析到非公网地址，已阻止发送 PDF。请检查网络或代理的 DNS 配置。",
+    "upload_destination_tun_resolution_failed": "检测到 TUN 虚拟地址，但无法取得上传域名的公网地址。请检查网络或代理的 DNS 配置，PDF 尚未发送。",
+    "upload_destination_stopped_before_transfer": "传送前已停止本轮应助，PDF 尚未发送。",
     "hours_must_be_between_zero_and_168": "请检查时长和上传上限：时长最多 10080 分钟，上传上限为 1–10000 次。",
     "upload_cap_must_be_1_to_10000": "请检查时长和上传上限：时长最多 10080 分钟，上传上限为 1–10000 次。",
     "logged_in_account_id_not_confirmed": "登录已失效或无法验证，请重新登录科研通。",
@@ -535,6 +537,7 @@
     "login_recovery_succeeded": "账号已重新登录",
     "account_refresh_failed": "余额检查暂未完成",
     "storage_upload": "上传文件",
+    "storage_tun_route": "已为上传域名核实公网地址",
     "network_backoff": "等待网络恢复",
     "site_transport_failure": "网站连接暂时失败",
     "read_server_retry": "重试网站读取",

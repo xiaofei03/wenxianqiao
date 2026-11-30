@@ -33,6 +33,7 @@ import urllib.parse as urlparse
 import urllib.request as request
 import uuid
 from product_contract import CONTRACT
+import storage_route
 
 UPLOAD_FOLLOWUP = CONTRACT['upload_followup']
 PENDING_UPLOADS = ('posting_uncertain', 'submitted_unconfirmed', 'upload_quarantined')
@@ -91,6 +92,10 @@ class UploadDestinationError(Halt):
         if re.fullmatch(r'[a-z0-9.-]{1,253}', host):
             self.diagnostic['host'] = host
         super().__init__('upload_destination_' + reason)
+
+
+class TunUploadAddress(UploadDestinationError):
+    """The raw URL is unsafe; only a separately verified public route can be used."""
 
 
 class WrongDetailPage(Halt):
@@ -480,9 +485,26 @@ def safe_host(url, allowed):
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError:
         raise UploadDestinationError('dns_failed', host) from None
-    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+    ips = [ipaddress.ip_address(a[4][0]) for a in addresses]
+    if host in APPROVED_UPLOAD_HOSTS and storage_route.tun_answers(ips):
+        raise TunUploadAddress('nonpublic_address', host)
+    if not ips or not all(storage_route.public_address(ip) for ip in ips):
         raise UploadDestinationError('nonpublic_address', host)
     return url
+
+
+def storage_opener(url, allowed):
+    try:
+        safe_host(url, allowed)
+    except TunUploadAddress as error:
+        bucket = error.diagnostic['host']
+        try:
+            address = storage_route.resolve_public(bucket, request.build_opener(NoRedirect()))
+        except ValueError:
+            raise UploadDestinationError('tun_resolution_failed', bucket) from None
+        progress('storage_tun_route', host=bucket)
+        return request.build_opener(NoRedirect(), storage_route.StorageHTTPSHandler(bucket, address))
+    return request.build_opener(NoRedirect())
 
 
 class Site:
@@ -930,6 +952,20 @@ class Ledger:
         self.db.execute('CREATE INDEX IF NOT EXISTS jobs_state_updated ON jobs(state,updated)')
         self.db.execute('CREATE INDEX IF NOT EXISTS events_state_at ON events(state,at)')
         self.compact_records = False
+        # Old releases reserved the attempt before receiving the upload ticket.
+        # A code-0 ticket plus an explicit pre-transfer rejection proves no PDF
+        # was sent. Leave uncertain callbacks and the original attempt history alone.
+        with self.db:
+            moved = self.db.execute("""
+                UPDATE jobs SET state='upload_destination_blocked'
+                WHERE state IN ('posting_uncertain','submitted_unconfirmed','upload_quarantined')
+                  AND json_extract(data,'$.upload_diagnostic.phase')='storage_destination'
+                  AND json_type(data,'$.upload_diagnostic.storage_sent')='false'
+                  AND json_type(data,'$.upload_diagnostic.response_code')='integer'
+                  AND json_extract(data,'$.upload_diagnostic.response_code')=0
+                RETURNING id""").fetchall()
+            self.db.executemany('INSERT INTO events VALUES (?,?,?)',
+                [(time.time(), ident, 'upload_destination_blocked') for ident, in moved])
         self.db.commit()
 
     def save(self, ident, state, data, *, observation=False):
@@ -1378,7 +1414,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     from paper_core import norm, validate_pdf
     ident = item['id']
     previous = ledger.state(ident)
-    if previous and previous[0] in (*PENDING_UPLOADS, 'uploaded', 'superseded_unconfirmed', INACTIVE_UPLOAD, 'skip_user_archived'):
+    if previous and previous[0] in (*PENDING_UPLOADS, 'uploaded', 'superseded_unconfirmed', INACTIVE_UPLOAD, 'upload_destination_blocked', 'skip_user_archived'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
     reason = skip_reason(current, own_id)
@@ -1421,25 +1457,31 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
         required = ('host', 'dir', 'randFilename', 'policy', 'accessid', 'callback', 'signature', 'filename', 'assist_id', 'user_id')
         if not isinstance(d, dict) or any(not isinstance(d.get(k), (str, int)) for k in required):
             raise Halt('upload_ticket_schema_changed')
+        host = d['host']
         try:
-            host = safe_host(d['host'], allowed_hosts)
+            opener = storage_opener(host, allowed_hosts)
         except UploadDestinationError as exc:
             record['upload_diagnostic'] = dict(exc.diagnostic, response_code=0)
             # Preserve the reservation and prevent automatic reposting. Unlike
             # a lost POST response, this code-0 ticket did not send file bytes.
-            ledger.save(ident, 'posting_uncertain', record)
+            ledger.save(ident, 'upload_destination_blocked', record)
             progress('upload_destination_blocked', request_id=ident, **record['upload_diagnostic'])
             raise
         fields = {'key': d['dir'] + d['randFilename'], 'policy': d['policy'], 'OSSAccessKeyId': d['accessid'],
                   'success_action_status': '200', 'callback': d['callback'], 'signature': d['signature'],
                   'x:filename': d['filename'], 'x:assist_id': d['assist_id'], 'x:user_id': d['user_id']}
         body, content_type = multipart(fields, filename, raw)
+        if STOP.is_set():
+            record['upload_diagnostic'] = dict(phase='storage_destination', reason='stopped_before_transfer',
+                                               response_code=0, storage_sent=False)
+            ledger.save(ident, 'upload_destination_blocked', record)
+            raise StopRequested('stopped')
         # Separate opener: no website cookies/password/CSRF sent to storage host.
         progress('storage_upload', request_id=ident, host=urlparse.urlsplit(host).hostname)
         started = time.monotonic()
         diagnostic = {'phase': 'storage_callback'}
         try:
-            with request.build_opener(NoRedirect()).open(request.Request(host, data=body,
+            with opener.open(request.Request(host, data=body,
                     headers={'Content-Type': content_type, 'User-Agent': 'ScansciAssist/0.1'}), timeout=60) as response:
                 status = getattr(response, 'status', None)
                 if type(status) is int:
@@ -1613,7 +1655,7 @@ def process_candidates(site, ledger, candidates, end, args):
             # that became stale after it entered this batch.
             if previous and (previous[0].startswith('skip') or previous[0] in (
                     'uploaded', 'posting_uncertain', 'submitted_unconfirmed',
-                    'superseded_unconfirmed', 'upload_quarantined', INACTIVE_UPLOAD, 'request_no_longer_eligible')):
+                    'superseded_unconfirmed', 'upload_quarantined', INACTIVE_UPLOAD, 'upload_destination_blocked', 'request_no_longer_eligible')):
                 continue
             started = time.monotonic()
             if previous and previous[0] in ('detail_schema_review','detail_page_deferred') and not ledger.runnable(entry['id'], args.allow_upload):
