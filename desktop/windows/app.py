@@ -1120,7 +1120,11 @@ class Window(QMainWindow):
             if event.get('state') in ('signed_out','signing_in') or not self.logged_in:
                 self.help_stats.setText('累计已上传 — 篇 · 本轮尝试 — 次')
                 self.account.setText('尚未登录 · 积分未获取')
-            self.help_status.setText(label(event.get('state')))
+            outcome = event.get('last_run') or {}
+            state = event.get('state')
+            headline = label(outcome.get('state') or ('help_idle' if state == 'ready' else state))
+            detail = outcome.get('reason') or (event.get('reason') if event.get('state') in ('recovering','needs_review') else '')
+            self.help_status.setText(headline + ('\n' + reason_label(detail) if detail else ''))
             ink, _ = PALETTE[tone(event.get('state'))]
             self.help_status.setStyleSheet(f'color: {ink}; background: transparent; border: 0; padding: 0;')
             if self.logged_in:

@@ -67,6 +67,51 @@ class UploadRecoveryTests(unittest.TestCase):
             site.detail.assert_not_called()
             ledger.db.close()
 
+    def test_inactive_requires_two_verified_observations_then_leaves_automatic_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger=bot.Ledger(folder)
+            record=dict(artifact={'doi':'10.1000/test'},uploader_id='ME',filename='a.pdf',
+                        reconcile_attempts=181,remote_observation={'request_state':'closed_or_uploaded'})
+            ledger.save('ID','posting_uncertain',record)
+            updated=ledger.state('ID')[1]
+            site=MagicMock()
+            page=dict(doi='10.1000/test',state='closed_or_uploaded',inactive_reason='skip_closed',
+                      upload_observation={})
+            site.detail.return_value=page
+            def read(now,**options):
+                with patch('assist_bot.time.time',return_value=now):
+                    return bot.reconcile(site,ledger,own_id='ME',uncertain_only=True,**options)
+            read(1000,due_only=True)
+            self.assertEqual(ledger.state('ID'),('posting_uncertain',updated))
+            self.assertEqual(read(2799,due_only=True),[])
+            ledger.db.close()
+            ledger=bot.Ledger(folder)
+            # A targeted check may run earlier; incomplete evidence starts the interval over.
+            page['doi']='10.1000/other'
+            read(2799,request_ids=['ID'])
+            page['doi']='10.1000/test'
+            read(2800,request_ids=['ID'])
+            self.assertEqual(ledger.state('ID')[0],'posting_uncertain')
+            read(4600,due_only=True)
+            self.assertEqual(ledger.state('ID')[0],bot.INACTIVE_UPLOAD)
+            archived=json.loads(ledger.db.execute('SELECT data FROM jobs').fetchone()[0])
+            self.assertNotIn('reconcile_next_at',archived)
+            self.assertNotEqual(archived['remote_observation'].get('upload_attribution'),'account_and_filename_confirmed')
+            self.assertEqual(read(9000,due_only=True),[])
+            self.assertEqual(read(9000),[])
+            self.assertFalse(ledger.runnable('ID',True))
+            with self.assertRaisesRegex(bot.Halt,'duplicate_or_uncertain_write'):
+                bot.upload(site,ledger,{'id':'ID'},{},'ME',set())
+            page.update(state='waiting')
+            read(9100,request_ids=['ID'])
+            self.assertEqual(ledger.state('ID')[0],'upload_quarantined')
+            page.update(state='closed_or_uploaded', upload_observation=self.observation('ME','a.pdf'))
+            read(9300,due_only=True)
+            self.assertEqual(ledger.state('ID')[0],'uploaded')
+            self.assertEqual(ledger.attempted_today(),1)
+            site.call.assert_not_called()
+            ledger.db.close()
+
     def test_manual_reconcile_does_not_start_lookup_or_upload(self):
         with tempfile.TemporaryDirectory() as folder:
             worker = DesktopWorker(folder, lambda _: None)

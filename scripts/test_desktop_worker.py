@@ -385,6 +385,104 @@ class DesktopTests(unittest.TestCase):
                 self.assertTrue(bot.upload_limit_reached(ledger, SimpleNamespace(max_daily_uploads=5,max_total_attempts=1)))
             ledger.db.close()
 
+    def test_certificate_read_waits_for_verified_account_and_respects_original_limits(self):
+        for outcome in ('recovered', 'deadline', 'stop', 'different_account', 'uncertain_write', 'post_tls'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as folder:
+                bot.STOP.clear()
+                self.addCleanup(bot.STOP.clear)
+                events=[]
+                worker=DesktopWorker(folder, events.append)
+                worker.invitation_check=MagicMock(return_value=True)
+                worker.site, worker.owner = MagicMock(), 'ME'
+                worker.ledger=bot.Ledger(Path(folder)/'account')
+                clock=[100.]
+                def scan(history):
+                    if outcome == 'uncertain_write':
+                        worker.ledger.save('HELD','posting_uncertain',{})
+                    error = bot.Halt if outcome == 'post_tls' else bot.ReadCertificateError
+                    raise error('site_tls_certificate_error')
+                def wait(seconds):
+                    clock[0] += seconds
+                    if outcome == 'stop':
+                        worker.accept({'action':'stop', 'source':'ui_stop'})
+                    return bot.STOP.is_set()
+                probe=worker.site.confirm_account
+                probe.side_effect = ([bot.ReadCertificateError('site_tls_certificate_error'), None]
+                                     if outcome == 'recovered' else bot.ReadCertificateError('site_tls_certificate_error'))
+                if outcome == 'different_account':
+                    probe.side_effect = bot.Halt('logged_in_account_id_not_confirmed')
+                def process(*args):
+                    # The mock records one attempted write against the original ceiling.
+                    self.assertEqual(outcome,'recovered')
+                    self.assertEqual(probe.call_count,2)
+                    worker.ledger.save('NEW','posting_uncertain',{})
+                with patch('desktop_worker.time.monotonic',side_effect=lambda:clock[0]), \
+                     patch.object(bot.STOP,'wait',side_effect=wait), \
+                     patch('desktop_worker.Scheduler') as scheduler, \
+                     patch('assist_bot.process_candidates',side_effect=process) as work:
+                    scheduler.return_value.tick.side_effect = [bot.ReadCertificateError('site_tls_certificate_error'),None]
+                    if outcome in ('uncertain_write','post_tls'):
+                        scheduler.return_value.tick.side_effect = scan
+                    command=dict(hours=1 if outcome!='deadline' else .05,max_uploads=1,allow_upload=True)
+                    if outcome in ('different_account','uncertain_write','post_tls'):
+                        expected_error = 'logged_in_account_id_not_confirmed' if outcome == 'different_account' else 'site_tls_certificate_error'
+                        with self.assertRaisesRegex(bot.Halt,expected_error):
+                            worker.dispatch(dict(action='start',**command))
+                    else:
+                        worker.dispatch(dict(action='start',**command))
+                    states=[e for e in events if e.get('type')=='state']
+                    if outcome in ('recovered','deadline','stop'):
+                        self.assertIn('tls_waiting_for_verified_connection',[e['reason'] for e in states])
+                        expected={'recovered':'upload_cap_reached','deadline':'duration_complete_waiting_for_tls','stop':'ui_stop'}
+                        self.assertEqual(states[-1]['reason'],expected[outcome])
+                    self.assertEqual(work.call_count,int(outcome=='recovered'))
+                    if outcome in ('uncertain_write','post_tls','stop'):
+                        probe.assert_not_called()
+                    for call in probe.call_args_list:
+                        self.assertEqual(call.args,('ME',))
+                worker.close_account()
+
+    def test_idle_authentication_retains_round_outcome_and_frozen_elapsed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            events=[]
+            candidate=MagicMock(last=0.0)
+            candidate.call.return_value='<a href="/user/home?id=ME">Account</a>'
+            worker=DesktopWorker(folder,events.append,lambda:candidate)
+            worker.site,worker.owner=MagicMock(last=0.0),'ME'
+            worker.ledger=bot.Ledger(Path(folder)/'account')
+            worker.run_started=100
+            with patch('desktop_worker.time.monotonic',return_value=200):
+                worker.status('needs_review','site_tls_certificate_error')
+            with patch('desktop_worker.time.monotonic',return_value=3800):
+                worker.recover_session(('user','fixture'),None,float('inf'),0)
+                worker.snapshot()
+            ready=[e for e in events if e.get('state')=='ready'][-1]
+            self.assertTrue(ready['logged_in'])
+            self.assertEqual(ready['last_run'],dict(state='help_interrupted',reason='site_tls_certificate_error',elapsed_seconds=100))
+            self.assertEqual(events[-1]['elapsed_seconds'],100)
+            worker.close_account()
+            worker.status('signed_out')
+            self.assertIsNone(events[-1]['last_run'])
+
+    def test_hourly_renewals_share_rolling_limit_with_idle_login(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate=MagicMock(last=0.0)
+            candidate.call.return_value='<a href="/user/home?id=ME">Account</a>'
+            worker=DesktopWorker(folder,lambda _:None,lambda:candidate)
+            worker.site,worker.owner=candidate,'ME'
+            scheduler=MagicMock()
+            attempted=0
+            for hour in range(10):
+                with patch('desktop_worker.time.monotonic',return_value=3600*hour):
+                    attempted=worker.recover_session(('user','fixture'),scheduler,36000,attempted)
+            self.assertEqual(attempted,10)
+            with patch('desktop_worker.time.monotonic',return_value=32401):
+                for _ in range(5):
+                    worker.recover_session(('user','fixture'),None,float('inf'),0)
+                with self.assertRaisesRegex(bot.Halt,'login_recovery_limit_reached'):
+                    worker.recover_session(('user','fixture'),scheduler,36000,attempted)
+            self.assertEqual(candidate.login.call_count,15)
+
     def test_manual_stop_never_cleared_by_network_recovery(self):
         with tempfile.TemporaryDirectory() as folder:
             worker=DesktopWorker(folder, lambda _:None)

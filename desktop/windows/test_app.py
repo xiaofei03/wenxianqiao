@@ -138,7 +138,7 @@ class UITests(unittest.TestCase):
         for mode in ('light','dark'):
             self.window.appearance.setCurrentIndex(self.window.appearance.findData(mode))
             self.window.handle_event(dict(type='state',state='ready',account='DEMO',logged_in=True))
-            self.assertEqual(self.window.help_status.text(),'已就绪')
+            self.assertEqual(self.window.help_status.text(),'等待启动应助')
             self.assertEqual(self.window.help_status.objectName(),'workbenchStatus')
             self.assertIn('background: transparent',self.window.help_status.styleSheet())
             self.assertIn('border: 0',self.window.help_status.styleSheet())
@@ -151,6 +151,15 @@ class UITests(unittest.TestCase):
             QT.processEvents()
             self.assertTrue(all(request_report(self.window).values()),str(request_report(self.window)))
             self.window.toggle_policy()
+
+    def test_idle_relogin_preserves_interrupted_round_in_workbench_header(self):
+        outcome=dict(state='help_interrupted',reason='site_tls_certificate_error',elapsed_seconds=18958)
+        self.window.handle_event(dict(type='state',state='ready',logged_in=True,account='DEMO',last_run=outcome))
+        self.assertIn('应助已中断',self.window.help_status.text())
+        self.assertIn('证书验证失败',self.window.help_status.text())
+        self.assertTrue(self.window.logged_in)
+        self.window.handle_event(dict(type='state',state='running',logged_in=True,account='DEMO'))
+        self.assertEqual(self.window.help_status.text(),'正在应助')
 
     def test_destination_segments_match_mac_width_and_selection(self):
         self.window.navigate(1)

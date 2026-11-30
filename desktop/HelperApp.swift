@@ -330,6 +330,8 @@ final class AppModel: ObservableObject {
     private var rememberedCredentials: [String:String]?
     private var isPersonal = false
     @Published var message = ""
+    @Published var lastRunStatus: String?
+    @Published var lastRunReason = ""
     @Published var jobs: [Job] = []
     @Published var logs: [LogLine] = []
     @Published var counts: [String:Int] = [:]
@@ -643,6 +645,9 @@ final class AppModel: ObservableObject {
                 currentPoints=nil; pendingPoints=nil; pointsTimes=[:]; pointsFailures=[]
             }
             state=next; loggedIn=object["logged_in"] as? Bool ?? false
+            let outcome=object["last_run"] as? [String:Any]
+            lastRunStatus=outcome?["state"] as? String
+            lastRunReason=(outcome?["reason"] as? String).map(reasonLabel) ?? ""
             account=object["account"] as? String ?? ""
             celebrationGate.observeAccount(account)
             if let reason=object["reason"] as? String { message=reasonLabel(reason); appendLog(message) }
@@ -650,7 +655,10 @@ final class AppModel: ObservableObject {
             if ["request_minimum_reward_required","request_budget_exceeded","request_insufficient_points"].contains(object["reason"] as? String ?? ""), downloadPhase.hasPrefix("网站最低悬赏") {
                 message=downloadPhase + " " + message
             }
-            if ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
+            if let seconds=outcome?["elapsed_seconds"] as? Int, let started {
+                stopped=started.addingTimeInterval(TimeInterval(seconds))
+            } else if stopped == nil && ["stopped","completed","needs_review"].contains(next) { stopped=Date() }
+            if next == "signed_out" { started=nil; stopped=nil }
             if next == "ready" {
                 if !isPersonal, loggedIn, aiPreferred, let source=providerPeer { aiEnabled=true; configureAI(from:source) }
                 appendLog("账号已确认：\(account)")
@@ -1538,12 +1546,15 @@ struct ContentView: View {
             .keyboardShortcut(request ? "2" : "1",modifiers:.command)
     }
     var header: some View {
-        HStack(alignment:.top,spacing:24) {
+        let finished = ["ready","stopped","completed","needs_review"].contains(model.state) ? model.lastRunStatus : nil
+        let detail = finished != nil ? model.lastRunReason :
+            (["needs_review","engine_exited","recovering"].contains(model.state) ? model.message : "")
+        return HStack(alignment:.top,spacing:24) {
             Text("应助工作台").font(.system(size:26,weight:.semibold)).fixedSize()
             Spacer(minLength:0)
             VStack(alignment:.trailing,spacing:8) {
                 HStack(spacing:12) {
-                    Label(stateLabel(model.state),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
+                    Label(stateLabel(finished ?? (model.state == "ready" ? "help_idle" : model.state)),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
                         .font(.callout).fixedSize().accessibilityIdentifier("engine-state")
                     if let start=model.started {
                         TimelineView(.periodic(from:.now,by:1)) { context in
@@ -1554,10 +1565,10 @@ struct ContentView: View {
                         }
                     }
                 }
-                if !model.message.isEmpty && (model.state == "needs_review" || model.state == "engine_exited" || model.state == "recovering") {
+                if !detail.isEmpty {
                     HStack(alignment:.top,spacing:6) {
                         Image(systemName:model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
-                        Text(model.message).multilineTextAlignment(.trailing).textSelection(.enabled)
+                        Text(detail).multilineTextAlignment(.trailing).textSelection(.enabled)
                     }.font(.callout).foregroundStyle(Theme.muted)
                         .fixedSize(horizontal:false,vertical:true)
                         .accessibilityIdentifier("status-message")
@@ -2132,7 +2143,7 @@ struct HelpTaskDetails: View {
                 LabeledContent(workspaceLabel("help_review_label","对方审核"),value:review)
             }
             if let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(job.id)") { Link("查看原求助",destination:url) }
-            if ["posting_uncertain","submitted_unconfirmed","upload_quarantined"].contains(job.state) {
+            if ["posting_uncertain","submitted_unconfirmed","upload_quarantined","upload_inactive_unconfirmed"].contains(job.state) {
                 Button(workspaceLabel("upload_reconcile","核对上传结果")) { model.reconcile(requestID:job.id) }.disabled(!model.canReconcile)
             }
             Spacer()
@@ -2810,6 +2821,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["provider_save_failure_visible"] = !configTest.providerError.isEmpty
             checks["provider_corrupt_rejected"] = !restored.restoreProviders(Data("{}".utf8))
             let loginTest=AppModel(launch:false)
+            let outcomeTest=AppModel(launch:false)
+            outcomeTest.started=Date(timeIntervalSince1970:100)
+            outcomeTest.receive(["type":"state","state":"ready","logged_in":true,"account":"DEMO",
+                                 "last_run":["state":"help_interrupted","reason":"site_tls_certificate_error","elapsed_seconds":600] as [String:Any]])
+            checks["idle_login_preserves_round_outcome"] = outcomeTest.lastRunStatus == "help_interrupted"
+                && outcomeTest.lastRunReason.contains("证书验证失败") && outcomeTest.loggedIn
+                && outcomeTest.stopped == Date(timeIntervalSince1970:700)
             loginTest.rememberLogin=true; loginTest.state="signed_out"
             var authCommands:[[String:Any]]=[]
             loginTest.testCommandObserver={ authCommands.append($0) }

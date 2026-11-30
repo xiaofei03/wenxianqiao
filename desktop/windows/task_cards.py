@@ -159,6 +159,7 @@ class TaskCard(QFrame):
         details_layout.addWidget(self.facts)
         self.buttons = {}
         for key, text in [('open_file', '查看已保存 PDF'), ('item', '查看 Zotero 条目'), ('request', '查看求助'),
+                          ('help_reconcile', LABELS['upload_reconcile']),
                           ('library_cancel', '停止跟踪'),('library_archive','归档记录'),('library_restore','恢复记录')]:
             button = QPushButton(text)
             button.setObjectName('taskAction' if key.startswith('library_') else 'taskLink')
@@ -262,6 +263,7 @@ class TaskCard(QFrame):
         self.primary.setVisible(self.primary_action != 'details')
         import re
         self.buttons['open_file'].setVisible(self.mode=='request' and bool(record.get('path')))
+        self.buttons['help_reconcile'].setVisible(self.mode=='help' and record.get('state')=='upload_inactive_unconfirmed')
         self.buttons['item'].setVisible(bool(re.fullmatch(r'[A-Z0-9]{8}', str(record.get('item_key', '')))))
         self.buttons['request'].setVisible(bool(re.fullmatch(r'[A-Za-z0-9]{1,40}', str(record.get('request_id', '')))))
         self.primary.setEnabled(not checking and (self.primary_action != 'request' or bool(re.fullmatch(r'[A-Za-z0-9]{1,40}',str(record.get('request_id',record.get('id','') if self.mode=='help' else ''))))))

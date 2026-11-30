@@ -48,6 +48,7 @@
   "upload_followup": {
     "queue_interval_seconds": 5,
     "record_interval_seconds": 120,
+    "inactive_confirmation_seconds": 1800,
     "error_retry_seconds": 60,
     "error_max_retry_seconds": 600,
     "rate_limit_retry_seconds": 600

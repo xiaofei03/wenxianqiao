@@ -22,11 +22,15 @@ class TransportDiagnosticsTests(unittest.TestCase):
                 site=bot.Site(interval=0)
                 site._call_once=MagicMock(side_effect=error)
                 with patch.object(bot,'progress') as log:
-                    with self.assertRaisesRegex(bot.Halt,'^site_tls_certificate_error$'):
+                    with self.assertRaisesRegex(bot.ReadCertificateError,'^site_tls_certificate_error$'):
                         site.call('/assist/create')
                 self.assertEqual(site._call_once.call_count,1)
                 self.assertIn('tls_certificate_error',str(log.call_args_list))
                 self.assertNotIn('private certificate detail',str(log.call_args_list))
+                with self.assertRaisesRegex(bot.Halt,'^site_tls_certificate_error$') as caught:
+                    site.call('/assist/upload-request',{'filename':'fixture.pdf'})
+                self.assertNotIsInstance(caught.exception, bot.ReadCertificateError)
+                self.assertEqual(site._call_once.call_count,2)
 
     def test_tls_connection_failure_is_classified_without_replaying_post(self):
         site=bot.Site(interval=0)

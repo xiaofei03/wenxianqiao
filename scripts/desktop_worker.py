@@ -66,6 +66,7 @@ class DesktopWorker:
         self.commands = queue.Queue(maxsize=1)
         self.state = 'signed_out'
         self.run_started = None
+        self.run_outcome = None
         self.run_initial_attempts = None
         self.log_path = self.root / 'desktop.log'
         self.auto_checkin = False  # GUI sends the visible default explicitly.
@@ -77,7 +78,7 @@ class DesktopWorker:
         # authenticated session so an explicitly authorized run can reconnect.
         self.login_credentials = None
         self.remember_login = False
-        self.idle_login_attempts = []
+        self.recent_login_attempts = []
         self.idle_retry_at = None
         self.idle_retry_failures = 0
         self.account_change_pending = threading.Event()
@@ -355,9 +356,15 @@ class DesktopWorker:
     def status(self, state, reason=None):
         if not self.request_scope:
             self.state = state
+            if self.run_started is not None and self.run_outcome is None and state in ('stopped', 'completed', 'needs_review'):
+                self.run_outcome = dict(state='help_interrupted' if state == 'needs_review' else state,
+                                        reason=reason, elapsed_seconds=round(time.monotonic()-self.run_started))
+        show_outcome = self.run_outcome and (state == 'ready' or (
+            state in ('stopped', 'completed', 'needs_review') and reason == self.run_outcome['reason']))
         self.log(dict(at=time.time(), stage='worker_state', status=state, reason=reason))
         self.emit('state', state=state, reason=reason, account=self.owner,
-                  logged_in=self.site is not None and reason != 'login_recovery_in_progress', data_dir=str(self.root))
+                  logged_in=self.site is not None and reason != 'login_recovery_in_progress', data_dir=str(self.root),
+                  last_run=self.run_outcome if show_outcome and not self.request_scope else None)
 
     def lifecycle(self, stage, **fields):
         event = diagnostic_event(self.root/'engine-lifecycle.jsonl', stage, **fields)
@@ -428,13 +435,13 @@ class DesktopWorker:
                        diagnostic.get('phase') == 'storage_destination' and
                        diagnostic.get('storage_sent') is False and diagnostic.get('response_code') == 0)
             reason = ('upload_destination_' + diagnostic.get('reason', 'invalid_url')) if blocked else str(artifact.get('reason', ''))
-            if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined') and not blocked:
+            if state in (*bot.PENDING_UPLOADS, bot.INACTIVE_UPLOAD) and not blocked:
                 reason = str(record.get('upload_followup_reason') or record.get('quarantine_reason') or
                              ('upload_result_uncertain' if diagnostic else '') or reason or
                              ('upload_attribution_unconfirmed' if observation else 'upload_result_uncertain'))
             # Snapshot job reasons are display copy. Keep their machine identity
             # separately while both native clients receive the common Chinese text.
-            reason_code=reason if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined') else ''
+            reason_code=reason if state in (*bot.PENDING_UPLOADS, bot.INACTIVE_UPLOAD) else ''
             if reason_code:reason=reason_label(reason_code)
             display_state = 'stopped' if state == 'run_deadline' and artifact.get('reason') == 'stopped' else state
             jobs.append(dict(id=ident, state='upload_destination_blocked' if blocked else display_state, title=str(item.get('title', ''))[:180],
@@ -444,14 +451,15 @@ class DesktopWorker:
         self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
-                  elapsed_seconds=round(time.monotonic() - self.run_started) if self.run_started else 0)
+                  elapsed_seconds=(self.run_outcome['elapsed_seconds'] if self.run_outcome else
+                                   round(time.monotonic() - self.run_started) if self.run_started is not None else 0))
 
     def close_account(self):
         self.mcp_enabled = False
         self.mcp_request_settings = None
         self.emit('mcp_configured', enabled=False)
         self.session_expired = False
-        self.idle_login_attempts.clear()
+        self.recent_login_attempts.clear()
         self.idle_retry_at = None
         self.idle_retry_failures = 0
         self.login_credentials = None
@@ -462,6 +470,7 @@ class DesktopWorker:
         self.site = None
         self.owner = None
         self.run_started = None
+        self.run_outcome = None
         self.run_initial_attempts = None
         self.upload_reconcile_next = 0
         if self.ledger:
@@ -677,8 +686,8 @@ class DesktopWorker:
                 delay = min(300, 15 * 2 ** min(self.idle_retry_failures, 5))
                 self.idle_retry_failures += 1
                 self.idle_retry_at = time.monotonic() + delay
-                if len(self.idle_login_attempts) >= 6:
-                    self.idle_retry_at = max(self.idle_retry_at, self.idle_login_attempts[0] + 900)
+                if len(self.recent_login_attempts) >= 6:
+                    self.idle_retry_at = max(self.idle_retry_at, self.recent_login_attempts[0] + 900)
                 self.status('reconnect_wait', 'login_retry_when_online')
                 return
             self.emit('session_expired')
@@ -723,8 +732,8 @@ class DesktopWorker:
         A fresh Site replaces only the cookie jar. The ledger, queue, owner and
         original run budget stay put. No upload POST is repeated here.
         """
-        if not credentials or attempted >= 6:
-            raise bot.Halt('login_recovery_credentials_required' if not credentials else 'login_recovery_limit_reached')
+        if not credentials:
+            raise bot.Halt('login_recovery_credentials_required')
         username, password = credentials
         if (not isinstance(username, str) or not isinstance(password, str)
                 or not username.strip() or not password or len(username) > 320 or len(password) > 1024):
@@ -747,12 +756,13 @@ class DesktopWorker:
                     raise bot.StopRequested('stopped')
             if self.account_change_pending.is_set():
                 raise bot.StopRequested('stopped')
-            if scheduler is None:
-                now = time.monotonic()
-                self.idle_login_attempts = [stamp for stamp in self.idle_login_attempts if now - stamp < 900]
-                if len(self.idle_login_attempts) >= 6:
-                    raise bot.Halt('login_recovery_limit_reached')
-                self.idle_login_attempts.append(now)
+            # Apply the same rolling budget in both modes. Healthy hourly
+            # renewals must not exhaust the entire budget of a ten-hour run.
+            now = time.monotonic()
+            self.recent_login_attempts = [stamp for stamp in self.recent_login_attempts if now - stamp < 900]
+            if len(self.recent_login_attempts) >= 6:
+                raise bot.Halt('login_recovery_limit_reached')
+            self.recent_login_attempts.append(now)
             attempted += 1
             self.status('recovering' if scheduler is not None else 'signing_in', 'login_recovery_in_progress')
             self.log(dict(stage='login_recovery_attempt', attempt=attempted))
@@ -775,7 +785,7 @@ class DesktopWorker:
                 self.log(dict(stage='login_recovery_failed', reason=str(exc), attempt=attempted))
                 if scheduler is None or str(exc) not in LOGIN_NETWORK_ERRORS | {'login_required'}:
                     raise
-                if episode_attempt == 1 or attempted >= 6:
+                if episode_attempt == 1:
                     raise bot.Halt('login_recovery_failed') from None
                 # Keep the request interval even when authentication failed.
                 self.site.last = max(getattr(self.site, 'last', 0.0), getattr(candidate, 'last', 0.0))
@@ -810,6 +820,7 @@ class DesktopWorker:
             raise bot.Halt('login_required')
         bot.require_pdf_runtime()
         self.run_started = time.monotonic()
+        self.run_outcome = None
         end = self.run_started + hours * 3600
         if live:
             # Legacy unknown records must not prevent unrelated new work. Preserve
@@ -847,10 +858,20 @@ class DesktopWorker:
             args.max_daily_uploads = self.ledger.attempted_today() + max(0, cap - (self.attempts() - initial))
         args.maintenance = maintenance
         failures = 0
+        verify_connection = False
         login_attempts = 0
         reason = 'duration_complete'
         while time.monotonic() < end and not bot.STOP.is_set():
             try:
+                if verify_connection:
+                    # Before resuming any work, require a verified HTTPS GET
+                    # that identifies the same account. Never replay a POST.
+                    self.site.confirm_account(self.owner)
+                    if (time.monotonic() >= end or self.requested_stop.is_set()
+                            or self.closing.is_set() or bot.STOP.is_set()):
+                        break
+                    verify_connection = False
+                    self.status('running')
                 self.service_request()
                 if scheduler.next_fast_delay() is None:
                     self.maintenance_tick()
@@ -893,21 +914,30 @@ class DesktopWorker:
                         self.emit('session_expired')
                         raise
                     failures = 0
+                    verify_connection = False
                     continue
                 # A queue failure sets STOP to drain child lookups. Recovery is
                 # allowed for read failures with no unisolated in-flight write.
-                transient = str(exc) in ('site_http_502', 'site_http_503', 'site_http_504', 'site_timeout', 'site_transport_error')
+                certificate_read = isinstance(exc, bot.ReadCertificateError)
+                transient = certificate_read or str(exc) in LOGIN_NETWORK_ERRORS
                 uncertain = self.ledger.db.execute("SELECT 1 FROM jobs WHERE state='posting_uncertain' LIMIT 1").fetchone()
                 if not transient or uncertain or self.closing.is_set() or self.requested_stop.is_set():
                     raise
                 failures += 1
                 bot.STOP.clear()
-                delay = min(15 * 2 ** min(failures - 1, 3), max(0, end - time.monotonic()))
-                self.status('recovering', str(exc))
+                if self.closing.is_set() or self.requested_stop.is_set():
+                    bot.STOP.set()
+                    break
+                verify_connection = verify_connection or certificate_read
+                backoff = min(300, 60 * 2 ** min(failures - 1, 3)) if verify_connection else 15 * 2 ** min(failures - 1, 3)
+                delay = min(backoff, max(0, end - time.monotonic()))
+                self.status('recovering', 'tls_waiting_for_verified_connection' if verify_connection else str(exc))
                 self.log(dict(stage='network_backoff', delay_seconds=delay, attempt=failures))
                 bot.STOP.wait(delay)
-                if not bot.STOP.is_set():
+                if not verify_connection and not bot.STOP.is_set() and time.monotonic() < end:
                     self.status('running')
+        if verify_connection and time.monotonic() >= end:
+            reason = 'duration_complete_waiting_for_tls'
         self.snapshot()
         scheduler.close()
         self.status('stopped' if bot.STOP.is_set() else 'completed',

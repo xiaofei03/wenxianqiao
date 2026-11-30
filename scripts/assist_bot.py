@@ -35,6 +35,8 @@ import uuid
 from product_contract import CONTRACT
 
 UPLOAD_FOLLOWUP = CONTRACT['upload_followup']
+PENDING_UPLOADS = ('posting_uncertain', 'submitted_unconfirmed', 'upload_quarantined')
+INACTIVE_UPLOAD = 'upload_inactive_unconfirmed'
 
 
 def upload_reconcile_delay(error, failures=1):
@@ -75,6 +77,10 @@ class Halt(RuntimeError):
 
 class StopRequested(Halt):
     """Intentional read-side interruption, not a failed or uncertain write."""
+
+
+class ReadCertificateError(Halt):
+    """A GET failed TLS verification before its response could be trusted."""
 
 
 class UploadDestinationError(Halt):
@@ -523,6 +529,8 @@ class Site:
                 if isinstance(cause, ssl.SSLCertVerificationError):
                     progress('site_transport_failure', method=method, route=route,
                              failure='tls_certificate_error', reason='site_tls_certificate_error')
+                    if fields is None:
+                        raise ReadCertificateError('site_tls_certificate_error') from None
                     raise Halt('site_tls_certificate_error') from None
                 timeout = isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError)
                 if timeout and fields is None and attempt == 1:
@@ -924,7 +932,7 @@ class Ledger:
         self.compact_records = False
         self.db.commit()
 
-    def save(self, ident, state, data):
+    def save(self, ident, state, data, *, observation=False):
         # Tokens, cookies, signed upload policies and passwords never enter ledger.
         def sanitize(value):
             if isinstance(value, dict):
@@ -941,7 +949,8 @@ class Ledger:
             clean['artifact'].pop('metadata', None)
             clean['artifact'].pop('events', None)
         with self.db:
-            self.db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)', (ident, state, time.time(), json.dumps(clean)))
+            updated = previous[1] if observation and previous and previous[0] == state else time.time()
+            self.db.execute('INSERT OR REPLACE INTO jobs VALUES (?,?,?,?)', (ident, state, updated, json.dumps(clean)))
             if not self.compact_records or previous is None or previous[0] != state:
                 self.db.execute('INSERT INTO events VALUES (?,?,?)', (time.time(), ident, state))
 
@@ -1102,7 +1111,7 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
     # Incomplete legacy records or a different logged-in account cannot be cleared.
     if not owner or (own_id and owner != own_id) or not record.get('filename') or not expected:
         record['upload_followup_reason']='upload_identity_missing'
-        ledger.save(ident,state,record)
+        ledger.save(ident,state,record,observation=True)
         return {'id': ident, 'local_state': state, 'reason': 'upload_identity_missing'}
     current = site.detail(ident, owner=owner, filename=record['filename'])
     observation = dict(current.get('upload_observation') or {})
@@ -1110,19 +1119,32 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
                        doi_matches=bool(expected and current['doi'] == expected))
     observation.setdefault('acceptance', 'not_verified')
     observation.setdefault('points_earned', None)
-    if state in ('posting_uncertain', 'submitted_unconfirmed', 'upload_quarantined') and observation['doi_matches']:
+    first_inactive = record.pop('inactive_observed_since', observation['checked_at'])
+    if state in (*PENDING_UPLOADS, INACTIVE_UPLOAD) and observation['doi_matches']:
         if observation.get('upload_attribution') == 'account_and_filename_confirmed':
             state = 'uploaded'
             record['upload_method'] = 'confirmed_by_readback'
         elif (current['state'] == 'closed_or_uploaded' and
               observation.get('other_upload_blocks_request') is True):
             state = 'superseded_unconfirmed'
+        elif current['state'] == 'closed_or_uploaded' and current.get('inactive_reason') in ('skip_closed','skip_answered'):
+            # Only a recognized badge and matching identity count. Repeated GET
+            # failures and old attempt counters provide no evidence of closure.
+            record['inactive_observed_since'] = first_inactive
+            if observation['checked_at'] - first_inactive >= UPLOAD_FOLLOWUP['inactive_confirmation_seconds']:
+                state = INACTIVE_UPLOAD
+        elif current['state'] == 'waiting' and state == INACTIVE_UPLOAD:
+            state = 'upload_quarantined'
     record['remote_observation'] = observation
-    if state in ('posting_uncertain','submitted_unconfirmed','upload_quarantined'):
+    if state == INACTIVE_UPLOAD:
+        record['upload_followup_reason']='upload_inactive_without_receipt'
+    elif 'inactive_observed_since' in record:
+        record['upload_followup_reason']='upload_inactive_check_scheduled'
+    elif state in PENDING_UPLOADS:
         record['upload_followup_reason']='upload_attribution_unconfirmed'
     else:
         record.pop('upload_followup_reason',None)
-    ledger.save(ident, state, record)
+    ledger.save(ident, state, record, observation=True)
     progress('upload_readback', request_id=ident, result=state)
     return {'id': ident, 'local_state': state, **observation}
 
@@ -1141,7 +1163,9 @@ def upload_rate_limit_remaining(ledger):
 
 def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_only=False, request_ids=None):
     """Observe existing writes only. A closed request does not prove our acceptance."""
-    states = "('posting_uncertain','submitted_unconfirmed','upload_quarantined')" if uncertain_only else "('posting_uncertain','uploaded','submitted_unconfirmed','upload_quarantined')"
+    states = PENDING_UPLOADS if uncertain_only else (*PENDING_UPLOADS, 'uploaded')
+    if request_ids is not None:
+        states = (*states, INACTIVE_UPLOAD)
     # Upgrade only ordinary unchanged observations from the old ten-minute
     # record interval. Explicit read-failure / server cooldowns remain intact.
     due = (" AND (COALESCE(json_extract(data,'$.reconcile_next_at'),0)<=? OR ("
@@ -1151,7 +1175,9 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
            " ('','upload_attribution_unconfirmed','upload_identity_missing')"
            " AND json_extract(data,'$.upload_checked_at')+?<=?))") if due_only else ""
     now=time.time()
-    values=[now,UPLOAD_FOLLOWUP['record_interval_seconds'],now] if due_only else []
+    values=list(states)
+    if due_only:
+        values.extend((now, UPLOAD_FOLLOWUP['record_interval_seconds'], now))
     selected=''
     if request_ids is not None:
         if (not isinstance(request_ids,list) or not 1<=len(request_ids)<=30
@@ -1166,7 +1192,8 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
         error=Halt('site_rate_limited'); error.retry_after=cooldown
         raise error
     values.append(limit)
-    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + states + due + selected +
+    state_slots = '(' + ','.join('?' for _ in states) + ')'
+    rows = ledger.db.execute("SELECT id,state,data FROM jobs WHERE state IN " + state_slots + due + selected +
                              " ORDER BY CASE WHEN state='uploaded' THEN 1 ELSE 0 END,"
                              " COALESCE(json_extract(data,'$.upload_checked_at'),0),updated,id LIMIT ?",
                              values).fetchall()
@@ -1180,12 +1207,17 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
         record.update(reconcile_attempts=record.get('reconcile_attempts',0)+1,
                       upload_checked_at=time.time(),
                       reconcile_next_at=time.time()+UPLOAD_FOLLOWUP['record_interval_seconds'])
-        ledger.save(ident,state,record)
+        ledger.save(ident,state,record,observation=True)
         try:
             observation=reconcile_record(site, ledger, ident, state, record, own_id)
             record.update(upload_read_failures=0,
                           reconcile_next_at=time.time()+UPLOAD_FOLLOWUP['record_interval_seconds'])
-            ledger.save(ident,observation['local_state'],record)
+            if observation['local_state'] == INACTIVE_UPLOAD:
+                record.pop('reconcile_next_at', None)
+            elif observation.get('reason') != 'upload_identity_missing' and 'inactive_observed_since' in record:
+                record['reconcile_next_at'] = max(record['reconcile_next_at'],
+                    record['inactive_observed_since'] + UPLOAD_FOLLOWUP['inactive_confirmation_seconds'])
+            ledger.save(ident,observation['local_state'],record,observation=True)
             result.append(observation)
         except WrongDetailPage as exc:
             failures=record.get('upload_read_failures',0)+1
@@ -1193,7 +1225,7 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
                           upload_followup_reason='site_wrong_detail_page',
                           reconcile_next_at=time.time()+upload_reconcile_delay(exc,failures),
                           detail_readback_attempts=record.get('detail_readback_attempts',0)+1)
-            ledger.save(ident,state,record)
+            ledger.save(ident,state,record,observation=True)
             if not getattr(site, 'defer_wrong_detail', False):
                 raise
             # A read failure cannot clear or replay a reserved/acknowledged write.
@@ -1206,7 +1238,7 @@ def reconcile(site, ledger, limit=10, own_id=None, uncertain_only=False, due_onl
             record.update(upload_read_failures=failures,
                           upload_followup_reason=str(exc) if isinstance(exc,Halt) else type(exc).__name__,
                           reconcile_next_at=time.time()+upload_reconcile_delay(exc,failures))
-            ledger.save(ident,state,record)
+            ledger.save(ident,state,record,observation=True)
             raise
     return result
 
@@ -1346,7 +1378,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
     from paper_core import norm, validate_pdf
     ident = item['id']
     previous = ledger.state(ident)
-    if previous and previous[0] in ('posting_uncertain', 'uploaded', 'submitted_unconfirmed', 'superseded_unconfirmed', 'upload_quarantined', 'skip_user_archived'):
+    if previous and previous[0] in (*PENDING_UPLOADS, 'uploaded', 'superseded_unconfirmed', INACTIVE_UPLOAD, 'skip_user_archived'):
         raise Halt('duplicate_or_uncertain_write')
     current = site.detail(ident)
     reason = skip_reason(current, own_id)
@@ -1447,6 +1479,8 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
                         raise
             raise Halt('upload_result_uncertain') from None
     elif res['code'] != 10:
+        record['upload_diagnostic'] = dict(phase='upload_request', response_code=res['code'])
+        ledger.save(ident, 'posting_uncertain', record)
         raise Halt('upload_rejected_needs_review')
     record['upload_method'] = 'md5_fast_upload' if res['code'] == 10 else 'storage_transfer'
     # The server acknowledged the upload. Do not claim acceptance or points yet.
@@ -1579,7 +1613,7 @@ def process_candidates(site, ledger, candidates, end, args):
             # that became stale after it entered this batch.
             if previous and (previous[0].startswith('skip') or previous[0] in (
                     'uploaded', 'posting_uncertain', 'submitted_unconfirmed',
-                    'superseded_unconfirmed', 'upload_quarantined', 'request_no_longer_eligible')):
+                    'superseded_unconfirmed', 'upload_quarantined', INACTIVE_UPLOAD, 'request_no_longer_eligible')):
                 continue
             started = time.monotonic()
             if previous and previous[0] in ('detail_schema_review','detail_page_deferred') and not ledger.runnable(entry['id'], args.allow_upload):
