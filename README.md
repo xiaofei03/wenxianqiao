@@ -2,7 +2,7 @@
 
 文献桥把科研通的**自动应助**和**个人文献求助**放在同一个桌面应用里。想帮别人找论文，可以启动一轮应助，让文献桥自动发现求助帖、查找全文、核验 PDF，并把符合条件的文件上传到对应原帖。想找自己要读的论文，可以输入题名或 DOI，先查免费全文，缺件时按预算求助，最后保存到文件夹或导入指定的 Zotero 分类。
 
-**[下载 macOS 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.68/Wenxianqiao-0.6.0-build68-macos-arm64.zip) · [下载 Windows 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.68/Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe) · [版本说明与 SHA-256 校验文件](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.6.0-rc.68)**
+**[下载 macOS 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.69/Wenxianqiao-0.6.0-build69-macos-arm64.zip) · [下载 Windows 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.69/Wenxianqiao-0.6.0-build69-windows-x64-Setup.exe) · [版本说明与 SHA-256 校验文件](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.6.0-rc.69)**
 
 | 我想做什么 | 打开哪个工作台 | 从哪里开始 | 在哪里看结果 |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@
 
 ## 下载与安装
 
-本页对应 **0.6.0 候选版（Build 68）**。两个客户端共用 0.4.0 检索引擎和协议 1。仓库目前为私有，下载时请先登录有仓库访问权限的 GitHub 账号。安装桌面程序后，首次使用还需要文献桥邀请码。
+本页对应 **0.6.0 候选版（Build 69）**。两个客户端共用 0.4.0 检索引擎和协议 1。仓库目前为私有，下载时请先登录有仓库访问权限的 GitHub 账号。安装桌面程序后，首次使用还需要文献桥邀请码。
 
 | 平台 | 下载文件 | 安装方法 |
 | --- | --- | --- |
@@ -34,13 +34,13 @@
 **macOS**
 
 ```sh
-shasum -a 256 Wenxianqiao-0.6.0-build68-macos-arm64.zip
+shasum -a 256 Wenxianqiao-0.6.0-build69-macos-arm64.zip
 ```
 
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\Wenxianqiao-0.6.0-build69-windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -93,6 +93,7 @@ Get-FileHash .\Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe -Algorithm SHA256
 | 本轮尝试 / 累计已上传 | 前者计算本轮的上传尝试，后者统计当前账号在本机已确认上传的请求。例如本轮上限设为 5 次，实际确认上传的篇数可能少于 5。 |
 | 暂无合格 PDF / 许可限制 | 在「查看详情」核对原因。有可读全文和有权分享这份文件是两个独立判断。 |
 | 上传待核实 | 程序会回到原帖核对本账号的上传记录，也可点「核对上传结果」。回执不明时保留原记录，避免重复提交。 |
+| 已归档 · 回执未明 | 两次相隔至少 30 分钟的核对均显示原帖已关闭或已有应助，仍缺本人回执。自动核对到此结束。可在「查看详情」手动复查，后续若找到本人上传凭据，累计数会更新。 |
 | 已上传 / 对方审核 | 「已上传」表示文件提交已确认。可在详情查看已知的审核状态。是否采纳由求助者决定，积分到账以科研通记录为准。 |
 
 ## 为自己查找和保存论文
@@ -152,6 +153,7 @@ Get-FileHash .\Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe -Algorithm SHA256
 | --- | --- |
 | 想帮别人找论文，是否要先收集 DOI 或打开 Zotero？ | 直接进入「应助工作台」，登录科研通并启动本轮即可。文献桥会从求助帖识别论文。Zotero 用于个人文献入库。 |
 | 已登录、已打开自动签到，为什么没有开始应助？ | 登录和签到只处理账号状态。点「启动应助」才会授权本轮按所设时长和次数处理求助、上传文件。 |
+| 显示「等待启动应助」「正在恢复任务」或「应助已中断」该怎么办？ | 「等待启动应助」表示尚未开工。「正在恢复任务」时查看右上角原因；若读取网站时证书验证失败，程序暂停应助，在原时限内等待安全连接并核实账号。「应助已中断」表示本轮已经停止，请按提示处理原因后再启动。 |
 | 想提前结束应助，应当关闭窗口吗？ | 请点「安全停止」。关闭窗口会把应用留在菜单栏或托盘。 |
 | 没有 Zotero，也能保存自己检索到的论文吗？ | 可以。选「保存到本地」，再指定一个可写文件夹。 |
 | 为什么已经加入队列，文件夹里还没有 PDF？ | 加入队列只表示任务已建立。「等待全文」期间可继续处理其他论文。遇到「需你处理」，展开详情查看具体原因。 |
@@ -166,9 +168,9 @@ Get-FileHash .\Wenxianqiao-0.6.0-build68-windows-x64-Setup.exe -Algorithm SHA256
 
 | 入口 | 内容 |
 | --- | --- |
-| [产品契约](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.68/scripts/product_contract.json) | 两端共用的版本号、默认设置和状态文案 |
-| [macOS 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.68/desktop/build.py) · [Windows 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.68/desktop/windows/build.py) | 在对应操作系统上构建原生程序，嵌入冻结引擎、连接器及源码身份信息 |
-| [共享引擎](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.68/scripts) · [Zotero 连接器](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.68/zotero-extension) | 应助调度与上传、全文检索与核验、个人求助队列、本机接口及文库连接 |
-| [双平台验收规则](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.68/desktop/parity/RULES.md) | 原生安装、界面、生命周期和文库验收要求。本次候选包的实测范围见版本说明 |
+| [产品契约](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.69/scripts/product_contract.json) | 两端共用的版本号、默认设置和状态文案 |
+| [macOS 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.69/desktop/build.py) · [Windows 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.69/desktop/windows/build.py) | 在对应操作系统上构建原生程序，嵌入冻结引擎、连接器及源码身份信息 |
+| [共享引擎](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.69/scripts) · [Zotero 连接器](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.69/zotero-extension) | 应助调度与上传、全文检索与核验、个人求助队列、本机接口及文库连接 |
+| [双平台验收规则](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.69/desktop/parity/RULES.md) | 原生安装、界面、生命周期和文库验收要求。本次候选包的实测范围见版本说明 |
 
 反馈问题时，请附上平台、侧栏版本号、操作步骤和任务详情中显示的原因。截图或日志请先移除账号、密钥、邀请码和私人文库信息。
