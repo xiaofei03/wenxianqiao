@@ -430,8 +430,6 @@ class Window(QMainWindow):
             caption.setBuddy(field)
             field.setAccessibleName(title)
             column.addWidget(caption)
-            if key == 'run_reward_points':
-                self.reward_caption = caption
             adjuster,decrease,increase=number_adjuster(field,title)
             setattr(self,name+'_decrease',decrease)
             setattr(self,name+'_increase',increase)
