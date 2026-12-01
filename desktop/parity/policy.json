@@ -112,6 +112,8 @@
     "stop",
     "uploaded_total",
     "run_attempts",
+    "run_reward_points",
+    "run_reward_detail",
     "needs_review",
     "waiting_pdf",
     "imported",

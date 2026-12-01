@@ -161,7 +161,6 @@ class Window(QMainWindow):
         self.pending = []
         self.idle = False
         self.logged_in = False
-        self.invitation_active = False
         self.configured = False
         self.closing = False
         self.finished = not launch
@@ -381,9 +380,6 @@ class Window(QMainWindow):
         self.collapse_button = button('收起',self.toggle_sidebar)
         self.collapse_button.setObjectName('sideButton')
         left.addWidget(row(logo,brand,self.collapse_button))
-        self.invitation_button = button('邀请码',self.open_invitation)
-        self.invitation_button.setObjectName('sideButton')
-        self.invitation_button.setToolTip('激活本机或管理邀请码')
         left.addStretch(1)
         account_heading = QLabel('科研通账号')
         account_heading.setObjectName('section')
@@ -434,6 +430,8 @@ class Window(QMainWindow):
             caption.setBuddy(field)
             field.setAccessibleName(title)
             column.addWidget(caption)
+            if key == 'run_reward_points':
+                self.reward_caption = caption
             adjuster,decrease,increase=number_adjuster(field,title)
             setattr(self,name+'_decrease',decrease)
             setattr(self,name+'_increase',increase)
@@ -532,87 +530,7 @@ class Window(QMainWindow):
         settings_layout.setSpacing(12)
         self.build_settings(settings_layout)
         self.settings_dialog.rejected.connect(self.cancel_settings)
-        self.build_invitation_dialog()
         self.statusBar().showMessage('后台未连接')
-
-    def build_invitation_dialog(self):
-        self.invitation_dialog = QDialog(self)
-        self.invitation_dialog.setWindowTitle('邀请码与授权')
-        self.invitation_dialog.setMinimumSize(600,520)
-        layout = QVBoxLayout(self.invitation_dialog)
-        layout.setContentsMargins(24,24,24,24)
-        layout.setSpacing(10)
-        self.invitation_status = QLabel('正在核验本机授权…')
-        self.invitation_status.setWordWrap(True)
-        layout.addWidget(self.invitation_status)
-        self.invitation_code = QLineEdit()
-        self.invitation_code.setPlaceholderText('输入同学发给你的邀请码')
-        self.invitation_code.setAccessibleName('邀请码')
-        layout.addWidget(row(self.invitation_code,button('激活本机',self.activate_invitation)))
-        layout.addWidget(button('立即重新核验',lambda:self.send({'action':'invitation_status'},normal=True)))
-        heading = QLabel('管理员发码')
-        heading.setObjectName('section')
-        layout.addWidget(heading)
-        description = QLabel('管理员密钥只保存在本机加密存储，不随安装包分发；普通用户不需要填写。每个邀请码只绑定一台安装，且可以撤销。')
-        description.setWordWrap(True)
-        layout.addWidget(description)
-        self.invitation_admin = QLineEdit(self.credentials.get('invitation_admin',''))
-        self.invitation_admin.setEchoMode(QLineEdit.Password)
-        self.invitation_admin.setPlaceholderText('管理员密钥')
-        self.invitation_admin.setAccessibleName('管理员密钥')
-        layout.addWidget(self.invitation_admin)
-        self.invitation_label = QLineEdit()
-        self.invitation_label.setPlaceholderText('备注（选填）')
-        self.invitation_days = spin(30,1,365)
-        self.invitation_days.setAccessibleName('有效天数')
-        layout.addWidget(row(self.invitation_label,self.invitation_days,button('生成邀请码',self.create_invitation)))
-        self.generated_invitation = QLineEdit()
-        self.generated_invitation.setReadOnly(True)
-        self.generated_invitation.setPlaceholderText('生成后仅此处显示一次')
-        layout.addWidget(row(self.generated_invitation,button('复制',lambda:QApplication.clipboard().setText(self.generated_invitation.text()))))
-        layout.addWidget(button('刷新邀请码列表',self.list_invitations))
-        self.invitation_list = QPlainTextEdit()
-        self.invitation_list.setReadOnly(True)
-        self.invitation_list.setPlaceholderText('管理员可以查看邀请码状态；不会再次显示邀请码原文。')
-        layout.addWidget(self.invitation_list,1)
-        self.revoke_id = QLineEdit()
-        self.revoke_id.setPlaceholderText('粘贴下方编号，撤销指定邀请码')
-        layout.addWidget(row(self.revoke_id,button('撤销邀请码',self.revoke_invitation)))
-        layout.addWidget(button('关闭',self.invitation_dialog.accept))
-
-    def open_invitation(self):
-        self.invitation_dialog.open()
-
-    def activate_invitation(self):
-        code = self.invitation_code.text().strip()
-        if not re.fullmatch(r'WQ-[A-Za-z0-9_-]{24,48}',code):
-            self.invitation_status.setText('邀请码格式不正确，请核对后重试。')
-            return
-        if self.send(dict(action='invitation_activate',code=code),normal=True):
-            self.invitation_code.clear()
-            self.invitation_status.setText('正在在线激活…')
-
-    def create_invitation(self):
-        token = self.invitation_admin.text()
-        if len(token) < 32:
-            self.invitation_status.setText('请先填写管理员密钥。')
-            return
-        if self.send(dict(action='invitation_create',admin_token=token,
-                          days=self.invitation_days.value(),label=self.invitation_label.text()),normal=True):
-            self.generated_invitation.clear()
-            self.invitation_status.setText('正在生成邀请码…')
-
-    def list_invitations(self):
-        self.send(dict(action='invitation_list',admin_token=self.invitation_admin.text()),normal=True)
-
-    def revoke_invitation(self):
-        identifier = self.revoke_id.text().strip()
-        if not re.fullmatch(r'[a-f0-9]{32}',identifier):
-            self.invitation_status.setText('请先填写列表中的完整编号。')
-            return
-        if QMessageBox.question(self,'撤销邀请码','撤销后，已激活设备将在下次在线核验时停止使用。确定撤销？',
-                                QMessageBox.Yes|QMessageBox.No,QMessageBox.No) == QMessageBox.Yes:
-            self.send(dict(action='invitation_revoke',admin_token=self.invitation_admin.text(),id=identifier),normal=True)
 
     def table(self, fields):
         model = Records(fields)
@@ -654,12 +572,32 @@ class Window(QMainWindow):
         return text
 
     def build_help(self, layout):
-        self.help_stats = QLabel('累计已上传 — 篇 · 本轮尝试 — 次')
-        self.help_stats.setObjectName('muted')
-        self.help_stats.setWordWrap(True)
-        self.help_stats.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
-        self.help_stats.setToolTip('累计仅统计当前账号在本机确认已上传的记录，不是网站全部历史。\n上传待核实、已有应助不计入；上传成功不等于被采纳或获得积分。\n本轮尝试次数包括回执待确认的上传。')
-        layout.addWidget(self.help_stats)
+        strip = QHBoxLayout()
+        strip.setSpacing(0)
+        self.stat_values = []
+        for key in ('uploaded_total','run_attempts','run_reward_points'):
+            tile = QWidget()
+            column = QVBoxLayout(tile)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(2)
+            value = QLabel('—')
+            value.setObjectName('statValue')
+            value.setAlignment(Qt.AlignCenter)
+            value.setAccessibleName(LABELS[key])
+            caption = QLabel(LABELS[key])
+            caption.setObjectName('muted')
+            caption.setAlignment(Qt.AlignCenter)
+            column.addWidget(value)
+            column.addWidget(caption)
+            if key == 'run_reward_points':
+                self.reward_caption = caption
+            strip.addWidget(tile, 1)
+            self.stat_values.append(value)
+        self.stat_values[0].setToolTip('当前账号在本机确认上传的求助帖数。')
+        self.stat_values[1].setToolTip('本轮已尝试上传的求助帖数，含待核实的上传。')
+        self.stat_values[2].setToolTip(LABELS['run_reward_detail'])
+        layout.addLayout(strip)
+        layout.addWidget(QLabel('处理记录'))
         search = QLineEdit()
         search.setPlaceholderText('搜索最近 100 条：题名、DOI、编号')
         layout.addWidget(search)
@@ -1050,37 +988,7 @@ class Window(QMainWindow):
 
     def handle_event(self, event):
         kind = event['type']
-        if kind == 'invitation_status':
-            self.invitation_active = event.get('active') is True
-            message = ('本机已激活；授权定期在线核验。' if self.invitation_active else
-                       reason_label(event.get('reason') or 'invitation_required'))
-            self.invitation_status.setText(message)
-            self.invitation_button.setText('已激活' if self.invitation_active else '邀请码')
-            if not self.invitation_active:
-                self.notice(message)
-        elif kind == 'invitation_admin':
-            if event.get('reason'):
-                self.invitation_status.setText(reason_label(event['reason']))
-            else:
-                self.credentials['invitation_admin'] = self.invitation_admin.text()
-                self.save_vault()
-                if event.get('code'):
-                    self.generated_invitation.setText(event['code'])
-                    self.invitation_status.setText('邀请码已生成，仅显示一次；请安全发送给指定同学。')
-                    self.pending.append(self.list_invitations)
-                elif 'invitations' in event:
-                    import datetime
-                    lines = []
-                    for item in event['invitations']:
-                        expiry = datetime.datetime.fromtimestamp(item['expires_at']).strftime('%Y-%m-%d')
-                        state = '已撤销' if item['revoked_at'] else '已激活' if item['installation_id'] else '未使用'
-                        lines.append(f"{item['label'] or '未命名邀请码'} · {state} · 到期 {expiry}\n编号 {item['id']}")
-                    self.invitation_list.setPlainText('\n\n'.join(lines))
-                    self.invitation_status.setText('已刷新邀请码列表。')
-                elif event.get('revoked'):
-                    self.invitation_status.setText('邀请码已撤销；已激活设备在下次在线核验时停止使用。')
-                    self.pending.append(self.list_invitations)
-        elif kind == 'title_results':
+        if kind == 'title_results':
             if event.get('request_id') != self.title_request_id:
                 return
             self.title_searching = False
@@ -1118,7 +1026,7 @@ class Window(QMainWindow):
             self.help_status_state = event.get('state')
             self.logged_in = event.get('logged_in',False)
             if event.get('state') in ('signed_out','signing_in') or not self.logged_in:
-                self.help_stats.setText('累计已上传 — 篇 · 本轮尝试 — 次')
+                self.update_help_stats(None, None, None)
                 self.account.setText('尚未登录 · 积分未获取')
             outcome = event.get('last_run') or {}
             state = event.get('state')
@@ -1170,10 +1078,9 @@ class Window(QMainWindow):
             self.help_model.replace(event.get('jobs',[]))
             self.help_empty.setVisible(not event.get('jobs'))
             counts = event.get('counts')
-            def number(value):
-                return f'{value:,}' if type(value) is int and value >= 0 else '—'
             uploaded = counts.get('uploaded',0) if isinstance(counts,dict) else None
-            self.help_stats.setText(f"累计已上传 {number(uploaded)} 篇 · 本轮尝试 {number(event.get('run_attempts'))} 次")
+            self.update_help_stats(uploaded, event.get('run_attempts'), event.get('run_reward_points'),
+                                   event.get('run_reward_unknown', 0))
         elif kind == 'library_command_result':
             if event.get('action') == 'library_reconcile':
                 if event.get('error'):
@@ -1367,6 +1274,14 @@ class Window(QMainWindow):
             '仅本次运行跳过分享许可查询，不代表已获许可。请确认你有权分享并承担相应责任。\nPDF 身份与完整性仍会核验。是否开启？',
             QMessageBox.Yes|QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
             self.unverified.setChecked(False)
+
+    def update_help_stats(self, uploaded, attempts, reward, missing=0):
+        for field, value in zip(self.stat_values, (uploaded, attempts, reward)):
+            field.setText(f'{value:,}' if type(value) is int and value >= 0 else '—')
+        caption = LABELS['run_reward_points']
+        if type(missing) is int and missing > 0:
+            caption += f'（另有 {missing} 篇待识别）'
+        self.reward_caption.setText(caption)
 
     def start_help(self):
         command=dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
@@ -1676,7 +1591,7 @@ def main():
             surface_checks={}
             # Deterministic previews only: do not capture a half-faded title.
             window.reduce_motion.setChecked(True)
-            window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,jobs=[
+            window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,run_reward_points=30,jobs=[
                 dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
                 dict(id='DEMO2',title='示例：许可信息尚不完整',doi='10.0000/demo-two',state='license_metadata_missing',acceptance='not_verified'),
                 dict(id='DEMO3',title='示例：已有其他用户应助',doi='10.0000/demo-three',state='skip_answered',acceptance='not_verified')]))

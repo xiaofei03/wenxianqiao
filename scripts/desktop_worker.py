@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 import http.cookiejar
 from types import SimpleNamespace
 from urllib.parse import urlsplit, urljoin, parse_qs
@@ -419,7 +420,8 @@ class DesktopWorker:
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
                              reason=reason[:1200],reason_code=reason_code,last_checked_at=record.get('upload_checked_at'),
                              next_check=record.get('reconcile_next_at')))
-        self.emit('snapshot', counts=self.ledger.summary(), jobs=jobs,
+        reward, missing_rewards = self.ledger.round_rewards()
+        self.emit('snapshot', run_reward_points=reward, run_reward_unknown=missing_rewards, counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
                   elapsed_seconds=(self.run_outcome['elapsed_seconds'] if self.run_outcome else
@@ -799,6 +801,7 @@ class DesktopWorker:
         # Fixed per-run ceiling survives midnight; count unique lifetime write IDs.
         initial = self.attempts()
         self.run_initial_attempts = initial
+        self.ledger.help_round = uuid.uuid4().hex
         args = SimpleNamespace(allow_upload=live, own_user_id=self.owner,
             max_daily_uploads=self.ledger.attempted_today() + cap, max_total_attempts=initial + cap, max_items_per_cycle=3,
             lookup_workers=3, lookup_seconds=25, continue_uncertain=True, isolate_detail_errors=True,
@@ -811,6 +814,7 @@ class DesktopWorker:
         args.ephemeral_papers = True
         args.continuous = True
         self.status('running')
+        self.snapshot()
         # Discovery gets the first slot; persisted per-record cooldowns prevent
         # repeated start/stop cycles from hammering the same uncertain uploads.
         next_reconcile = time.monotonic()+30

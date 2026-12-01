@@ -159,6 +159,23 @@ class TasksTests(unittest.TestCase):
         self.site.call = lambda p,f=None: original(p,f).replace('671','1200') if p == '/assist/create' and f is None else original(p,f)
         self.command = dict(doi=DOI, destination_mode='zotero',zotero_collection='TESTKEY1',enable_request=True,
                             reward=10,point_cap=50,batch_cap=200,wait_minutes=5,fast=False)
+    def test_cleanup_only_reclaims_unselected_cache_in_registered_task(self):
+        import os
+        task = self.seed()
+        folder = self.q.stage(task) / 'free_sources' / hashlib.sha256(task['doi'].encode()).hexdigest()[:20]
+        folder.mkdir(parents=True)
+        stale, winner, receipt = [folder/(c*64+'.pdf') for c in 'abc']
+        for path in (stale, winner, receipt):
+            path.write_bytes(b'pdf'); os.utime(path, (1,1))
+        winner.with_suffix('.json').write_text('{}')
+        task['pdf'] = str(receipt)
+        external = folder.parents[2]/'external'/'my.pdf'
+        external.parent.mkdir(); external.write_bytes(b'private')
+        self.q.reclaim_lookup_cache([task])
+        self.assertFalse(stale.exists())
+        self.assertTrue(winner.exists() and receipt.exists() and external.exists())
+        self.assertEqual(self.q.recovery_bytes(),6)
+
     def tearDown(self):
         self.q.close()
         self.temp.cleanup()

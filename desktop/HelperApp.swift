@@ -224,7 +224,7 @@ func reasonLabel(_ value: String) -> String {
         "zotero_duplicates_review":"Zotero 已有多个相同 DOI 条目，请先合并或核对。临时 PDF 已保留。",
         "zotero_existing_needs_review":"Zotero 已有同 DOI 条目，但缺合格附件或不在所选分类。请在 Zotero 中补附件或归类后重试；不会创建重复条目。",
         "zotero_import_pending":"导入结果尚待确认，临时 PDF 已保留。请检查 Zotero；重试会先核对，不会盲目重复导入。",
-        "zotero_recovery_full":"待恢复文件已超过 256 MB，请先处理未完成导入。",
+        "zotero_recovery_full":"Zotero 导入恢复区已满 256 MiB，请先完成已有导入。",
         "zotero_library_too_large":"分类或条目数量超出本次读取上限，请先缩小范围。"]
     if let message=zoteroReasons[value] { return message }
     switch value {
@@ -339,7 +339,9 @@ final class AppModel: ObservableObject {
     @Published var password = ""
     @Published var minutesText = String(ProductContract.integer("help_minutes"))
     @Published var uploadLimitText = String(ProductContract.integer("upload_cap"))
-    @Published var runAttempts = 0
+    @Published var runAttempts: Int?
+    @Published var runRewardPoints: Int?
+    @Published var runRewardUnknown = 0
     @Published var showingRequest = false
     @Published var autoCheckin = ProductContract.flag("auto_checkin")
     @Published var checkinStatus = ""
@@ -354,20 +356,10 @@ final class AppModel: ObservableObject {
     var providerRestorePending = false
     var saveProviderData: (Data) -> Bool = ProviderVault.save
     var clearProviderData: () -> Bool = ProviderVault.clear
-    var testCommandObserver: (([String:Any])->Void)?
+    var testCommandSink: (([String:Any])->Void)?
     @Published var started: Date?
     @Published var stopped: Date?
     @Published var showSettings = false
-    @Published var showInvitation = false
-    @Published var invitationActive = false
-    @Published var invitationMessage = "正在核验本机授权…"
-    @Published var invitationCode = ""
-    @Published var invitationAdminToken = ""
-    @Published var invitationDays = "30"
-    @Published var invitationLabel = ""
-    @Published var generatedInvitation = ""
-    @Published var invitationEntries: [[String:Any]] = []
-    private var pendingInvitationList = false
     @Published private(set) var allowUnverifiedSharing = false
     @Published var showSharingWarning = false
     private var sharingConfirmationPending = false
@@ -425,10 +417,6 @@ final class AppModel: ObservableObject {
 
     init(launch: Bool = true, personal: Bool = false) {
         isPersonal=personal
-        if !personal, !CommandLine.arguments.contains("--self-test"),
-           let stored=InvitationAdminVault.load(), let token=String(data:stored,encoding:.utf8) {
-            invitationAdminToken=token
-        }
         if !CommandLine.arguments.contains("--self-test") { rememberLogin=UserDefaults.standard.bool(forKey:"rememberLogin") }
         let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AbleSci Helper", isDirectory: true)
@@ -547,26 +535,6 @@ final class AppModel: ObservableObject {
             return
         }
         switch object["type"] as? String {
-        case "invitation_status":
-            invitationActive=object["active"] as? Bool ?? false
-            invitationMessage=invitationActive ? "本机已激活；授权定期在线核验。" : reasonLabel(object["reason"] as? String ?? "invitation_required")
-            if invitationActive && !isPersonal { providerPeer?.send(["action":"invitation_status"]) }
-        case "invitation_admin":
-            if let reason=object["reason"] as? String {
-                invitationMessage=reasonLabel(reason)
-            } else if let code=object["code"] as? String {
-                generatedInvitation=code
-                invitationMessage="邀请码已生成，仅此处显示一次；请安全发送给指定同学。"
-                if let data=invitationAdminToken.data(using:.utf8) { _=InvitationAdminVault.save(data) }
-                pendingInvitationList=true
-            } else if let entries=object["invitations"] as? [[String:Any]] {
-                invitationEntries=entries
-                invitationMessage="已刷新邀请码列表。"
-                if let data=invitationAdminToken.data(using:.utf8) { _=InvitationAdminVault.save(data) }
-            } else if object["revoked"] as? Bool == true {
-                invitationMessage="邀请码已撤销；已激活设备在下次在线核验时停止使用。"
-                pendingInvitationList=true
-            }
         case "title_results":
             guard object["request_id"] as? String == titleRequestID else { return }
             titleSearching=false
@@ -644,6 +612,9 @@ final class AppModel: ObservableObject {
             if object["account"] as? String != account || object["logged_in"] as? Bool != true {
                 currentPoints=nil; pendingPoints=nil; pointsTimes=[:]; pointsFailures=[]
             }
+            if next == "signed_out" || next == "signing_in" || (object["account"] as? String ?? "") != account {
+                counts=[:]; runAttempts=nil; runRewardPoints=nil; runRewardUnknown=0
+            }
             state=next; loggedIn=object["logged_in"] as? Bool ?? false
             let outcome=object["last_run"] as? [String:Any]
             lastRunStatus=outcome?["state"] as? String
@@ -682,10 +653,6 @@ final class AppModel: ObservableObject {
                 }
             }
         case "idle":
-            if pendingInvitationList {
-                pendingInvitationList=false
-                listInvitations()
-            }
             if credentialFallbackPending {
                 credentialFallbackPending=false
                 retrySavedCredentials()
@@ -712,7 +679,9 @@ final class AppModel: ObservableObject {
         case "snapshot":
             celebrationGate.observeSnapshot(object["jobs"] as? [[String:Any]] ?? [])
             counts=object["counts"] as? [String:Int] ?? [:]
-            runAttempts=object["run_attempts"] as? Int ?? 0
+            runAttempts=object["run_attempts"] as? Int
+            runRewardPoints=object["run_reward_points"] as? Int
+            runRewardUnknown=object["run_reward_unknown"] as? Int ?? 0
             jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
                 guard let id=row["id"] as? String else { return nil }
                 return Job(id:id, title:row["title"] as? String ?? "", doi:row["doi"] as? String ?? "",
@@ -814,7 +783,12 @@ final class AppModel: ObservableObject {
         if logs.count > 300 { logs.removeFirst(logs.count-300) }
     }
     func send(_ object: [String:Any]) {
-        if CommandLine.arguments.contains("--self-test") { testCommandObserver?(object) }
+        if CommandLine.arguments.contains("--self-test"), let testCommandSink {
+            // Captured test commands must not send a second, asynchronous reply
+            // from the packaged worker into the synthetic UI fixture.
+            testCommandSink(object)
+            return
+        }
         guard process?.isRunning == true, let input else { return }
         guard var data=try? JSONSerialization.data(withJSONObject:object) else { return }
         data.append(10)
@@ -866,30 +840,6 @@ final class AppModel: ObservableObject {
         state="signing_in"; message=""
         send(["action":"login","username":username,"password":password,"auto_checkin":autoCheckin,"remember_login":rememberLogin]); password=""
     }
-    func activateInvitation() {
-        guard !invitationCode.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
-            invitationMessage=reasonLabel("invitation_invalid_input"); return
-        }
-        send(["action":"invitation_activate","code":invitationCode.trimmingCharacters(in:.whitespacesAndNewlines)])
-        invitationCode=""
-        invitationMessage="正在在线激活…"
-    }
-    func createInvitation() {
-        guard let days=Int(invitationDays), (1...365).contains(days), invitationAdminToken.count >= 32 else {
-            invitationMessage="请填写管理员密钥和 1–365 天有效期。"; return
-        }
-        generatedInvitation=""
-        send(["action":"invitation_create","admin_token":invitationAdminToken,"days":days,"label":invitationLabel])
-        invitationMessage="正在生成邀请码…"
-    }
-    func listInvitations() {
-        guard invitationAdminToken.count >= 32 else { invitationMessage="请先填写管理员密钥。"; return }
-        send(["action":"invitation_list","admin_token":invitationAdminToken])
-    }
-    func revokeInvitation(_ identifier:String) {
-        guard invitationAdminToken.count >= 32 else { invitationMessage="请先填写管理员密钥。"; return }
-        send(["action":"invitation_revoke","admin_token":invitationAdminToken,"id":identifier])
-    }
     func restoreLogin(_ data:Data) {
         guard let record=try? JSONSerialization.jsonObject(with:data) as? [String:Any], record["version"] as? Int == 1 else {
             message="保存的登录无法读取，请重新登录。"; return
@@ -924,7 +874,7 @@ final class AppModel: ObservableObject {
         guard requireEmail() else { return }
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
-        state="running"; started=Date(); stopped=nil; message=""; runAttempts=0
+        state="running"; started=Date(); stopped=nil; message=""; runAttempts=0; runRewardPoints=0; runRewardUnknown=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
         var command:[String:Any] = ["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":allowUnverifiedSharing]
         if rememberLogin, let credentials=rememberedCredentials,
@@ -1265,6 +1215,16 @@ struct ContentView: View {
         let query=searchText.trimmingCharacters(in:.whitespacesAndNewlines)
         return query.isEmpty ? model.jobs : model.jobs.filter { ($0.title+" "+$0.doi+" "+$0.id).localizedCaseInsensitiveContains(query) }
     }
+    private func stat(_ label:String, _ value:Int?, unknown:Int=0) -> some View {
+        VStack(spacing:2) {
+            HStack(alignment:.firstTextBaseline,spacing:4) {
+                Text(value.map { $0.formatted() } ?? "—")
+                    .font(.system(size:22,weight:.semibold)).monospacedDigit()
+                if unknown > 0 { Text("另有 \(unknown) 篇待识别").font(.caption2) }
+            }
+            Text(ProductContract.label(label)).font(.caption).foregroundStyle(Theme.muted)
+        }.frame(maxWidth:.infinity).accessibilityElement(children:.combine)
+    }
     var visibleLogs: [LogLine] { showDetails ? model.logs : model.logs.filter { !$0.detailOnly } }
     var body: some View {
         GeometryReader { geometry in
@@ -1294,11 +1254,15 @@ struct ContentView: View {
             } else {
             VStack(alignment:.leading, spacing:0) {
                 header.padding(24)
-                HStack {
-                    Text("处理记录").font(.headline)
-                    Spacer()
-                    Text("累计已上传 \(model.counts["uploaded", default:0]) · 本轮尝试 \(model.runAttempts)").font(.callout).foregroundStyle(Theme.muted)
-                }.padding(.horizontal,24).padding(.bottom,12)
+                HStack(spacing:0) {
+                    stat("uploaded_total", model.runAttempts == nil ? nil : model.counts["uploaded", default:0])
+                    Divider()
+                    stat("run_attempts", model.runAttempts)
+                    Divider()
+                    stat("run_reward_points", model.runRewardPoints, unknown:model.runRewardUnknown)
+                        .help(ProductContract.label("run_reward_detail"))
+                }.frame(height:52).padding(.horizontal,24).padding(.bottom,12)
+                Text("处理记录").font(.headline).padding(.horizontal,24).padding(.bottom,6)
                 TextField("搜索最近 100 条记录：题名、DOI 或编号",text:$searchText)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("record-search")
                     .padding(.horizontal,24).padding(.bottom,12)
@@ -1738,83 +1702,6 @@ struct ProviderSettingsView: View {
                     .disabled(!model.canConfigure || email.trimmingCharacters(in:.whitespacesAndNewlines).range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) == nil) }
         }.padding(28).frame(width:480)
         .onAppear { email=model.contactEmail; openAlex=model.openAlex; elsevier=model.elsevier; coreAPI=model.coreAPI; semanticScholarAPI=model.semanticScholarAPI; remember=model.rememberProviders }
-    }
-}
-
-struct InvitationView: View {
-    @ObservedObject var model: AppModel
-    @State private var revokeID: String?
-    var body: some View {
-        VStack(alignment:.leading,spacing:14) {
-            HStack {
-                Text("邀请码与授权").font(.title2.bold())
-                Spacer()
-                Button("关闭") { model.showInvitation=false }
-            }
-            Label(model.invitationMessage,systemImage:model.invitationActive ? "checkmark.shield" : "key.horizontal")
-                .foregroundStyle(model.invitationActive ? ProductContract.color("success_ink") : Theme.muted)
-                .fixedSize(horizontal:false,vertical:true)
-            HStack {
-                TextField("输入同学发给你的邀请码",text:$model.invitationCode)
-                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation-code")
-                Button("激活本机") { model.activateInvitation() }
-                    .buttonStyle(WarmPrimaryButtonStyle())
-            }
-            Button("立即重新核验") { model.send(["action":"invitation_status"]) }
-                .font(.caption)
-            Divider()
-            Text("管理员发码").font(.headline)
-            Text("管理员密钥只保存在本机加密存储，不随安装包分发；普通用户不需要填写。每个邀请码只绑定一台安装，且可以撤销。")
-                .font(.caption).foregroundStyle(Theme.muted)
-            SecureField("管理员密钥",text:$model.invitationAdminToken)
-                .textFieldStyle(.roundedBorder).accessibilityIdentifier("invitation-admin-token")
-            HStack {
-                TextField("备注（选填）",text:$model.invitationLabel)
-                    .textFieldStyle(.roundedBorder)
-                TextField("有效天数",text:$model.invitationDays)
-                    .textFieldStyle(.roundedBorder).frame(width:90)
-                Button("生成邀请码") { model.createInvitation() }.buttonStyle(WarmPrimaryButtonStyle())
-            }
-            if !model.generatedInvitation.isEmpty {
-                HStack {
-                    Text(model.generatedInvitation).textSelection(.enabled).font(.system(.body,design:.monospaced))
-                    Spacer()
-                    Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.generatedInvitation,forType:.string) }
-                }.padding(10).background(ProductContract.color("subtle")).cornerRadius(6)
-            }
-            HStack {
-                Text("已生成的邀请码").font(.headline)
-                Spacer()
-                Button("刷新") { model.listInvitations() }
-            }
-            ScrollView {
-                LazyVStack(alignment:.leading,spacing:8) {
-                    ForEach(model.invitationEntries.indices,id:\.self) { index in
-                        let row=model.invitationEntries[index]
-                        let identifier=row["id"] as? String ?? ""
-                        HStack {
-                            VStack(alignment:.leading,spacing:3) {
-                                Text((row["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未命名邀请码")
-                                let expired=(row["expires_at"] as? Double) ?? Double(row["expires_at"] as? Int ?? 0)
-                                Text("到期：\(Date(timeIntervalSince1970:expired).formatted(date:.abbreviated,time:.omitted)) · \(row["revoked_at"] is NSNull ? (row["installation_id"] is NSNull ? "未使用" : "已激活") : "已撤销")")
-                                    .font(.caption).foregroundStyle(Theme.muted)
-                            }
-                            Spacer()
-                            if row["revoked_at"] is NSNull {
-                                Button("撤销") { revokeID=identifier }.tint(.red)
-                            }
-                        }.padding(8).background(ProductContract.color("subtle")).cornerRadius(6)
-                    }
-                }
-            }.frame(maxHeight:200)
-            Button("忘记本机管理员密钥") {
-                _=InvitationAdminVault.clear(); model.invitationAdminToken=""; model.invitationEntries=[]
-            }.font(.caption)
-        }.padding(24).frame(width:610)
-        .alert("撤销这个邀请码？",isPresented:Binding(get:{revokeID != nil},set:{if !$0 { revokeID=nil }})) {
-            Button("取消",role:.cancel) { revokeID=nil }
-            Button("撤销",role:.destructive) { if let id=revokeID { model.revokeInvitation(id) }; revokeID=nil }
-        } message: { Text("已激活的设备将在下次在线核验时停止使用。") }
     }
 }
 
@@ -2567,7 +2454,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let originalLibraryRow:[String:Any]=["id":"RECON1","state":"review","display_state":"需要核对"]
             reconcilePersonal.libraryJobs=[originalLibraryRow,["id":"OTHER","state":"waiting"]]
             var libraryReconcileCommands:[[String:Any]]=[]
-            reconcileAccount.testCommandObserver={ libraryReconcileCommands.append($0) }
+            reconcileAccount.testCommandSink={ libraryReconcileCommands.append($0) }
             let liveLibraryDetail=LibraryTaskDetails(initialJob:originalLibraryRow,model:reconcilePersonal,accountModel:reconcileAccount)
             reconcileAccount.reconcileLibrary(taskIDs:["RECON1"])
             checks["library_click_shows_pending_immediately"] = TaskCardPresentation.checking(liveLibraryDetail.job)
@@ -2599,7 +2486,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let uploadCheckModel=AppModel(launch:false)
             var uploadCheckCommands:[[String:Any]]=[]
             uploadCheckModel.loggedIn=true; uploadCheckModel.state="ready"
-            uploadCheckModel.testCommandObserver={ uploadCheckCommands.append($0) }
+            uploadCheckModel.testCommandSink={ uploadCheckCommands.append($0) }
             uploadCheckModel.reconcile(requestID:"TARGET123")
             checks["help_row_reconciles_selected_request"] = uploadCheckCommands.count==1
                 && uploadCheckCommands[0]["action"] as? String == "reconcile"
@@ -2621,17 +2508,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 && openedDetail.latestJob.title == "已回读的题名" && originalDetailJob.state == "upload_quarantined"
                 && HelpUploadPresentation.requesterReview(state:openedDetail.latestJob.state,acceptance:openedDetail.latestJob.acceptance) == workspaceLabel("help_review_pending","等待求助者审核")
             var wakeCommands:[[String:Any]]=[]
-            model.testCommandObserver={ wakeCommands.append($0) }
+            model.testCommandSink={ wakeCommands.append($0) }
             let helpSettingsBeforeWake=[model.minutesText,model.uploadLimitText]
             let helpStartedBeforeWake=model.started
             NSWorkspace.shared.notificationCenter.post(name:NSWorkspace.didWakeNotification,object:nil)
             checks["wake_reconciles_once"] = wakeCommands.count == 1 && wakeCommands.first?["action"] as? String == "library_reconcile"
             checks["wake_preserves_help_run"] = helpSettingsBeforeWake == [model.minutesText,model.uploadLimitText]
                 && helpStartedBeforeWake == model.started && !wakeCommands.contains { $0["action"] as? String == "start" }
-            model.testCommandObserver=nil
+            model.testCommandSink=nil
             let celebrationModel=AppModel(launch:false)
             var celebrationCommands=0
-            celebrationModel.testCommandObserver={ _ in celebrationCommands += 1 }
+            celebrationModel.testCommandSink={ _ in celebrationCommands += 1 }
             celebrationModel.receive(["type":"snapshot","jobs":[["id":"OLD","state":"uploaded"]]])
             func uploadEvent(_ stage:String,_ id:String,_ result:String="",_ scope:String="help") {
                 celebrationModel.receive(["type":"log","scope":scope,"technical_text":"fixture",
@@ -2665,7 +2552,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let searchModel=AppModel(launch:false)
             var titleCommands:[[String:Any]]=[]
-            searchModel.testCommandObserver={ titleCommands.append($0) }
+            searchModel.testCommandSink={ titleCommands.append($0) }
             searchModel.titleQuery="The Price of Intelligence"
             searchModel.searchTitles()
             let requestID=titleCommands.last?["request_id"] as? String ?? ""
@@ -2685,7 +2572,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let titleAccount=AppModel(launch:false), titlePersonal=AppModel(launch:false,personal:true)
             titleAccount.providerPeer=titlePersonal; titlePersonal.providerPeer=titleAccount
             var routedCommands:[[String:Any]]=[]
-            titleAccount.testCommandObserver={ routedCommands.append($0) }
+            titleAccount.testCommandSink={ routedCommands.append($0) }
             titlePersonal.titleQuery="Title Test"; titlePersonal.searchTitles()
             checks["title_search_shares_account_quota"] = routedCommands.count == 1
             let routedID=routedCommands.last?["request_id"] as? String ?? ""
@@ -2761,7 +2648,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let fallbackTest=AppModel(launch:false,personal:true)
             let fallbackInput="10.1234/test\nhttps://papers.ssrn.com/sol3/papers.cfm?abstract_id=1234567"
             var fallbackCommands:[[String:Any]]=[]
-            fallbackTest.testCommandObserver={ fallbackCommands.append($0) }
+            fallbackTest.testCommandSink={ fallbackCommands.append($0) }
             fallbackTest.state="signed_out"
             fallbackTest.downloadDOI=fallbackInput; fallbackTest.destinationMode="zotero"
             fallbackTest.requestCap="100"; fallbackTest.batchCap="180"
@@ -2824,7 +2711,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 && outcomeTest.stopped == Date(timeIntervalSince1970:700)
             loginTest.rememberLogin=true; loginTest.state="signed_out"
             var authCommands:[[String:Any]]=[]
-            loginTest.testCommandObserver={ authCommands.append($0) }
+            loginTest.testCommandSink={ authCommands.append($0) }
             let loginFixture=try! JSONSerialization.data(withJSONObject:["version":1,
                 "credentials":["username":"fixture-user","password":"fixture-password"],
                 "session":[["name":"session","value":"fixture-cookie"]]] as [String:Any])
@@ -2846,7 +2733,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let redirectTest=AppModel(launch:false)
                 redirectTest.rememberLogin=true; redirectTest.state="signed_out"
                 var commands:[[String:Any]]=[]
-                redirectTest.testCommandObserver={ commands.append($0) }
+                redirectTest.testCommandSink={ commands.append($0) }
                 redirectTest.restoreLogin(loginFixture)
                 redirectTest.receive(["type":"state","state":"needs_review","reason":reason])
                 checks["login_idle_gate_\(reason)"] = commands.count == 1
@@ -2877,7 +2764,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checks["ai_enabled_by_default"] = AppModel(launch:false).aiPreferred
             let aiTest=AppModel(launch:false), aiSource=AppModel(launch:false,personal:true)
             var aiCommand:[String:Any]=[:]
-            aiTest.testCommandObserver={ aiCommand=$0 }
+            aiTest.testCommandSink={ aiCommand=$0 }
             aiTest.providerPeer=aiSource
             aiTest.receive(["type":"hello","protocol":1])
             checks["ai_starts_without_opening_request_view"] = aiCommand["enabled"] as? Bool == true
@@ -3047,13 +2934,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 window.contentView=NSHostingView(rootView:ProviderSettingsView(model:model))
                 window.setContentSize(NSSize(width:600,height:530))
             }
-            if scene == "invitation" {
-                model.invitationActive=false
-                model.invitationMessage="本机尚未激活；请输入邀请码。"
-                window.contentView=NSHostingView(rootView:InvitationView(model:model))
-                window.setContentSize(NSSize(width:680,height:700))
-                checks["invitation_self_test_does_not_load_admin_key"] = model.invitationAdminToken.isEmpty
-                checks["invitation_activation_is_distinct_from_account_login"] = !model.invitationActive && !model.loggedIn
+            if scene == "free-access" {
+                model.username="demo"; model.password="synthetic"
+                checks["fresh_install_accepts_login_without_invitation"] = model.canLogin
+                model.password=""; model.username=""
             }
             if scene == "personal" || scene == "personal-result" || scene == "request" || scene == "request-compact" || scene == "request-dark" || scene == "zotero" {
                 // Render the personal surface in the test window, without real requests.
@@ -3085,7 +2969,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if scene == "recovery" {
                 model.receive(["type":"state","state":"ready","reason":"upload_checks_pending","logged_in":true,"account":"DEMO"])
-                model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_attempts":2,"jobs":[
+                model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_attempts":2,"run_reward_points":30,"run_reward_unknown":0,"jobs":[
                     ["id":"DEMO1","title":"界面自检：结果未明的上传已跳过，其他论文继续处理","doi":"10.0000/recovery","state":"upload_quarantined","acceptance":"not_verified"]]])
                 model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
             }
@@ -3207,7 +3091,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 if stress {
                     checks["live_updates_remain_responsive"] = stressTicks == 30 && Date().timeIntervalSince(stressStart) < 6
-                    checks["stable_task_identity"] = Set(personalModel.libraryJobs.map { LibraryRowIdentity(data:$0).id }).count == 30
+                    checks["stable_task_identity"] = Set(personalModel.libraryJobs.map { LibraryRowIdentity(data:$0).id }) == Set((0..<30).map { "stress-\($0)" })
                 }
                 if let path=ProcessInfo.processInfo.environment["HELPER_TEST_DIR"] {
                     let folder=URL(fileURLWithPath:path)

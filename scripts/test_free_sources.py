@@ -30,6 +30,15 @@ class FreeTests(unittest.TestCase):
             c.showPage()
         c.save(); return out.getvalue()
 
+    def test_rejected_downloads_never_accumulate_recovery_pdfs(self):
+        self.meta['links'] = [{'URL':'https://publisher.example/test.pdf'}]
+        with patch.object(self.engine, 'provider', return_value=([], [])), patch.object(
+                self.engine, 'fetch', side_effect=lambda *args, **kwargs: (self.pdf(), self.meta['links'][0]['URL'])):
+            for _ in range(2):
+                result = self.engine.acquire(dict(self.meta, doi='10.1234/different-paper'))
+                self.assertEqual(result['status'], 'unresolved')
+            self.assertEqual(list(self.engine.root.rglob('*.pdf')), [])
+
     def test_config_redacted_status_input(self):
         path = self.root/'config.json'; path.write_text(json.dumps({'email':'a@b.org','openalex_api_key':'local'}))
         with patch.dict(os.environ, {'OPENALEX_API_KEY':'env'}):

@@ -28,6 +28,7 @@ from task_followup import (RECONCILE_SECONDS, UNCERTAIN_REASONS, HUMAN_REASONS,
 TERMINAL = {'complete', 'cancelled', 'closed', 'review'}
 TASK_FILTERS = ('current', 'history', 'all', 'missing_pdf', 'processing', 'waiting', 'acceptance', 'complete', 'review', 'stopped', 'closed')
 PAGE_SIZE = 100
+STAGING_LIMIT = 256 * 1024 * 1024
 MAX_BATCH_DOIS = 30  # App admission limit, not an AbleSci bulk endpoint limit.
 FAST_POLL_SECONDS = 3
 MAX_RETRY_SECONDS = 300
@@ -135,7 +136,13 @@ class LibraryTasks:
         self.reconcile_requests = {}
         self.reconcile_cursor = {}
         # Metadata/import writes use DOI/key reconciliation; never blind creation.
-        for task in self.store.rows():
+        existing = self.store.rows()
+        self.reclaim_lookup_cache(existing)
+        for task in existing:
+            if (task['state'] == 'review' and task.get('failure_stage') == 'queued'
+                    and task.get('reason') == 'zotero_recovery_full' and not self.critical(task)
+                    and not task.get('pending_action') and not task.get('pdf')):
+                task.update(state='queued', reason='', check_result_reason='', check_status='queued')
             # Existing queues may contain Crossref inline markup. Only normalize
             # display/bibliographic text; keep destination, budget and receipts.
             metadata = task.get('metadata')
@@ -721,6 +728,63 @@ class LibraryTasks:
             self.store.save(task)
         self.next_tick = 0
         self.snapshot(owner)
+
+    def reclaim_lookup_cache(self, tasks):
+        # Legacy lookups wrote every download before validation. A selected cache
+        # entry has a provenance sidecar. Keep receipts and every other location.
+        base = self.root / 'library-staging'
+        if not base.is_dir() or base.is_symlink():
+            return
+        protected = {Path(t[k]).resolve() for t in tasks for k in ('pdf','path','input_pdf') if t.get(k)}
+        for task in tasks:
+            if not re.fullmatch(r'[0-9a-f]{32}', task['id']):
+                continue
+            folder = base / task['id'] / 'free_sources' / hashlib.sha256(task['doi'].encode()).hexdigest()[:20]
+            if (not folder.is_dir() or any(p.is_symlink() for p in
+                                           (folder, folder.parent, folder.parent.parent))):
+                continue
+            obsolete = []
+            for path in folder.glob('*.pdf'):
+                if (not re.fullmatch(r'[0-9a-f]{64}', path.stem) or path.is_symlink()
+                        or path.resolve() in protected or path.stem == task.get('source_sha256')
+                        or path.with_suffix('.json').exists()):
+                    continue
+                try:
+                    stat = path.stat()
+                    if time.time() - stat.st_mtime > 600 and path.is_file():
+                        obsolete.append((path, stat.st_size))
+                except OSError:
+                    continue
+            if obsolete:
+                self.emit('library_cleanup', scope='request', task_id=task['id'],
+                          paths=[str(p) for p,_ in obsolete], count=len(obsolete),
+                          bytes=sum(size for _,size in obsolete))
+                for path, _ in obsolete:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+
+    def recovery_bytes(self):
+        # Only PDFs staged for known library tasks count toward this queue.
+        # External research folders and Zotero-managed attachments are out of scope.
+        base = self.root / 'library-staging'
+        if base.is_symlink():
+            raise pd.DownloadError('download_filesystem_error')
+        total = 0
+        for task in self.store.rows():
+            if not re.fullmatch(r'[0-9a-f]{32}', task['id']):
+                continue
+            folder = base / task['id']
+            if folder.is_symlink():
+                continue
+            for path in folder.rglob('*.pdf'):
+                if not path.is_symlink() and path.is_file():
+                    try:
+                        total += path.stat().st_size
+                    except FileNotFoundError:
+                        continue
+        return total
 
     def stage(self, task):
         if not re.fullmatch(r'[0-9a-f]{32}', task['id']):
@@ -1487,10 +1551,11 @@ class LibraryTasks:
             except Exception as exc:
                 self._error(task, exc)
                 continue
-            if sum(p.stat().st_size for p in (self.root/'library-staging').rglob('*') if p.is_file()) > 256*1024*1024:
-                self._error(task, pd.DownloadError('zotero_recovery_full'))
+            if self.recovery_bytes() >= STAGING_LIMIT:
+                task.update(reason='library_staging_full', next_check=self.clock()+60, check_status='waiting')
+                self.store.save(task)
                 continue
-            task['state'] = 'retrieving'
+            task.update(state='retrieving', reason='')
             if task.get('free_recovery_only'):task['check_status']='checking'
             self.store.save(task)
             event = threading.Event()

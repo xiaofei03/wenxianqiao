@@ -367,7 +367,11 @@ def detail_page(html, expected_id):
     special_reason = note_reason(note, title_cell.text()) if title_cell else 'skip_missing_info'
     special = special_reason is not None
     token = next((n.attrs.get('content') for n in root.all('meta') if n.attrs.get('name') == 'csrf-token'), None)
-    return dict(id=expected_id, title=title, doi=doi, owner=owner, state=state,
+    # The requester cell contains the post's bounty. The sidebar also lists
+    # unrelated rewards and account balances, so never scan the whole page.
+    rewards = re.findall(r'悬赏\s*[:：]?\s*([0-9]{1,9})\s*积分', owner_cell.text()) if owner_cell else []
+    reward = int(rewards[0]) if len(rewards) == 1 else None
+    return dict(id=expected_id, reward_points=reward, title=title, doi=doi, owner=owner, state=state,
                 doi_input_repaired=doi_input_repaired,
                 special=special, csrf=token,
                 special_reason=special_reason, inactive_reason=inactive_reason, badge_text=badge_text[:80],
@@ -951,6 +955,9 @@ class Ledger:
         self.db.execute('CREATE TABLE IF NOT EXISTS events (at REAL, id TEXT, state TEXT)')
         self.db.execute('CREATE INDEX IF NOT EXISTS jobs_state_updated ON jobs(state,updated)')
         self.db.execute('CREATE INDEX IF NOT EXISTS events_state_at ON events(state,at)')
+        self.db.execute("""CREATE INDEX IF NOT EXISTS uploaded_by_round
+            ON jobs(json_extract(data,'$.help_round')) WHERE state='uploaded'""")
+        self.help_round = None
         self.compact_records = False
         # Old releases reserved the attempt before receiving the upload ticket.
         # A code-0 ticket plus an explicit pre-transfer rejection proves no PDF
@@ -996,6 +1003,17 @@ class Ledger:
     def attempted_today(self):
         today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         return self.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain' AND at>=?", (today,)).fetchone()[0]
+
+    def round_rewards(self):
+        if self.help_round is None:
+            return 0, 0
+        # One jobs row per post. Readback changes that same row, keeping the
+        # original attempt's round even if confirmation arrives in a later one.
+        return self.db.execute("""
+            SELECT COALESCE(SUM(json_extract(data,'$.reward_points')),0),
+                   COUNT(*) - COUNT(json_extract(data,'$.reward_points'))
+            FROM jobs WHERE state='uploaded' AND json_extract(data,'$.help_round')=?
+        """, (self.help_round,)).fetchone()
 
     def summary(self):
         return dict(self.db.execute('SELECT state,COUNT(*) FROM jobs GROUP BY state'))
@@ -1155,6 +1173,8 @@ def reconcile_record(site, ledger, ident, state, record, own_id=None):
                        doi_matches=bool(expected and current['doi'] == expected))
     observation.setdefault('acceptance', 'not_verified')
     observation.setdefault('points_earned', None)
+    if observation['doi_matches'] and record.get('reward_points') is None:
+        record['reward_points'] = current.get('reward_points')
     first_inactive = record.pop('inactive_observed_since', observation['checked_at'])
     if state in (*PENDING_UPLOADS, INACTIVE_UPLOAD) and observation['doi_matches']:
         if observation.get('upload_attribution') == 'account_and_filename_confirmed':
@@ -1439,6 +1459,7 @@ def upload(site, ledger, item, artifact, own_id, allowed_hosts):
         # Conspicuous source acknowledgement without altering the original PDF.
         filename = 'Source-NIH-NLM-PMC-' + artifact['sha256'][:20] + '.pdf'
     record = dict(item=item, artifact=artifact, filename=filename, uploader_id=own_id,
+                  help_round=ledger.help_round, reward_points=current.get('reward_points'),
                   upload_method=None)
     # /upload-request itself can complete a deduplicated upload (code 10).
     # Record uncertainty BEFORE any potentially committing request.

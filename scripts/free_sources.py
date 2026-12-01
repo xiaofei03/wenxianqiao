@@ -19,6 +19,7 @@ import re
 import socket
 import ssl
 import threading
+import tempfile
 import time
 import urllib.error
 import urllib.parse as urlparse
@@ -590,8 +591,7 @@ class FreeSources:
                 proof=validations.setdefault(digest,Future())
             if not reused:
                 try:
-                    path.write_bytes(data)
-                    proof.set_result(validate_pdf(path,meta))
+                    proof.set_result(validate_pdf(path, meta, data=data))
                 except BaseException as error:
                     proof.set_exception(error)
                     raise
@@ -609,7 +609,16 @@ class FreeSources:
                 if c.get(key): out[key] = c[key]
             result = {**out, 'events':events, 'seconds':round(time.monotonic()-start,3)}
             with self.lock:
-                if not winner:
+                if not winner and not cancelled.is_set():
+                    # Only the selected, validated download becomes a recovery file.
+                    # Use a unique sibling so readers never see incomplete PDF bytes.
+                    with tempfile.NamedTemporaryFile(dir=doi_dir, delete=False) as tmp:
+                        temporary = Path(tmp.name)
+                    try:
+                        temporary.write_bytes(data)
+                        temporary.replace(path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
                     # Same bytes share one file. Only the selected winner writes
                     # provenance, so parallel alternatives cannot race/truncate it.
                     path.with_suffix('.json').write_text(json.dumps({k:out[k] for k in ('source','source_url','source_version','repository_id','source_attribution') if k in out}), encoding='utf-8')

@@ -28,6 +28,29 @@ def detail_html(state='waiting', note='', owner='OTHER', doi='10.1000/test'):
 
 
 class BotTests(unittest.TestCase):
+    def test_bounty_is_scoped_to_current_requester_cell(self):
+        html = detail_html(note='悬赏 99 积分') + '<aside>悬赏 777 积分</aside>'
+        self.assertIsNone(detail_page(html, 'ABC123')['reward_points'])
+        marker = 'User</a>'
+        bounty = '悬赏 <span><i></i>35</span> 积分'
+        self.assertEqual(detail_page(html.replace(marker,marker+bounty), 'ABC123')['reward_points'],35)
+        self.assertIsNone(detail_page(html.replace(marker,marker+bounty+bounty), 'ABC123')['reward_points'])
+
+    def test_round_bounty_counts_confirmed_unique_posts_from_original_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger = Ledger(root)
+            self.addCleanup(ledger.db.close)
+            ledger.help_round = 'new'
+            for ident, state, group, reward in [('a','uploaded','new',30),('b','posting_uncertain','new',20),
+                    ('c','uploaded','old',99),('d','uploaded','new',None),('e','skip_answered','new',80)]:
+                ledger.save(ident,state,dict(help_round=group,reward_points=reward))
+            self.assertEqual(ledger.round_rewards(), (30,1))
+            for _ in range(2):
+                ledger.save('b','uploaded',dict(help_round='new',reward_points=20))
+                self.assertEqual(ledger.round_rewards(), (50,1))
+            ledger.help_round = 'following'
+            self.assertEqual(ledger.round_rewards(), (0,0))
+
     def test_reconciliation_is_periodic_not_every_discovery_cycle(self):
         from assist_bot import reconcile_due
         next_at = 0.0
@@ -558,7 +581,8 @@ sys.exit(bot.cli())
                         metadata={'title': 'Example Study'}, license={'license_url': 'https://creativecommons.org/licenses/by/4.0/'})
         ledger = Ledger(root)
         self.addCleanup(ledger.db.close)
-        item = detail_page(detail_html(), 'ABC123')
+        ledger.help_round = 'fixture'
+        item = detail_page(detail_html().replace('User</a>','User</a> 悬赏 45 积分'), 'ABC123')
 
         class FakeSite:
             called = 0
@@ -595,6 +619,7 @@ sys.exit(bot.cli())
             with self.assertRaises(Halt):
                 upload(site, ledger, item, artifact, 'ME', set())
             self.assertEqual(site.called, 1)
+            self.assertEqual(ledger.round_rewards(), (45 if code == 10 else 0, 0))
 
     def test_md5_dedup_is_already_a_committing_write(self):
         self.run_upload(10)

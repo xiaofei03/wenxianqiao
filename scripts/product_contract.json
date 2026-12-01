@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 73
+    "build": 74
   },
   "invitation": {
     "required": false,
@@ -109,6 +109,8 @@
     "stop": "安全停止",
     "uploaded_total": "累计已上传",
     "run_attempts": "本轮尝试",
+    "run_reward_points": "本轮悬赏积分",
+    "run_reward_detail": "按本轮已确认上传的求助帖累计悬赏，每帖只计一次。实际到账以科研通为准。",
     "needs_review": "需要核对",
     "waiting_pdf": "等待全文",
     "imported": "已导入",
@@ -467,7 +469,8 @@
     "request_resource_not_article": "该 DOI 对应数据集或其他非论文资源，未发起正文求助。",
     "zotero_select_personal_library": "请先在 Zotero 中选中“我的文库”或其分类，再重试。暂不支持群组文库。",
     "zotero_existing_needs_review": "Zotero 已有同 DOI 条目，但缺合格附件或不在所选分类。请在 Zotero 中补附件或归类后重试；不会创建重复条目。",
-    "zotero_recovery_full": "待恢复文件已超过 256 MB，请先处理未完成导入。",
+    "library_staging_full": "文献任务暂存区已满 256 MiB，已有导入继续处理；释放空间后自动继续检索。",
+    "zotero_recovery_full": "Zotero 导入恢复区已满 256 MiB，请先完成已有导入。",
     "zotero_library_too_large": "分类或条目数量超出本次读取上限，请先缩小范围。",
     "no_verified_pdf": "当前渠道没有取得可核验的全文；可能需要机构授权，或来源暂不可用。未保存 PDF。",
     "lookup_failed": "检索未完成，可能是元数据或网络请求失败。请检查 DOI 和网络后重试。",

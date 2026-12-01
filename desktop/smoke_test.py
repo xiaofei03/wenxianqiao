@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 
-DEFAULT_SCENES = ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','invitation','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
+DEFAULT_SCENES = ('login','compact','running','error','dark','recovery','personal','personal-result','request','request-compact','request-dark','providers','free-access','zotero','library','library-compact','library-dark','library-title','library-title-compact','library-title-dark','library-options','library-wide','library-stress','library-acceptance','library-filter','library-filter-empty','library-missing','sidebar-hidden','sidebar-hidden-error','sidebar-hidden-request','header-error-compact','sidebar-wide','logs-expanded','logs-tall','parity-request','parity-request-compact',
                   'theme-light','theme-dark','theme-login-compact','theme-pending-compact','theme-tall-light','theme-tall-dark','theme-celebration-light','theme-celebration-dark',
                   'help-details-unknown-compact','help-details-uploaded-compact','help-details-pending-compact','help-details-accepted-compact',
                   'help-details-updated-compact')
@@ -36,8 +36,7 @@ env['LANG']='en_US.UTF-8'
 report={'engine':[],'ui':[],'live_uploads':0,'browser_used':False,
         'ui_matrix':'full' if args.scenes is None else 'focused','selected_scenes':list(scenes)}
 
-# Packaged protocol checks must stay unlicensed and offline. Authorized PDF
-# acquisition is exercised separately with an activated test installation.
+# Exercise a fresh, signed-out installation without contacting the website.
 
 for index in range(10):
     started=time.monotonic()
@@ -98,6 +97,6 @@ for file in args.output.rglob('*.log'):
     assert 'TEST_SECRET_NEVER_LOG' not in file.read_text()
 report['engine_median_seconds']=round(statistics.median(row['seconds'] for row in report['engine']),3)
 report['secret_log_check']=True
-report['unlicensed_operations_blocked']=True
+report['signed_out_operations_require_login']=True
 (args.output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(report,ensure_ascii=False))

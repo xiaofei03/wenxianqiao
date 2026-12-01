@@ -82,6 +82,7 @@ QMainWindow, QStackedWidget, QScrollArea, QWidget#page { background: $canvas; }
 QDialog { background: $canvas; }
 QFrame#taskCard { border: 0; border-bottom: 1px solid $divider; background: transparent; }
 QLabel#taskTitle { font-weight: 600; }
+QLabel#statValue { font-size: 22px; font-weight: 600; }
 QLabel#dialogTitle { font-size: 18px; font-weight: 600; }
 QLineEdit#taskDOI { border: 0; background: transparent; color: $muted; padding: 0; min-height: 18px; font-family: Consolas, Menlo, monospace; }
 QLineEdit#taskDOI:focus { border: 1px solid $focus; }

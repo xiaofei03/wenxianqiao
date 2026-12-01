@@ -1,5 +1,6 @@
 """Read-only metadata and PDF validation; no Zotero or requester code."""
 import hashlib,json,re,unicodedata,urllib.parse,urllib.request
+from io import BytesIO
 from html.parser import HTMLParser
 from html import unescape
 import os,time,uuid
@@ -300,21 +301,24 @@ def opening_doi_tokens(text):
     return tokens
 
 
-def validate_pdf(path, meta):
+def validate_pdf(path, meta, *, data=None):
     result = dict(status='rejected', path=str(path))
-    if not path.is_file() or path.stat().st_size < 1000:
+    if data is None:
+        if not path.is_file():
+            return {**result, 'reason': 'missing_or_too_small'}
+        data = path.read_bytes()
+    if len(data) < 1000:
         return {**result, 'reason': 'missing_or_too_small'}
-    with path.open('rb') as f:
-        if f.read(5) != b'%PDF-':
-            return {**result, 'reason': 'not_pdf'}
+    if not data.startswith(b'%PDF-'):
+        return {**result, 'reason': 'not_pdf'}
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(BytesIO(data))
         if reader.is_encrypted:
             return {**result, 'reason': 'encrypted'}
         texts = [p.extract_text() or '' for p in reader.pages]
     except Exception as e:
         return {**result, 'reason': 'unreadable_' + type(e).__name__}
-    result.update(pages=len(texts), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    result.update(pages=len(texts), sha256=hashlib.sha256(data).hexdigest())
     if len(texts) < 2 or sum(len(t.strip()) for t in texts) < 1000:
         return {**result, 'reason': 'short_or_scan_needs_review'}
     # Match the opening, never a DOI found only in the references.
