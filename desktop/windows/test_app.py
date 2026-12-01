@@ -159,7 +159,11 @@ class UITests(unittest.TestCase):
         self.assertIn('证书验证失败',self.window.help_status.text())
         self.assertTrue(self.window.logged_in)
         self.window.handle_event(dict(type='state',state='running',logged_in=True,account='DEMO'))
-        self.assertEqual(self.window.help_status.text(),'正在应助')
+        self.assertRegex(self.window.help_status.text(),r'^正在应助  [0-9]{2}:[0-9]{2}:[0-9]{2}$')
+        self.window.show()
+        QT.processEvents()
+        header = self.window.headers[0]
+        self.assertLessEqual(abs(self.window.help_status.geometry().center().x()-header.rect().center().x()),1)
 
     def test_destination_segments_match_mac_width_and_selection(self):
         self.window.navigate(1)

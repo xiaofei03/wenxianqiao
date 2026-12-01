@@ -522,6 +522,7 @@ class Window(QMainWindow):
                     grid.setColumnStretch(column,stretch)
                 grid.addWidget(heading,0,0)
                 grid.addWidget(status,0,1)
+                grid.addWidget(QWidget(),0,2)
             else:
                 header = row(heading,status)
             self.headers.append(header)
