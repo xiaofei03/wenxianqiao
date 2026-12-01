@@ -420,8 +420,8 @@ class DesktopWorker:
                              doi=str(item.get('doi', ''))[:200], acceptance=observation.get('acceptance', 'not_verified'),
                              reason=reason[:1200],reason_code=reason_code,last_checked_at=record.get('upload_checked_at'),
                              next_check=record.get('reconcile_next_at')))
-        reward, missing_rewards = self.ledger.round_rewards()
-        self.emit('snapshot', run_reward_points=reward, run_reward_unknown=missing_rewards, counts=self.ledger.summary(), jobs=jobs,
+        confirmed, reward, missing_rewards = self.ledger.round_statistics()
+        self.emit('snapshot', run_confirmed=confirmed, run_reward_points=reward, run_reward_unknown=missing_rewards, counts=self.ledger.summary(), jobs=jobs,
                   attempted_today=self.ledger.attempted_today(),
                   run_attempts=max(0, self.attempts() - self.run_initial_attempts) if self.run_initial_attempts is not None else 0,
                   elapsed_seconds=(self.run_outcome['elapsed_seconds'] if self.run_outcome else

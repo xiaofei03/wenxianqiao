@@ -339,7 +339,7 @@ final class AppModel: ObservableObject {
     @Published var password = ""
     @Published var minutesText = String(ProductContract.integer("help_minutes"))
     @Published var uploadLimitText = String(ProductContract.integer("upload_cap"))
-    @Published var runAttempts: Int?
+    @Published var runConfirmed: Int?
     @Published var runRewardPoints: Int?
     @Published var runRewardUnknown = 0
     @Published var showingRequest = false
@@ -613,7 +613,7 @@ final class AppModel: ObservableObject {
                 currentPoints=nil; pendingPoints=nil; pointsTimes=[:]; pointsFailures=[]
             }
             if next == "signed_out" || next == "signing_in" || (object["account"] as? String ?? "") != account {
-                counts=[:]; runAttempts=nil; runRewardPoints=nil; runRewardUnknown=0
+                counts=[:]; runConfirmed=nil; runRewardPoints=nil; runRewardUnknown=0
             }
             state=next; loggedIn=object["logged_in"] as? Bool ?? false
             let outcome=object["last_run"] as? [String:Any]
@@ -679,7 +679,7 @@ final class AppModel: ObservableObject {
         case "snapshot":
             celebrationGate.observeSnapshot(object["jobs"] as? [[String:Any]] ?? [])
             counts=object["counts"] as? [String:Int] ?? [:]
-            runAttempts=object["run_attempts"] as? Int
+            runConfirmed=object["run_confirmed"] as? Int
             runRewardPoints=object["run_reward_points"] as? Int
             runRewardUnknown=object["run_reward_unknown"] as? Int ?? 0
             jobs=(object["jobs"] as? [[String:Any]] ?? []).prefix(100).compactMap { row in
@@ -874,7 +874,7 @@ final class AppModel: ObservableObject {
         guard requireEmail() else { return }
         guard canStart, let minutes=Double(minutesText.trimmingCharacters(in:.whitespacesAndNewlines)),
               let cap=Int(uploadLimitText.trimmingCharacters(in:.whitespacesAndNewlines)) else { return }
-        state="running"; started=Date(); stopped=nil; message=""; runAttempts=0; runRewardPoints=0; runRewardUnknown=0
+        state="running"; started=Date(); stopped=nil; message=""; runConfirmed=0; runRewardPoints=0; runRewardUnknown=0
         // Clicking Start authorizes only this bounded run; login never starts uploads.
         var command:[String:Any] = ["action":"start","hours":minutes/60,"max_uploads":cap,"allow_upload":true,"require_contact_email":true,"unverified_sharing":allowUnverifiedSharing]
         if rememberLogin, let credentials=rememberedCredentials,
@@ -1215,13 +1215,10 @@ struct ContentView: View {
         let query=searchText.trimmingCharacters(in:.whitespacesAndNewlines)
         return query.isEmpty ? model.jobs : model.jobs.filter { ($0.title+" "+$0.doi+" "+$0.id).localizedCaseInsensitiveContains(query) }
     }
-    private func stat(_ label:String, _ value:Int?, unknown:Int=0) -> some View {
+    private func stat(_ label:String, _ value:Int?, lowerBound:Bool=false) -> some View {
         VStack(spacing:2) {
-            HStack(alignment:.firstTextBaseline,spacing:4) {
-                Text(value.map { $0.formatted() } ?? "—")
-                    .font(.system(size:22,weight:.semibold)).monospacedDigit()
-                if unknown > 0 { Text("另有 \(unknown) 篇待识别").font(.caption2) }
-            }
+            Text(value.map { (lowerBound ? "≥ " : "") + $0.formatted() } ?? "—")
+                .font(.system(size:22,weight:.semibold)).monospacedDigit()
             Text(ProductContract.label(label)).font(.caption).foregroundStyle(Theme.muted)
         }.frame(maxWidth:.infinity).accessibilityElement(children:.combine)
     }
@@ -1255,11 +1252,11 @@ struct ContentView: View {
             VStack(alignment:.leading, spacing:0) {
                 header.padding(24)
                 HStack(spacing:0) {
-                    stat("uploaded_total", model.runAttempts == nil ? nil : model.counts["uploaded", default:0])
+                    stat("uploaded_total", model.runConfirmed == nil ? nil : model.counts["uploaded", default:0])
                     Divider()
-                    stat("run_attempts", model.runAttempts)
+                    stat("run_confirmed", model.runConfirmed)
                     Divider()
-                    stat("run_reward_points", model.runRewardPoints, unknown:model.runRewardUnknown)
+                    stat("run_reward_points", model.runRewardPoints, lowerBound:model.runRewardUnknown > 0)
                         .help(ProductContract.label("run_reward_detail"))
                 }.frame(height:52).padding(.horizontal,24).padding(.bottom,12)
                 Text("处理记录").font(.headline).padding(.horizontal,24).padding(.bottom,6)
@@ -1507,31 +1504,32 @@ struct ContentView: View {
         let finished = ["ready","stopped","completed","needs_review"].contains(model.state) ? model.lastRunStatus : nil
         let detail = finished != nil ? model.lastRunReason :
             (["needs_review","engine_exited","recovering"].contains(model.state) ? model.message : "")
-        return HStack(alignment:.top,spacing:24) {
-            Text("应助工作台").font(.system(size:26,weight:.semibold)).fixedSize()
-            Spacer(minLength:0)
-            VStack(alignment:.trailing,spacing:8) {
-                HStack(spacing:12) {
+        return VStack(spacing:8) {
+            HStack(spacing:8) {
+                Text("应助工作台").font(.system(size:26,weight:.semibold))
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                HStack(spacing:10) {
                     Label(stateLabel(finished ?? (model.state == "ready" ? "help_idle" : model.state)),systemImage:model.runActive ? "circle.dotted" : "circle.fill")
-                        .font(.callout).fixedSize().accessibilityIdentifier("engine-state")
+                        .font(.system(size:17,weight:.semibold)).accessibilityIdentifier("engine-state")
                     if let start=model.started {
                         TimelineView(.periodic(from:.now,by:1)) { context in
                             let duration=max(0,Int((model.stopped ?? context.date).timeIntervalSince(start)))
                             Text(String(format:"%02d:%02d:%02d", duration/3600, duration/60%60, duration%60))
-                                .font(.system(.callout,design:.monospaced)).foregroundStyle(Theme.muted)
+                                .font(.system(size:16,weight:.medium,design:.monospaced)).foregroundStyle(Theme.muted)
                                 .help("本轮经过时间").accessibilityLabel("本轮经过时间")
                         }
                     }
-                }
-                if !detail.isEmpty {
-                    HStack(alignment:.top,spacing:6) {
-                        Image(systemName:model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
-                        Text(detail).multilineTextAlignment(.trailing).textSelection(.enabled)
-                    }.font(.callout).foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal:false,vertical:true)
-                        .accessibilityIdentifier("status-message")
-                }
-            }.frame(maxWidth:440,alignment:.trailing).padding(.top,4)
+                }.fixedSize()
+                Color.clear.frame(height:1).frame(maxWidth:.infinity)
+            }
+            if !detail.isEmpty {
+                HStack(alignment:.top,spacing:6) {
+                    Image(systemName:model.state == "needs_review" ? "exclamationmark.triangle" : "info.circle")
+                    Text(detail).multilineTextAlignment(.center).textSelection(.enabled)
+                }.font(.callout).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .accessibilityIdentifier("status-message")
+            }
         }
     }
     var sidebarToggle: some View {
@@ -1799,7 +1797,7 @@ struct PersonalDownloadView: View {
             }
         }.padding(20)
         }
-        .background(Color(nsColor:.windowBackgroundColor)).tint(Theme.actionInk)
+        .background(Theme.canvas).tint(Theme.actionInk)
         .onChange(of:[model.requestReward,model.requestCap,model.batchCap,model.requestWait,
                       String(model.enableRequest),String(model.requestFast),String(model.requestAutoReward)]) { _,_ in
             model.savePreferences()
@@ -2858,7 +2856,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if scene.contains("pending") { model.pendingPoints=30; model.pointsFailures=[] }
                 let height:Double = scene.contains("tall") ? 1100 : scene.contains("compact") ? 760 : 800
                 window.setContentSize(NSSize(width:scene.contains("compact") ? 1024 : 1280,height:height))
-                model.receive(["type":"snapshot","counts":["uploaded":12],"run_attempts":0,"jobs":[
+                model.receive(["type":"snapshot","counts":["uploaded":12],"run_confirmed":0,"jobs":[
                     ["id":"DEMO1","title":"界面预览：已核验的开放获取论文","doi":"10.0000/preview-one","state":"uploaded"],
                     ["id":"DEMO2","title":"界面预览：等待其他来源的论文","doi":"10.0000/preview-two","state":"no_verified_pdf"]]])
                 if scene.contains("celebration") {
@@ -2969,7 +2967,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if scene == "recovery" {
                 model.receive(["type":"state","state":"ready","reason":"upload_checks_pending","logged_in":true,"account":"DEMO"])
-                model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_attempts":2,"run_reward_points":30,"run_reward_unknown":0,"jobs":[
+                model.receive(["type":"snapshot","counts":["uploaded":1,"upload_quarantined":1],"run_confirmed":1,"run_reward_points":30,"run_reward_unknown":0,"jobs":[
                     ["id":"DEMO1","title":"界面自检：结果未明的上传已跳过，其他论文继续处理","doi":"10.0000/recovery","state":"upload_quarantined","acceptance":"not_verified"]]])
                 model.appendLog("以上为界面测试数据，未登录真实账号、未上传。")
             }

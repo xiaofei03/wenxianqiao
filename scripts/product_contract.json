@@ -4,7 +4,7 @@
     "product_version": "0.6.0",
     "engine_version": "0.4.0",
     "protocol_version": 1,
-    "build": 74
+    "build": 75
   },
   "invitation": {
     "required": false,
@@ -108,9 +108,9 @@
     "start": "启动应助",
     "stop": "安全停止",
     "uploaded_total": "累计已上传",
-    "run_attempts": "本轮尝试",
+    "run_confirmed": "本轮应助",
     "run_reward_points": "本轮悬赏积分",
-    "run_reward_detail": "按本轮已确认上传的求助帖累计悬赏，每帖只计一次。实际到账以科研通为准。",
+    "run_reward_detail": "按本轮已确认上传的求助帖累计悬赏，每帖只计一次。≥ 表示按每帖最低悬赏 10 分计算的下限。实际到账以科研通为准。",
     "needs_review": "需要核对",
     "waiting_pdf": "等待全文",
     "imported": "已导入",

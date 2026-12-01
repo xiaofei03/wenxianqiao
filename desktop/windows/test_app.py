@@ -201,24 +201,26 @@ class UITests(unittest.TestCase):
 
     def test_stats_use_full_account_ledger_not_visible_rows(self):
         event=dict(type='snapshot',jobs=[dict(id='X',state='uploaded')],
-                   counts={'uploaded':1032,'posting_uncertain':8,'skip_answered':90},run_attempts=5,run_reward_points=30)
+                   counts={'uploaded':1032,'posting_uncertain':8,'skip_answered':90},run_attempts=5,run_confirmed=3,run_reward_points=30)
         for _ in range(3):
             self.window.handle_event(event)
-            self.assertEqual([v.text() for v in self.window.stat_values],['1,032','5','30'])
+            self.assertEqual([v.text() for v in self.window.stat_values],['1,032','3','30'])
+        self.window.handle_event(dict(event,run_reward_points=40,run_reward_unknown=1))
+        self.assertEqual([v.text() for v in self.window.stat_values],['1,032','3','≥ 40'])
         self.assertIn('每帖只计一次',self.window.stat_values[2].toolTip())
 
     def test_stats_missing_invalid_zero_and_account_switch(self):
         for uploaded in (-1,'123',None,True):
             self.window.handle_event(dict(type='snapshot',counts={'uploaded':uploaded}))
             self.assertEqual([v.text() for v in self.window.stat_values],['—','—','—'])
-        self.window.handle_event(dict(type='snapshot',counts={},run_attempts=0))
+        self.window.handle_event(dict(type='snapshot',counts={},run_confirmed=0))
         self.assertEqual([v.text() for v in self.window.stat_values],['0','0','—'])
         for state in ('signed_out','signing_in'):
-            self.window.handle_event(dict(type='snapshot',counts={'uploaded':5},run_attempts=2))
+            self.window.handle_event(dict(type='snapshot',counts={'uploaded':5},run_confirmed=2))
             self.window.handle_event(dict(type='state',state=state,logged_in=False))
             self.assertEqual([v.text() for v in self.window.stat_values],['—','—','—'])
         self.window.handle_event(dict(type='state',state='ready',logged_in=True,account='synthetic'))
-        self.window.handle_event(dict(type='snapshot',counts={'uploaded':1},run_attempts=0))
+        self.window.handle_event(dict(type='snapshot',counts={'uploaded':1},run_confirmed=0))
         self.assertIn('1',[v.text() for v in self.window.stat_values])
 
     def test_chinese_status_keeps_paper_title_doi_and_diagnostic_tooltip(self):

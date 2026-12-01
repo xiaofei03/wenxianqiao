@@ -16,7 +16,7 @@ from platform_runtime import data_root, protect_path, lock_file, save_private_js
 from worker_protocol import diagnostic_event
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QUrl, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QIcon, QPixmap, QDesktopServices, QAction
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFormLayout, QSplitter, QStackedWidget, QLabel, QLineEdit, QPushButton, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QTableView, QHeaderView, QFileDialog, QMessageBox,
     QScrollArea, QGraphicsOpacityEffect, QDialog, QButtonGroup, QSizePolicy, QSystemTrayIcon, QMenu)
@@ -232,6 +232,13 @@ class Window(QMainWindow):
         self.process.readyReadStandardError.connect(self.read_error)
         self.process.finished.connect(self.engine_finished)
         self.process.errorOccurred.connect(self.process_error)
+        self.help_started = None
+        self.help_seconds = None
+        self.help_headline = ''
+        self.help_reason = ''
+        self.help_clock = QTimer(self)
+        self.help_clock.setInterval(1000)
+        self.help_clock.timeout.connect(self.render_help_status)
         self.log_timer = QTimer(self)
         self.log_timer.timeout.connect(self.render_logs)
         self.log_timer.start(200)
@@ -507,8 +514,16 @@ class Window(QMainWindow):
             status.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
             if index == 0:
                 status.setObjectName('workbenchStatus')
-                status.setMaximumWidth(220)
-            header = row(heading,status)
+                status.setAlignment(Qt.AlignCenter)
+                header = QWidget()
+                grid = QGridLayout(header)
+                grid.setContentsMargins(0,0,0,0)
+                for column, stretch in enumerate((1,2,1)):
+                    grid.setColumnStretch(column,stretch)
+                grid.addWidget(heading,0,0)
+                grid.addWidget(status,0,1)
+            else:
+                header = row(heading,status)
             self.headers.append(header)
             layout.addWidget(header)
             if index == 0:
@@ -573,7 +588,7 @@ class Window(QMainWindow):
         strip = QHBoxLayout()
         strip.setSpacing(0)
         self.stat_values = []
-        for key in ('uploaded_total','run_attempts','run_reward_points'):
+        for key in ('uploaded_total','run_confirmed','run_reward_points'):
             tile = QWidget()
             column = QVBoxLayout(tile)
             column.setContentsMargins(0, 0, 0, 0)
@@ -587,12 +602,10 @@ class Window(QMainWindow):
             caption.setAlignment(Qt.AlignCenter)
             column.addWidget(value)
             column.addWidget(caption)
-            if key == 'run_reward_points':
-                self.reward_caption = caption
             strip.addWidget(tile, 1)
             self.stat_values.append(value)
         self.stat_values[0].setToolTip('当前账号在本机确认上传的求助帖数。')
-        self.stat_values[1].setToolTip('本轮已尝试上传的求助帖数，含待核实的上传。')
+        self.stat_values[1].setToolTip('本轮已确认由当前账号上传的求助帖数，每帖只计一次。')
         self.stat_values[2].setToolTip(LABELS['run_reward_detail'])
         layout.addLayout(strip)
         layout.addWidget(QLabel('处理记录'))
@@ -1030,7 +1043,16 @@ class Window(QMainWindow):
             state = event.get('state')
             headline = label(outcome.get('state') or ('help_idle' if state == 'ready' else state))
             detail = outcome.get('reason') or (event.get('reason') if event.get('state') in ('recovering','needs_review') else '')
-            self.help_status.setText(headline + ('\n' + reason_label(detail) if detail else ''))
+            self.help_headline = headline
+            self.help_reason = reason_label(detail) if detail else ''
+            if state == 'running' and not self.help_clock.isActive():
+                self.help_started = time.monotonic()
+                self.help_clock.start()
+            elif outcome or state in ('signed_out','signing_in','ready','completed','stopped','needs_review'):
+                self.help_clock.stop()
+                self.help_started = None
+                self.help_seconds = outcome.get('elapsed_seconds')
+            self.render_help_status()
             ink, _ = PALETTE[tone(event.get('state'))]
             self.help_status.setStyleSheet(f'color: {ink}; background: transparent; border: 0; padding: 0;')
             if self.logged_in:
@@ -1072,12 +1094,16 @@ class Window(QMainWindow):
                 self.credentials['login'] = dict(self.session_credentials,session=event['session'])
                 self.save_vault()
         elif kind == 'snapshot':
+            elapsed = event.get('elapsed_seconds')
+            if self.help_clock.isActive() and type(elapsed) is int:
+                self.help_started = time.monotonic() - elapsed
+                self.render_help_status()
             self.celebration_gate.observe_snapshot(event.get('jobs',[]))
             self.help_model.replace(event.get('jobs',[]))
             self.help_empty.setVisible(not event.get('jobs'))
             counts = event.get('counts')
             uploaded = counts.get('uploaded',0) if isinstance(counts,dict) else None
-            self.update_help_stats(uploaded, event.get('run_attempts'), event.get('run_reward_points'),
+            self.update_help_stats(uploaded, event.get('run_confirmed'), event.get('run_reward_points'),
                                    event.get('run_reward_unknown', 0))
         elif kind == 'library_command_result':
             if event.get('action') == 'library_reconcile':
@@ -1273,13 +1299,18 @@ class Window(QMainWindow):
             QMessageBox.Yes|QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
             self.unverified.setChecked(False)
 
-    def update_help_stats(self, uploaded, attempts, reward, missing=0):
-        for field, value in zip(self.stat_values, (uploaded, attempts, reward)):
-            field.setText(f'{value:,}' if type(value) is int and value >= 0 else '—')
-        caption = LABELS['run_reward_points']
-        if type(missing) is int and missing > 0:
-            caption += f'（另有 {missing} 篇待识别）'
-        self.reward_caption.setText(caption)
+    def render_help_status(self):
+        seconds = int(time.monotonic() - self.help_started) if self.help_started is not None else self.help_seconds
+        text = self.help_headline
+        if type(seconds) is int:
+            seconds = max(0, seconds)
+            text += f'  {seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}'
+        self.help_status.setText(text + ('\n' + self.help_reason if self.help_reason else ''))
+
+    def update_help_stats(self, uploaded, confirmed, reward, missing=0):
+        for field, value in zip(self.stat_values, (uploaded, confirmed, reward)):
+            prefix = '≥ ' if field is self.stat_values[2] and type(missing) is int and missing > 0 else ''
+            field.setText(f'{prefix}{value:,}' if type(value) is int and value >= 0 else '—')
 
     def start_help(self):
         command=dict(action='start',hours=self.minutes.value()/60,max_uploads=self.upload_cap.value(),
@@ -1528,6 +1559,7 @@ class Window(QMainWindow):
         if self.closing:
             self.close()
         else:
+            self.help_clock.stop()
             self.help_status.setText('后台已断开')
             self.notice(f'后台异常退出（{code}）；请重新打开软件。诊断已保存，不会自动重发上传。')
 
@@ -1589,7 +1621,7 @@ def main():
             surface_checks={}
             # Deterministic previews only: do not capture a half-faded title.
             window.reduce_motion.setChecked(True)
-            window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,run_reward_points=30,jobs=[
+            window.handle_event(dict(type='snapshot',counts={'uploaded':1032,'posting_uncertain':2},run_attempts=5,run_confirmed=3,run_reward_points=30,jobs=[
                 dict(id='DEMO1',title='示例：已上传的开放获取论文',doi='10.0000/demo-one',state='uploaded',acceptance='not_verified'),
                 dict(id='DEMO2',title='示例：许可信息尚不完整',doi='10.0000/demo-two',state='license_metadata_missing',acceptance='not_verified'),
                 dict(id='DEMO3',title='示例：已有其他用户应助',doi='10.0000/demo-three',state='skip_answered',acceptance='not_verified')]))

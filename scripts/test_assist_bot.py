@@ -43,14 +43,33 @@ class BotTests(unittest.TestCase):
         self.addCleanup(ledger.db.close)
         ledger.help_round = 'new'
         for ident, state, group, reward in [('a','uploaded','new',30),('b','posting_uncertain','new',20),
-                ('c','uploaded','old',99),('d','uploaded','new',None),('e','skip_answered','new',80)]:
+                ('c','uploaded','old',99),('d','uploaded','new',None),('e','superseded_unconfirmed','new',80),('f','skip_answered','new',80)]:
             ledger.save(ident,state,dict(help_round=group,reward_points=reward))
-        self.assertEqual(ledger.round_rewards(), (30,1))
+        self.assertEqual(ledger.round_statistics(), (2,40,1))
         for _ in range(2):
             ledger.save('b','uploaded',dict(help_round='new',reward_points=20))
-            self.assertEqual(ledger.round_rewards(), (50,1))
+            self.assertEqual(ledger.round_statistics(), (3,60,1))
         ledger.help_round = 'following'
-        self.assertEqual(ledger.round_rewards(), (0,0))
+        self.assertEqual(ledger.round_statistics(), (0,0,0))
+
+    def test_five_attempts_four_confirmed_and_late_bounty(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Ledger(folder)
+            try:
+                ledger.help_round = 'example'
+                for n in range(5):
+                    record = dict(help_round='example', reward_points=10)
+                    ledger.save(str(n), 'posting_uncertain', record)
+                    ledger.save(str(n), 'uploaded' if n < 4 else 'superseded_unconfirmed', record)
+                self.assertEqual(ledger.round_statistics(), (4, 40, 0))
+                record['reward_points'] = None
+                ledger.save('extra', 'uploaded', record)
+                self.assertEqual(ledger.round_statistics(), (5, 50, 1))
+                record['reward_points'] = 35
+                ledger.save('extra', 'uploaded', record, observation=True)
+                self.assertEqual(ledger.round_statistics(), (5, 75, 0))
+            finally:
+                ledger.db.close()
 
     def test_reconciliation_is_periodic_not_every_discovery_cycle(self):
         from assist_bot import reconcile_due
@@ -620,7 +639,7 @@ sys.exit(bot.cli())
             with self.assertRaises(Halt):
                 upload(site, ledger, item, artifact, 'ME', set())
             self.assertEqual(site.called, 1)
-            self.assertEqual(ledger.round_rewards(), (45 if code == 10 else 0, 0))
+            self.assertEqual(ledger.round_statistics(), ((1,45,0) if code == 10 else (0,0,0)))
 
     def test_md5_dedup_is_already_a_committing_write(self):
         self.run_upload(10)

@@ -1004,13 +1004,13 @@ class Ledger:
         today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         return self.db.execute("SELECT COUNT(DISTINCT id) FROM events WHERE state='posting_uncertain' AND at>=?", (today,)).fetchone()[0]
 
-    def round_rewards(self):
+    def round_statistics(self):
         if self.help_round is None:
-            return 0, 0
+            return 0, 0, 0
         # One jobs row per post. Readback changes that same row, keeping the
         # original attempt's round even if confirmation arrives in a later one.
         return self.db.execute("""
-            SELECT COALESCE(SUM(json_extract(data,'$.reward_points')),0),
+            SELECT COUNT(*), COALESCE(SUM(COALESCE(json_extract(data,'$.reward_points'),10)),0),
                    COUNT(*) - COUNT(json_extract(data,'$.reward_points'))
             FROM jobs WHERE state='uploaded' AND json_extract(data,'$.help_round')=?
         """, (self.help_round,)).fetchone()

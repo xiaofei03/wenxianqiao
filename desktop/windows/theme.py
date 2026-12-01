@@ -110,7 +110,7 @@ QLabel#section { color: $side_ink; font-weight: 600; padding-top: 2px; }
 QLabel#sideLabel, QCheckBox#sideCheck { color: $side_ink; }
 QLabel#sideMuted, QCheckBox#sideCheck:disabled { color: $side_muted; }
 QLabel#muted { color: $muted; }
-QLabel#workbenchStatus { padding: 0; border: 0; background: transparent; color: $ink; }
+QLabel#workbenchStatus { font-size: 17px; font-weight: 600; padding: 0; border: 0; background: transparent; color: $ink; }
 QLabel#empty { color: $muted; padding: 36px 22px; background: $subtle; border-radius: 6px; }
 QLabel#summary { color: $active_ink; padding: 10px 14px; background: $active_surface; border-radius: 6px; }
 QPushButton { min-height: 20px; padding: 8px 13px; border: 1px solid $border; border-radius: 6px; background: $surface; font-weight: 500; }
