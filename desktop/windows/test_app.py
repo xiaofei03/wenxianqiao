@@ -196,18 +196,8 @@ class UITests(unittest.TestCase):
                 self.assertLessEqual(report['window_size'][1],height)
             self.assertTrue(all(report['checks'].values()),str(report))
 
-    def test_invitation_screen_and_activation_state(self):
-        self.assertFalse(self.window.invitation_active)
-        self.assertTrue(self.window.invitation_button.isVisible())
-        self.window.handle_event(dict(type='invitation_status',active=False,reason='invitation_required'))
-        self.assertIn('邀请码',self.window.invitation_status.text())
-        self.window.handle_event(dict(type='invitation_status',active=True))
-        self.assertTrue(self.window.invitation_active)
-        self.assertEqual(self.window.invitation_button.text(),'已激活')
-        self.window.handle_event(dict(type='invitation_admin',operation='invitation_create',
-                                      code='WQ-'+'a'*32,id='b'*32,expires_at=2000000000))
-        self.assertEqual(self.window.generated_invitation.text(),'WQ-'+'a'*32)
-        self.assertNotIn('WQ-'+'a'*32,self.window.invitation_list.toPlainText())
+    def test_invitation_not_visible(self):
+        self.assertFalse(self.window.invitation_button.isVisible())
 
     def test_stats_use_full_account_ledger_not_visible_rows(self):
         event=dict(type='snapshot',jobs=[dict(id='X',state='uploaded')],

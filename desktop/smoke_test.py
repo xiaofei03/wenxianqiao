@@ -60,18 +60,15 @@ for index in range(10):
         hello=until('hello')
         assert hello['ai_required'] is False and hello['browser_required'] is False
         until('state','signed_out')
-        # No invitation: fail closed before account login or any paper lookup.
+        # Empty credentials must be rejected without contacting the website.
         p.stdin.write(json.dumps({'action':'login','username':'','password':'TEST_SECRET_NEVER_LOG'})+'\n')
         p.stdin.flush()
         event=until('state','needs_review')
-        assert event['reason']=='invitation_required'
-        p.stdin.write(json.dumps({'action':'personal_download','doi':'10.1234/desktop-fixture',
-                                  'destination':str(args.output)})+'\n')
+        assert event['reason']=='credentials_required'
+        p.stdin.write(json.dumps({'action':'start','hours':0.01,'max_uploads':1})+'\n')
         p.stdin.flush()
         event=until('state','needs_review')
-        assert event['reason']=='invitation_required'
-        assert not list(args.output.rglob('*.pdf'))
-        assert not list((args.output/'protocol').rglob('assist.sqlite'))
+        assert event['reason']=='login_required'
         p.stdin.write('{"action":"shutdown"}\n');p.stdin.flush()
         until('bye')
         p.stdin.close()
