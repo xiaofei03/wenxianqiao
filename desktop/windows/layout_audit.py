@@ -27,7 +27,7 @@ def settings_report(window):
 
 
 def sidebar_report(window):
-    names = ('collapse_button','invitation_button','remember_login','username','password','login_button',
+    names = ('collapse_button','remember_login','username','password','login_button',
              'logout_button','account','minutes','upload_cap','unverified','start_button',
              'minutes_decrease','minutes_increase','upload_cap_decrease','upload_cap_increase',
              'stop_button','version_label','diagnostics_button','auto_checkin','appearance')
