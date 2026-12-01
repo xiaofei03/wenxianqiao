@@ -78,7 +78,8 @@ class ChannelSchedulerTests(unittest.TestCase):
         meta['links'].append({'URL':'https://other.example/copy.pdf','content-type':'application/pdf'})
         with tempfile.TemporaryDirectory() as folder:
             e=FreeSources(folder,{},seconds=1,require_verified=True)
-            def reject(*_):
+            def reject(_path, _meta, *, data):
+                self.assertTrue(data.startswith(b'%PDF-'))
                 time.sleep(.03)
                 return {'status':'needs_review','reason':'opening_doi_conflicts'}
             with patch.object(e,'cached_provider',return_value=([],[])),patch.object(e,'fetch',side_effect=fetch),\
@@ -87,7 +88,7 @@ class ChannelSchedulerTests(unittest.TestCase):
             self.assertEqual(out['status'],'unresolved')
             self.assertEqual(validate.call_count,1)
             self.assertEqual(len(fetches),2)
-            self.assertEqual(len(list((Path(folder)/'free_sources').rglob('*.pdf'))),1)
+            self.assertEqual(list((Path(folder)/'free_sources').rglob('*.pdf')),[])
 
     def test_failed_validator_releases_waiter(self):
         meta,_,fetch,_,_=self.fixture(.01)
