@@ -2,7 +2,7 @@
 
 文献桥把科研通的**自动应助**和**个人文献求助**放在同一个桌面应用里。想帮别人找论文，可以启动一轮应助，让文献桥自动发现求助帖、查找全文、核验 PDF，并把符合条件的文件上传到对应原帖。想找自己要读的论文，可以输入题名或 DOI，先查免费全文，缺件时按预算求助，最后保存到文件夹或导入指定的 Zotero 分类。
 
-**[下载 macOS 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.74/Wenxianqiao-0.6.0-build74-macos-arm64.zip) · [下载 Windows 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.74/Wenxianqiao-0.6.0-build74-windows-x64-Setup.exe) · [版本说明与 SHA-256 校验文件](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.6.0-rc.74)**
+**[下载 macOS 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.75/Wenxianqiao-0.6.0-build75-macos-arm64.zip) · [下载 Windows 版](https://github.com/xiaofei03/wenxianqiao/releases/download/v0.6.0-rc.75/Wenxianqiao-0.6.0-build75-windows-x64-Setup.exe) · [版本说明与 SHA-256 校验文件](https://github.com/xiaofei03/wenxianqiao/releases/tag/v0.6.0-rc.75)**
 
 | 我想做什么 | 打开哪个工作台 | 从哪里开始 | 在哪里看结果 |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@
 
 ## 下载与安装
 
-本页对应 **0.6.0 候选版（Build 74）**。两个客户端共用 0.4.0 检索引擎和协议 1。仓库目前为私有，下载时请先登录有仓库访问权限的 GitHub 账号。桌面程序免费使用，无需邀请码。应助工作台居中显示累计已上传、本轮尝试和本轮悬赏积分。每个确认上传的帖子按原帖标明的悬赏计入一次，稍后核实成功也能计入。无法识别悬赏的帖子单列数量，实际到账请查看科研通。
+本页对应 **0.6.0 候选版（Build 75）**。两个客户端共用 0.4.0 检索引擎和协议 1。仓库目前为私有，下载时请先登录有仓库访问权限的 GitHub 账号。桌面程序免费使用，无需邀请码。应助工作台居中显示累计已上传、本轮应助和本轮悬赏积分。每个确认上传的帖子按原帖标明的悬赏计入一次，稍后核实成功也能计入。个别成功帖缺少悬赏时，积分以「≥」显示按每帖最低 10 分计算的下限，实际到账请查看科研通。
 
 | 平台 | 下载文件 | 安装方法 |
 | --- | --- | --- |
@@ -34,13 +34,13 @@
 **macOS**
 
 ```sh
-shasum -a 256 Wenxianqiao-0.6.0-build74-macos-arm64.zip
+shasum -a 256 Wenxianqiao-0.6.0-build75-macos-arm64.zip
 ```
 
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash .\Wenxianqiao-0.6.0-build74-windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\Wenxianqiao-0.6.0-build75-windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -98,7 +98,7 @@ Get-FileHash .\Wenxianqiao-0.6.0-build74-windows-x64-Setup.exe -Algorithm SHA256
 
 | 界面上看到什么 | 含义与下一步 |
 | --- | --- |
-| 本轮尝试 / 累计已上传 | 前者计算本轮的上传尝试，后者统计当前账号在本机已确认上传的请求。例如本轮上限设为 5 次，实际确认上传的篇数可能少于 5。 |
+| 本轮应助 / 累计已上传 | 前者仅计算本轮已确认由当前账号上传的帖子，后者统计当前账号在本机已确认上传的请求。例如本轮上限设为 5 次，实际确认上传的篇数可能少于 5。 |
 | 暂无合格 PDF / 许可限制 | 在「查看详情」核对原因。有可读全文和有权分享这份文件是两个独立判断。 |
 | 上传待核实 | 程序会回到原帖核对本账号的上传记录，也可点「核对上传结果」。回执不明时保留原记录，避免重复提交。 |
 | 地址受阻 · 未发送 | 存储地址在发送前校验失败，或本轮在传输前停止。记录保留在本机，退出待核实队列，已用的尝试次数保留。 |
@@ -146,7 +146,7 @@ Get-FileHash .\Wenxianqiao-0.6.0-build74-windows-x64-Setup.exe -Algorithm SHA256
 
 **macOS 应助工作台 · 深色外观**
 
-左侧设置本轮时长、上传次数和分享许可，右侧按篇展示处理结果。「累计已上传」和「本轮尝试」分别计数。
+左侧设置本轮时长、上传次数和分享许可，右侧按篇展示处理结果。「累计已上传」和「本轮应助」分别计数。
 
 ![深色应助工作台展示已上传及暂无合格 PDF 的记录](docs/showcase/build68/help-dark.png)
 
@@ -177,9 +177,9 @@ Get-FileHash .\Wenxianqiao-0.6.0-build74-windows-x64-Setup.exe -Algorithm SHA256
 
 | 入口 | 内容 |
 | --- | --- |
-| [产品契约](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.74/scripts/product_contract.json) | 两端共用的版本号、默认设置和状态文案 |
-| [macOS 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.74/desktop/build.py) · [Windows 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.74/desktop/windows/build.py) | 在对应操作系统上构建原生程序，嵌入冻结引擎、连接器及源码身份信息 |
-| [共享引擎](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.74/scripts) · [Zotero 连接器](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.74/zotero-extension) | 应助调度与上传、全文检索与核验、个人求助队列、本机接口及文库连接 |
-| [双平台验收规则](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.74/desktop/parity/RULES.md) | 原生安装、界面、生命周期和文库验收要求。本次候选包的实测范围见版本说明 |
+| [产品契约](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.75/scripts/product_contract.json) | 两端共用的版本号、默认设置和状态文案 |
+| [macOS 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.75/desktop/build.py) · [Windows 构建入口](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.75/desktop/windows/build.py) | 在对应操作系统上构建原生程序，嵌入冻结引擎、连接器及源码身份信息 |
+| [共享引擎](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.75/scripts) · [Zotero 连接器](https://github.com/xiaofei03/wenxianqiao/tree/v0.6.0-rc.75/zotero-extension) | 应助调度与上传、全文检索与核验、个人求助队列、本机接口及文库连接 |
+| [双平台验收规则](https://github.com/xiaofei03/wenxianqiao/blob/v0.6.0-rc.75/desktop/parity/RULES.md) | 原生安装、界面、生命周期和文库验收要求。本次候选包的实测范围见版本说明 |
 
 反馈问题时，请附上平台、侧栏版本号、操作步骤和任务详情中显示的原因。截图或日志请先移除账号、密钥、邀请码和私人文库信息。
