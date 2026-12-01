@@ -37,19 +37,20 @@ class BotTests(unittest.TestCase):
         self.assertIsNone(detail_page(html.replace(marker,marker+bounty+bounty), 'ABC123')['reward_points'])
 
     def test_round_bounty_counts_confirmed_unique_posts_from_original_round(self):
-        with tempfile.TemporaryDirectory() as root:
-            ledger = Ledger(root)
-            self.addCleanup(ledger.db.close)
-            ledger.help_round = 'new'
-            for ident, state, group, reward in [('a','uploaded','new',30),('b','posting_uncertain','new',20),
-                    ('c','uploaded','old',99),('d','uploaded','new',None),('e','skip_answered','new',80)]:
-                ledger.save(ident,state,dict(help_round=group,reward_points=reward))
-            self.assertEqual(ledger.round_rewards(), (30,1))
-            for _ in range(2):
-                ledger.save('b','uploaded',dict(help_round='new',reward_points=20))
-                self.assertEqual(ledger.round_rewards(), (50,1))
-            ledger.help_round = 'following'
-            self.assertEqual(ledger.round_rewards(), (0,0))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ledger = Ledger(folder.name)
+        self.addCleanup(ledger.db.close)
+        ledger.help_round = 'new'
+        for ident, state, group, reward in [('a','uploaded','new',30),('b','posting_uncertain','new',20),
+                ('c','uploaded','old',99),('d','uploaded','new',None),('e','skip_answered','new',80)]:
+            ledger.save(ident,state,dict(help_round=group,reward_points=reward))
+        self.assertEqual(ledger.round_rewards(), (30,1))
+        for _ in range(2):
+            ledger.save('b','uploaded',dict(help_round='new',reward_points=20))
+            self.assertEqual(ledger.round_rewards(), (50,1))
+        ledger.help_round = 'following'
+        self.assertEqual(ledger.round_rewards(), (0,0))
 
     def test_reconciliation_is_periodic_not_every_discovery_cycle(self):
         from assist_bot import reconcile_due
