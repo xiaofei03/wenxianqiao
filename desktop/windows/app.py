@@ -1523,7 +1523,11 @@ class Window(QMainWindow):
             else:
                 self.reconcile_library([task_id])
         elif action == 'connect_zotero':
-            self.open_extension()
+            self.send({'action':'library_zotero_probe'})
+            self.reconcile_library([task_id])
+            card = self.task_list.cards.get(task_id)
+            if card:
+                card.details_toggle.setChecked(True)
         elif action == 'choose_destination':
             card = self.task_list.cards.get(task_id)
             if card:

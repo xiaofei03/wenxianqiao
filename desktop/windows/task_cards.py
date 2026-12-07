@@ -195,7 +195,7 @@ class TaskCard(QFrame):
         self.title.setAccessibleName(title)
         checking=self.mode == 'request' and task_checking(record)
         waiting=self.mode == 'request' and record.get('check_status') == 'waiting' and bool(record.get('pending_action'))
-        self.state.setText(task_check_label(record) if checking else '等待自动核对' if waiting else record.get('display_state') or library_task_label(record))
+        self.state.setText(task_check_label(record) if checking else library_task_label(record) if waiting else record.get('display_state') or library_task_label(record))
         self.state.setToolTip(self.state.text())
         self.doi.setText(str(record.get('doi') or ''))
         notes = []

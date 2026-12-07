@@ -30,11 +30,8 @@ class DurableZotero:
                 raise ValueError()
         except (OSError, ValueError):
             raise DownloadError('zotero_extension_required') from None
-        try:
-            result = self.client.call('/wenxianqiao/v1', dict(action=action, **values),
-                                      headers={'X-Wenxianqiao-Token': token})
-        except DownloadError:
-            raise DownloadError('zotero_extension_required') from None
+        result = self.client.call('/wenxianqiao/v1', dict(action=action, **values),
+                                  headers={'X-Wenxianqiao-Token': token})
         if not isinstance(result, dict) or result.get('error'):
             allowed = {'zotero_duplicates_review', 'zotero_collection_changed', 'zotero_item_changed',
                        'zotero_attachment_conflict', 'zotero_extension_required', 'zotero_locator_conflict'}

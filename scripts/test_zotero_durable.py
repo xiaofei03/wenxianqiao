@@ -75,6 +75,22 @@ class DurableTests(unittest.TestCase):
         self.client=Mock(); self.bridge=DurableZotero(self.client,self.token)
         self.client.matches.return_value=[]
     def tearDown(self): self.tmp.cleanup()
+    def test_bridge_distinguishes_transport_absent_endpoint_and_refused_token(self):
+        from urllib.error import HTTPError, URLError
+        from zotero_bridge import Client
+        client = Client()
+        bridge = DurableZotero(client, self.token)
+        client.opener = Mock()
+        for error, expected in (
+                (URLError(ConnectionRefusedError()), 'zotero_service_unavailable'),
+                (TimeoutError(), 'zotero_service_unavailable'),
+                (HTTPError('',404,'missing',{},None), 'zotero_extension_required'),
+                (HTTPError('',403,'denied',{},None), 'zotero_bridge_access_denied')):
+            with self.subTest(expected=expected):
+                client.opener.open.side_effect = error
+                with self.assertRaisesRegex(DownloadError, expected):
+                    bridge.probe('TESTKEY1')
+
     def test_missing_extension_token_does_not_call_network(self):
         self.bridge.token_path=self.root/'missing'
         with self.assertRaisesRegex(DownloadError,'extension_required'): self.bridge.probe('TESTKEY1')

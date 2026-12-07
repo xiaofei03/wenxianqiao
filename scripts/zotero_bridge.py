@@ -70,9 +70,18 @@ class Client:
             except ValueError:
                 return body.decode().strip()
         except urllib.error.HTTPError as exc:
+            if route == '/wenxianqiao/v1':
+                if exc.code == 404:
+                    raise DownloadError('zotero_extension_required') from None
+                if exc.code in (401, 403):
+                    raise DownloadError('zotero_bridge_access_denied') from None
+            if route.startswith('/api/') and exc.code in (401, 403):
+                raise DownloadError('zotero_api_required') from None
             if exc.code == 404 and route.endswith('/file/view/url'):
                 return None
             raise DownloadError('zotero_connection_failed') from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            raise DownloadError('zotero_service_unavailable') from None
         except Exception:
             raise DownloadError('zotero_connection_failed') from None
 

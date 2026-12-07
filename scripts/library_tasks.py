@@ -35,7 +35,7 @@ MAX_RETRY_SECONDS = 300
 LOGIN_ERRORS = {'request_login_required', 'login_required', 'saved_login_expired', 'request_official_login_required'}
 RETRYABLE = {'request_transfer_failed', 'request_transfer_timeout', 'request_file_size_mismatch',
              'request_metadata_failed', 'lookup_timeout', 'lookup_failed', 'zotero_extension_required',
-             'zotero_connection_failed', 'download_filesystem_error', 'request_status_unconfirmed',
+             'zotero_connection_failed', 'zotero_service_unavailable', 'download_filesystem_error', 'request_status_unconfirmed',
              'local_pdf_check_timeout'}
 
 
@@ -222,7 +222,7 @@ class LibraryTasks:
     @staticmethod
     def needs_user_action(task):
         reason=task.get('pending_action') or task.get('acceptance_reason') or task.get('reason','')
-        return (task.get('check_status') not in ('queued','checking','waiting') and
+        return (reason != 'zotero_service_unavailable' and task.get('check_status') not in ('queued','checking','waiting') and
                 (reason in HUMAN_REASONS | {'download_filesystem_error','confirm_request',
                     'request_settings_required','zotero_connection_failed'} or reason.startswith('zotero_')))
 
@@ -869,6 +869,8 @@ class LibraryTasks:
             action,label='resume','继续自动跟进'
         elif row.get('state') in ('cancelled','closed','complete') and not self.current(row):
             action,label='details','查看详情'
+        elif reason == 'zotero_service_unavailable':
+            action,label='reconcile','立即重查连接'
         elif not self.needs_user_action(row):
             action,label='none','自动跟进中'
         elif reason in ('invalid_download_directory','download_filesystem_error'):
@@ -1254,7 +1256,11 @@ class LibraryTasks:
             stored['binding_relocation']=proof
             self.store.save(stored)
             task['binding_relocation']=proof
-        except (ValueError,TypeError,KeyError,OSError,pd.DownloadError,AttributeError):
+        except pd.DownloadError as exc:
+            if str(exc) in ('zotero_service_unavailable','zotero_api_required'):
+                raise
+            raise pd.DownloadError('zotero_item_changed') from None
+        except (ValueError,TypeError,KeyError,OSError,AttributeError):
             raise pd.DownloadError('zotero_item_changed') from None
 
     def _ensure_metadata(self, task):

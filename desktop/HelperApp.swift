@@ -2059,6 +2059,7 @@ enum TaskCardPresentation {
     }
     static func status(_ job:[String:Any])->String {
         if checking(job) { return checkLabel(job) }
+        if job["pending_action"] as? String == "zotero_service_unavailable" { return "等待 Zotero 连接" }
         if job["check_status"] as? String == "waiting", let pending=job["pending_action"] as? String, !pending.isEmpty { return "等待自动核对" }
         if let value=job["display_state"] as? String, !value.isEmpty { return value }
         let state=job["state"] as? String ?? ""
@@ -2195,7 +2196,10 @@ struct LibraryQueueView: View {
         case "open_request":
             if let ident=job["request_id"] as? String, let url=URL(string:"https://www.ablesci.com/assist/detail?id=\(ident)") { NSWorkspace.shared.open(url) }
             else { selectedTask=LibraryRowIdentity(data:job) }
-        case "connect_zotero": model.connectZotero(); selectedTask=LibraryRowIdentity(data:job)
+        case "connect_zotero":
+            model.connectZotero()
+            accountModel.reconcileLibrary(taskIDs:[id],observeOnly:model.observationPending)
+            selectedTask=LibraryRowIdentity(data:job)
         case "choose_destination": selectedTask=LibraryRowIdentity(data:job)
         case "resume": accountModel.send(["action":"library_pause","paused":false,"task_ids":[id]])
         case "archive": accountModel.send(["action":"library_archive","task_ids":[id]])

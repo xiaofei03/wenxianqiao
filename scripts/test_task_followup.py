@@ -460,6 +460,27 @@ class FollowupTests(unittest.TestCase):
         self.assertTrue(self.q.current(self.job()));self.assertTrue(self.job()['delivery_missing'])
         self.assertFalse(any(fields for _,fields in self.site.calls))
 
+    def test_offline_zotero_keeps_original_task_and_rechecks_after_reconnect(self):
+        task=self.seed('review')
+        task.update(item_key='ITEMKEY1',reason='no_verified_pdf',reserved=10,
+                    pending_action='zotero_extension_required',check_status='needs_action')
+        self.q.store.save(task)
+        original_probe=self.bridge.probe
+        self.bridge.probe=Mock(side_effect=pd.DownloadError('zotero_service_unavailable'))
+        for _ in range(3): self.tick()
+        row=self.q._presentation(self.job())
+        self.assertEqual((row['display_state'],row['next_action']),('等待 Zotero 连接','reconcile'))
+        self.assertFalse(row['requires_user_action'])
+        self.assertEqual(self.q.status_summary('owner1')['needs_action'],0)
+        self.bridge.probe=Mock(side_effect=original_probe)
+        for _ in range(3): self.tick(125)
+        self.assertTrue(self.bridge.probe.called)
+        restored=self.job()
+        self.assertEqual((restored['id'],restored['collection'],restored['reserved']),
+                         (task['id'],task['collection'],10))
+        self.assertNotEqual(restored.get('pending_action'),'zotero_service_unavailable')
+        self.assertFalse(restored.get('archived_at'))
+
     def test_connector_unavailable_is_actionable_without_claiming_pdf_missing(self):
         task=self.seed('complete');task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',
                                               path='/fixture/missing.pdf',delivery_missing=True)

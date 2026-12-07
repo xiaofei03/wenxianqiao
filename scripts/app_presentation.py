@@ -12,6 +12,8 @@ def library_task_label(task):
     """Specific progress is not the broad filter category (e.g. complete)."""
     if task.get('check_status') in ('queued','checking'):
         return '等待核对' if task['check_status']=='queued' else '正在核对'
+    if task.get('pending_action') == 'zotero_service_unavailable':
+        return '等待 Zotero 连接'
     if task.get('check_status')=='waiting' and task.get('pending_action'):
         return '等待自动核对'
     if task.get('delivery_missing'):
