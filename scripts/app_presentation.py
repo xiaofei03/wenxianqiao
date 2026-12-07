@@ -33,6 +33,9 @@ def library_task_label(task):
         return '已完成'
     if task.get('site_status') == 'answered' and task.get('state') in ('waiting','awaiting_pdf'):
         return '已有应助，等待下载链接'
+    if (task.get('state') == 'review' and task.get('reason') == 'no_verified_pdf'
+            and task.get('requires_user_action') is False and not task.get('pending_action')):
+        return '暂无已核验全文'
     return state_label(task.get('state') or task.get('category'))
 
 

@@ -481,6 +481,13 @@ class FollowupTests(unittest.TestCase):
         self.assertNotEqual(restored.get('pending_action'),'zotero_service_unavailable')
         self.assertFalse(restored.get('archived_at'))
 
+    def test_unverified_pdf_after_reconnect_does_not_suggest_manual_review(self):
+        row=self.q._presentation(dict(id='TEST',state='review',reason='no_verified_pdf',
+                                      mode='zotero',check_status='checked'))
+        self.assertEqual(row['display_state'],'暂无已核验全文')
+        self.assertFalse(row['requires_user_action'])
+        self.assertEqual(row['next_action'],'none')
+
     def test_connector_unavailable_is_actionable_without_claiming_pdf_missing(self):
         task=self.seed('complete');task.update(item_key='ITEMKEY1',attachment_key='ATTACH01',
                                               path='/fixture/missing.pdf',delivery_missing=True)
